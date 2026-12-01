@@ -28,6 +28,9 @@ static const int CH = 1024;            // rows per chunk
 #ifndef PARTS_HALF
 #define PARTS_HALF 2                   // column partitions x chunks per SM, in halves
 #endif
+#ifndef MVM_TRIG
+#define MVM_TRIG 1                     // where a narrow matmul lets its successor launch: 0 at the start, 1 after its main loop
+#endif
 static const int KREC = 4;             // tokens per step that can be rolled back
 static const int KMAX = 128;         // tokens per step (prefill width)
 static const int KLOG = 4;           // tokens per step that can return logits (wider steps return the last token only)
@@ -46,6 +49,20 @@ __device__ __forceinline__ float ssq_rms_inv(const ssq_t v, const int n) {
     // correctly rounded: with --use_fast_math, 1/sqrtf compiles to different instruction sequences in different kernels on
     // sm_120, which broke bit-identity between the fused (K <= 2) and separate (K = 4, 8) gate paths
     return __frsqrt_rn((float) v * (1.0f / 65536.0f / n) + 1e-6f);
+}
+// programmatic dependent launch (sm_90+).  A kernel of a narrow step lets its successor launch at once (pdl_launch), so the
+// successor's blocks become resident while it runs, and waits for its predecessor (pdl_wait) before its first access to data that
+// earlier kernels of the step write or read; until then it may only read constant data (weights).  Without the launch attribute,
+// or before sm_90, both are no-ops.
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void pdl_launch() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float softplus_f(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
@@ -128,6 +145,8 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
     __shared__ float s[1024];
     const int k = blockIdx.y, seg = blockIdx.x, tid = threadIdx.x;
     const int base = seg * 1024;
+    pdl_launch();
+    pdl_wait();
     float v[4];                                                 // elements tid + 256 i
     if (mode == 0) {
         float acc = 0, t[4];
@@ -257,9 +276,11 @@ __global__ __launch_bounds__(NT, 1) void mvm_kernel(const u32* W, const signed c
     int* sss = (int*) (sds + K * gmax * 4);
     const int tid = threadIdx.x, rowb = blockIdx.x * NT * RPT;
     float ir[K];
+    if (MVM_TRIG == 0) pdl_launch();
     if (GT && (int) blockIdx.y < ga.gy) {                             // gate block: one row, 256 threads
         const int row = blockIdx.y * gridDim.x + blockIdx.x;
         if (row >= GATE96 || tid >= 256) return;
+        pdl_wait();
 #pragma unroll
         for (int k = 0; k < K; ++k) ir[k] = ssq_rms_inv(ss[k], D_MODEL);
         const half* Wg = row < 48 ? ga.wb + (size_t) row * D_MODEL : ga.wa + (size_t) (row - 48) * D_MODEL;
@@ -275,6 +296,7 @@ __global__ __launch_bounds__(NT, 1) void mvm_kernel(const u32* W, const signed c
         for (int t = 0; t < K; ++t) { const float a = warp_sum(acc[t]); if ((tid & 31) == 0) sds[t * 8 + (tid >> 5)] = a; }
         __syncthreads();
         if (tid < K) { float t = 0; for (int i = 0; i < 8; ++i) t += sds[tid * 8 + i]; ga.out[tid * GATE96 + row] = t; }
+        if (MVM_TRIG) pdl_launch();
         return;
     }
     const int part = blockIdx.y - (GT ? ga.gy : 0);
@@ -285,6 +307,7 @@ __global__ __launch_bounds__(NT, 1) void mvm_kernel(const u32* W, const signed c
     u32 wn[RPT][7];
 #define LOADW(g) { const u32* Wg = Wc + (size_t) (g) * 7 * CH; _Pragma("unroll") for (int j = 0; j < RPT; ++j) _Pragma("unroll") for (int q = 0; q < 7; ++q) wn[j][q] = Wg[q * CH + tid + j * NT]; }
     if (PF) LOADW(g0)
+    pdl_wait();
 #pragma unroll
     for (int k = 0; k < K; ++k) ir[k] = ss ? ssq_rms_inv(ss[k], D_MODEL) : 1.0f;
     const u32* Au = (const u32*) A;
@@ -400,6 +423,7 @@ __global__ __launch_bounds__(NT, 1) void mvm_kernel(const u32* W, const signed c
             }
         }
     }
+    if (MVM_TRIG) pdl_launch();
 #pragma unroll
     for (int k = 0; k < K; ++k)
 #pragma unroll
@@ -578,6 +602,8 @@ __global__ __launch_bounds__(TILE_NT, 1) void mvm_tile_kernel(const u32* W, cons
 __global__ void embed_kernel(const unsigned char* rows, const float* signs, float* dst) {
     __shared__ float s[1024];
     const int seg = blockIdx.x, k = blockIdx.y, tid = threadIdx.x;
+    pdl_launch();
+    pdl_wait();
     for (int e = tid; e < 1024; e += 256) {
         const int g = seg * 8 + (e >> 7), i = e & 127;
         const unsigned char* b = rows + (size_t) k * 1120 + g * 28;
@@ -607,6 +633,8 @@ __global__ void embed_kernel(const unsigned char* rows, const float* signs, floa
 __global__ void addres_kernel(float* x, const float* yp, int n, int parts, int yrows, int off, ssq_t* ssq) {
     const int k = blockIdx.y;
     float acc = 0;
+    pdl_launch();
+    pdl_wait();
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
         float t = 0;
         for (int p = 0; p < parts; ++p) t += yp[(size_t) (k * parts + p) * yrows + off + i];
@@ -625,6 +653,8 @@ __global__ void gate_kernel(const float* x, const ssq_t* ssq, const float* nw, c
     const int nk = min(8, K - k0);
     const half* W = row < 48 ? wb + (size_t) row * D_MODEL : wa + (size_t) (row - 48) * D_MODEL;
     float acc[8], ir[8];
+    pdl_launch();
+    pdl_wait();
     for (int t = 0; t < 8; ++t) { acc[t] = 0; ir[t] = t < nk ? ssq_rms_inv(ssq[k0 + t], D_MODEL) : 0.0f; }
     for (int e = threadIdx.x; e < D_MODEL; e += 256) {
         const float w = __half2float(W[e]), nwe = nw[e];
@@ -646,8 +676,10 @@ __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float
                               const float* raw_in, float* rec_out, int K) {
     __shared__ float ps[4];
     const int b = blockIdx.x, tid = threadIdx.x, ch = b * 128 + tid;
-    float w0 = st_in[3 * ch], w1 = st_in[3 * ch + 1], w2 = st_in[3 * ch + 2];
+    pdl_launch();
+    float w0 = st_in[3 * ch], w1 = st_in[3 * ch + 1], w2 = st_in[3 * ch + 2];      // state of the previous step
     const float c0 = ck[4 * ch], c1 = ck[4 * ch + 1], c2 = ck[4 * ch + 2], c3 = ck[4 * ch + 3];
+    pdl_wait();
     for (int k = 0; k < K; ++k) {
         float v = 0;
         if (raw_in) v = raw_in[(size_t) k * QKV + ch];
@@ -677,7 +709,9 @@ __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt
     const float* Sr = S_in + ((size_t) h * 128 + col) * 128;
     float* Sw = S_out + ((size_t) h * 128 + col) * 128;
     float s_[4];
-    for (int r = 0; r < 4; ++r) s_[r] = Sr[r * 32 + lane];
+    pdl_launch();
+    for (int r = 0; r < 4; ++r) s_[r] = Sr[r * 32 + lane];         // state of the previous step: no kernel of this step writes it before
+    pdl_wait();
     for (int k = 0; k < K; ++k) {
         const float* qk = qkv + (size_t) k * QKV;
         const float bet = 1.0f / (1.0f + expf(-g_raw[k * GATE96 + h]));
@@ -813,6 +847,8 @@ __global__ __launch_bounds__(256) void gdn_wide_kernel(const float* qkv, const f
 // ---------------------------------------------------------------------------------------------
 __global__ void attn_prep_kernel(const float* yA, int parts, int yrows, const float* qn, const float* kn,
                                  float* Q, float* gate, half* kc, half* vc, int ctx, int pos, float theta_base, int hb0, const int* posd = nullptr) {
+    pdl_launch();
+    pdl_wait();
     if (posd) pos = *posd;                                   // graph replay: the position lives in device memory
     __shared__ float sh[256];
     __shared__ float ps[8];
@@ -854,6 +890,8 @@ static const int ACH = 512;
 template <int T>
 __global__ __launch_bounds__(256, 1) void attn_kernel(const float* Q, const float* gate, const half* kc, const half* vc, int ctx, int pos, float* out, int K, int pstart,
                                                      const int* posd = nullptr) {
+    pdl_launch();
+    pdl_wait();
     if (posd) pos = *posd;
     __shared__ float sc[T][ACH];
     __shared__ float red[T][32];
@@ -958,6 +996,8 @@ __global__ __launch_bounds__(256, 1) void attn_kernel(const float* Q, const floa
 __global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out) {
     const int k = blockIdx.y;
     float bv = -1e38f; int bi = 0x7fffffff;
+    pdl_launch();
+    pdl_wait();
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
         const float v = y[(size_t) k * yrows + i];
         if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
@@ -980,6 +1020,8 @@ __global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out) {
 // ---------------------------------------------------------------------------------------------
 __global__ void norm_store_kernel(const float* x, const ssq_t* ssq, const float* w, float* dst, int n, int stride) {
     const int k = blockIdx.y;
+    pdl_launch();
+    pdl_wait();
     const float ir = ssq_rms_inv(ssq[k], n);
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) dst[(size_t) k * stride + i] = x[(size_t) k * n + i] * ir * w[i];
@@ -1178,6 +1220,17 @@ __global__ __launch_bounds__(512, 1) void q4mv_kernel(const u32* nib, const half
 // ---------------------------------------------------------------------------------------------
 // host engine
 // ---------------------------------------------------------------------------------------------
+// kernel launch, with programmatic dependent launch if pdl (only for kernels that call pdl_wait before touching data of the step)
+static bool g_pdl = false;                               // sm_90+ and TR_NOPDL unset; decided at load
+template <typename... P, typename... A>
+static void klaunch(bool pdl, void (*kern)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, A... args) {
+    if (!(pdl && g_pdl)) { kern<<<grid, block, smem, s>>>(args...); return; }
+    cudaLaunchConfig_t c = {}; c.gridDim = grid; c.blockDim = block; c.dynamicSmemBytes = smem; c.stream = s;
+    cudaLaunchAttribute at[1]; at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[0].val.programmaticStreamSerializationAllowed = 1;
+    c.attrs = at; c.numAttrs = 1;
+    CK(cudaLaunchKernelEx(&c, kern, args...));
+}
+
 struct Mvm { u32* w = nullptr; int rows = 0, cols = 0, chunks = 0, parts = 1, yrows = 0; size_t bytes = 0; };
 
 // device allocator: one exactly-sized arena for the weights and 8 MB slabs for the rest, because many separate
@@ -1330,7 +1383,7 @@ struct Engine {
     void load(const char* path, int ctx_, bool with_mtp) {
         f.open(path);
         ctx = ctx_;
-        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; }
+        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
         const auto& vw = f.kv.at("prism.hadamard.sign_widths").nums; const auto& sv = f.kv.at("prism.hadamard.sign_values").nums;
         size_t o = 0;
@@ -1467,7 +1520,7 @@ struct Engine {
     // --- launches ---
     void prep(int mode, const float* src, int n, int ncols, int parts, int yrows, const float* sgn, const float* w, int upoff, const float* yp, int K, ssq_t* ss = nullptr) {
         PrepArgs a; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8; a.A = A; a.d8 = d8; a.sa = sa;
-        prep_kernel<<<dim3(n / 1024, K), 256, 0, st>>>(a, mode);
+        klaunch(K <= 8, prep_kernel, dim3(n / 1024, K), dim3(256), 0, st, a, mode);
     }
     // residual update + RMS-norm input of the next block: adds the partial results of matrix m (null = nothing pending)
     void prep_norm(const Mvm* m, const float* w, int K, ssq_t* ss) { prep(0, rx, D_MODEL, D_MODEL, m ? eff_parts(*m, K) : 0, m ? m->yrows : 0, signs[0], w, 0, ybuf, K, ss); }
@@ -1485,8 +1538,9 @@ struct Engine {
     int eff_parts(const Mvm& m, int K) const { if (K > 8) return wide_parts(m, K); const int G = m.cols / 128; const int lim = K > 4 ? 20 : 40; return std::min(G, std::max(m.parts, (G + lim - 1) / lim)); }
     void launch_mvm(const u32* w, float* y, int K, int G, int parts, int yrows, const ssq_t* ss, GateArgs ga = GateArgs{}) {
 #define MVM_GO(KK, NT, RPT, PF) { const int nb = yrows / ((NT) * (RPT)); ga.gy = ga.out ? (GATE96 + nb - 1) / nb : 0; \
-        if (ga.gy) mvm_kernel<KK, NT, RPT, PF, true><<<dim3(nb, parts + ga.gy), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); \
-        else mvm_kernel<KK, NT, RPT, PF, false><<<dim3(nb, parts), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); }
+        const signed char* A_ = A; const float* d8_ = d8; const int* sa_ = sa; \
+        if (ga.gy) klaunch(true, mvm_kernel<KK, NT, RPT, PF, true>, dim3(nb, parts + ga.gy), dim3(NT), MVM_SMEM(KK, G, parts), st, w, A_, d8_, sa_, y, G, parts, yrows, ss, ga); \
+        else klaunch(true, mvm_kernel<KK, NT, RPT, PF, false>, dim3(nb, parts), dim3(NT), MVM_SMEM(KK, G, parts), st, w, A_, d8_, sa_, y, G, parts, yrows, ss, ga); }
         if (K == 1) MVM_GO(1, 256, 1, true)
         else if (K == 2) MVM_GO(2, 256, 1, true)
         else if (K <= 4) MVM_GO(4, 128, 4, false)     // small blocks: many fit on an SM
@@ -1497,7 +1551,7 @@ struct Engine {
     }
     void mvm(Mvm& m, int K, const ssq_t* ss = nullptr, GateArgs ga = GateArgs{}) { launch_mvm(m.w, ybuf, K, m.cols / 128, eff_parts(m, K), m.yrows, ss, ga); }
     void lm_head(int K, const ssq_t* ss, float* y) { launch_mvm(out.w, y, K, 40, eff_parts(out, K), out.yrows, ss); }
-    void addres(Mvm& m, int K, ssq_t* ss) { addres_kernel<<<dim3((D_MODEL + 1023) / 1024, K), 256, 0, st>>>(rx, ybuf, D_MODEL, eff_parts(m, K), m.yrows, 0, ss); }
+    void addres(Mvm& m, int K, ssq_t* ss) { klaunch(K <= 8, addres_kernel, dim3((D_MODEL + 1023) / 1024, K), dim3(256), 0, st, rx, (const float*) ybuf, (int) D_MODEL, eff_parts(m, K), m.yrows, 0, ss); }
     void gdn_part(int il, int K, const float* raw_in) {          // conv + gated delta net, reading conv/gdn from copy `cur`, writing copy cur^1
         Layer& y = L[il];
         convqk_kernel<<<80, 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, raw_in, (raw_in || K > KREC) ? nullptr : y.rec_conv, K);
@@ -1505,10 +1559,10 @@ struct Engine {
     }
 
 #define P(name, ...) { PROF_BEGIN(st); for (int _i = 0; _i < (g_prof ? g_rep : 1); ++_i) { __VA_ARGS__; } PROF_END(st, name); }
-    void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr) {
-        if (K == 1) attn_kernel<1><<<dim3(24, 1), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
-        else if (K <= 4) attn_kernel<4><<<dim3(24, 1), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
-        else if (K <= 8 || pstart) attn_kernel<8><<<dim3(24, (K + 7) / 8), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
+    void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr, bool pdl = false) {
+        if (K == 1) klaunch(pdl, attn_kernel<1>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
+        else if (K <= 4) klaunch(pdl, attn_kernel<4>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
+        else if (K <= 8 || pstart) klaunch(pdl, attn_kernel<8>, dim3(24, (K + 7) / 8), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else attn_wide_kernel<<<dim3(24, (K + AW_T - 1) / AW_T), 128, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K);
     }
     void layer(int il, int K, int pos) {
@@ -1526,14 +1580,14 @@ struct Engine {
                 P("conv", (convqk_wide_kernel<<<dim3(80, K), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
                 P("gdn", (gdn_wide_kernel<16><<<dim3(48, 4), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
             } else {
-                if (!gfuse) P("gate", (gate_kernel<<<dim3(96, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
-                P("conv", (convqk_kernel<<<80, 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, nullptr, K > KREC ? nullptr : y.rec_conv, K)));
-                P("gdn", (gdn_kernel<<<dim3(48, 16), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
+                if (!gfuse) P("gate", klaunch(true, gate_kernel, dim3(96, (K + 7) / 8), dim3(256), 0, st, (const float*) rx, (const ssq_t*) sA, (const float*) y.attn_norm, (const half*) y.wb, (const half*) y.wa, y.g_raw, K));
+                P("conv", klaunch(true, convqk_kernel, dim3(80), dim3(128), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.conv_k, (const float*) y.conv[cur], y.conv[cur ^ 1], qkv, (const float*) nullptr, K > KREC ? nullptr : y.rec_conv, K));
+                P("gdn", klaunch(true, gdn_kernel, dim3(48, 16), dim3(256), 0, st, (const float*) qkv, (const float*) y.g_raw, (const float*) y.dt_bias, (const float*) y.ssm_a, (const float*) y.gdn[cur], y.gdn[cur ^ 1], gout, K));
             }
             P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
         } else {
-            P("attn_prep", (attn_prep_kernel<<<dim3(32, K), 256, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.qnorm, y.knorm, Q, gate, y.kc, y.vc, ctx, pos, rope_base, 0, d_pos)));
-            P("attn", attn(Q, gate, y.kc, y.vc, pos, attn_out, K, 0, d_pos));
+            P("attn_prep", klaunch(K <= 8, attn_prep_kernel, dim3(32, K), dim3(256), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.qnorm, (const float*) y.knorm, Q, gate, y.kc, y.vc, ctx, pos, rope_base, 0, (const int*) d_pos));
+            P("attn", attn(Q, gate, y.kc, y.vc, pos, attn_out, K, 0, d_pos, K <= 8));
             P("prep_wo", prep(3, attn_out, D_INNER, D_INNER, 0, 0, signs[1], nullptr, 0, nullptr, K));
         }
         P("mvmB", mvm(y.B, K));
@@ -1564,16 +1618,21 @@ struct Engine {
         CK(cudaGraphLaunch(it->second, st));
     }
     void step_body(int K, int pos, int want_logits) {
-        embed_kernel<<<dim3(5, K), 256, 0, st>>>(tok_rows, signs[0], rx);
+        // the memsets come first, so that every later kernel of the step follows a kernel (programmatic dependent launch)
         CK(cudaMemsetAsync(ssq, 0, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t), st));
+        if (want_logits == 2) CK(cudaMemsetAsync(am, 0, (size_t) KMAX * sizeof(ssq_t), st));
+        embed_kernel<<<dim3(5, K), 256, 0, st>>>(tok_rows, signs[0], rx);
         for (int il = 0; il < 64; ++il) layer(il, K, pos);
         addres(L[63].D, K, slot(128));
-        norm_store_kernel<<<dim3((D_MODEL + 255) / 256, K), 256, 0, st>>>(rx, slot(128), out_norm, hlast, D_MODEL, D_MODEL);
+        klaunch(K <= 8, norm_store_kernel, dim3((D_MODEL + 255) / 256, K), dim3(256), 0, st, (const float*) rx, (const ssq_t*) slot(128), (const float*) out_norm, hlast, (int) D_MODEL, (int) D_MODEL);
         if (want_logits) {
             const int L0 = K > 4 ? K - 1 : 0, Kl = K - L0;          // wide (prefill) steps only need the last token's logits
             prep(0, rx + (size_t) L0 * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, Kl);
             lm_head(Kl, slot(128) + L0, y_logits);
-            if (want_logits == 2) argmax_gpu(y_logits, Kl, out.yrows);
+            if (want_logits == 2) {
+                klaunch(true, argmax_kernel, dim3(128, Kl), dim3(256), 0, st, (const float*) y_logits, out.yrows, n_vocab, am);
+                CK(cudaMemcpyAsync(am_host, am, (size_t) Kl * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));
+            }
             else for (int k = 0; k < Kl; ++k) CK(cudaMemcpyAsync(logits_host + (size_t) k * n_vocab, y_logits + (size_t) k * out.yrows, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, st));
         }
     }
