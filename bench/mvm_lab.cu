@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
     for (const Shape& sh : S) {
         if (std::find(shapes.begin(), shapes.end(), std::string(sh.name)) == shapes.end()) continue;
         ++nshapes;
-        Mvm m; m.rows = sh.rows; m.cols = sh.cols; m.chunks = (sh.rows + CH - 1) / CH; m.parts = e->auto_parts(m.chunks, sh.cols / 128, 1); if (m.chunks > 100) m.parts = 1; m.yrows = m.chunks * CH;
+        Mvm m; m.rows = sh.rows; m.cols = sh.cols; m.chunks = (sh.rows + CH - 1) / CH; m.parts = e->narrow_parts(m.chunks, sh.cols / 128); m.yrows = m.chunks * CH;
         const int G = sh.cols / 128;
         const size_t words = (size_t) m.chunks * G * 7 * CH, bytes = words * 4;
         const double real_bytes = (double) sh.rows * G * 28;

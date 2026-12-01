@@ -25,8 +25,8 @@ typedef uint32_t u32;
 #define CK(x) do { cudaError_t _e = (x); if (_e != cudaSuccess) { fprintf(stderr, "CUDA error %s at %s:%d: %s\n", #x, __FILE__, __LINE__, cudaGetErrorString(_e)); abort(); } } while (0)
 
 static const int CH = 1024;            // rows per chunk
-#ifndef PARTS_HALF
-#define PARTS_HALF 2                   // column partitions x chunks per SM, in halves
+#ifndef PARTS_Q
+#define PARTS_Q 3                      // column partitions x chunks per SM, in quarters (fewer partial sums for the next kernel to add)
 #endif
 static const int KREC = 4;             // tokens per step that can be rolled back
 static const int KMAX = 128;         // tokens per step (prefill width)
@@ -478,6 +478,7 @@ __device__ __forceinline__ void gate_block(const ssq_t* ss, const GateArgs& ga, 
     for (int h = 0; h < VT; ++h) {
 #pragma unroll
         for (int t = 0; t < K; ++t) acc[h][t] = 0;
+#pragma unroll                                                  // all loads of the 20 products in flight at once (the weights are cold)
         for (int e = tid + h * NT; e < D_MODEL; e += 256) {
             const float w = __half2float(Wg[e]), nwe = ga.nw[e];
 #pragma unroll
@@ -492,6 +493,20 @@ __device__ __forceinline__ void gate_block(const ssq_t* ss, const GateArgs& ga, 
     if (tid < K) { float t = 0; for (int i = 0; i < 8; ++i) t += red[tid * 8 + i]; ga.out[tid * GATE96 + row] = t; }
 }
 
+// digit word n of a weight word held as two registers of 16-bit lanes (bytes 0, 2 and 1, 3), in the byte order (b0, b2, b1, b3).
+// DEC 0: per step multiply by 3, take the high bytes, mask them off (DIGIT_STEP).
+// DEC 1: no masks: with H_n = floor(b 3^n / 256) the digit is d_n = H_(n+1) - 3 H_n, and b 3^5 < 2^16, so the lanes never overflow;
+//        on the packed bytes Hb_(n+1) - 3 Hb_n (mod 2^32) is exactly the packed digits, since each lies in 0..2.  One instruction
+//        less per step but more live registers: it pays where the dot products dominate (K >= 4).
+template <int DEC> __device__ __forceinline__ u32 dstep(u32& lo, u32& hi, u32& hp, const int n) {
+    u32 D;
+    if (DEC == 1) { lo *= 3u; hi *= 3u; const u32 h = __byte_perm(lo, hi, 0x7531); D = n ? h - 3u * hp : h; hp = h; }
+    else DIGIT_STEP(lo, hi, D)
+    return D;
+}
+#ifndef MVM_DEC_K
+#define MVM_DEC_K 4                    // smallest token count that uses DEC 1
+#endif
 // dot products of one 128-weight group of RPT rows with K activation records (shared memory, record gi of Gp per token)
 template <int K, int RPT, typename V>
 __device__ __forceinline__ void group_dot(const V (&w)[7], const u32* sA, const float* sds, const int* sss, const int Gp, const int gi, float (&acc)[RPT][K]) {
@@ -504,7 +519,8 @@ __device__ __forceinline__ void group_dot(const V (&w)[7], const u32* sA, const 
 #pragma unroll
         for (int j = 0; j < RPT; ++j) { isum[j][k][0] = b0; isum[j][k][1] = b1; isum[j][k][2] = b2; isum[j][k][3] = b3; }
     }
-    u32 lo[RPT][4], hi[RPT][4], l2[RPT][2], h2[RPT][2];
+    u32 lo[RPT][4], hi[RPT][4], l2[RPT][2], h2[RPT][2], hp[RPT][4], hp2[RPT][2];
+    (void) hp; (void) hp2;
 #pragma unroll
     for (int j = 0; j < RPT; ++j) {
 #pragma unroll
@@ -522,7 +538,7 @@ __device__ __forceinline__ void group_dot(const V (&w)[7], const u32* sA, const 
         for (int j = 0; j < RPT; ++j)
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                u32 D; DIGIT_STEP(lo[j][q], hi[j][q], D)
+                const u32 D = dstep<K >= MVM_DEC_K>(lo[j][q], hi[j][q], hp[j][q], n);
 #pragma unroll
                 for (int k = 0; k < K; ++k) {
                     const u32 aw = q == 0 ? a4[k].x : (q == 1 ? a4[k].y : (q == 2 ? a4[k].z : a4[k].w));
@@ -541,7 +557,7 @@ __device__ __forceinline__ void group_dot(const V (&w)[7], const u32* sA, const 
         for (int j = 0; j < RPT; ++j)
 #pragma unroll
             for (int q = 0; q < 2; ++q) {
-                u32 D; DIGIT_STEP(l2[j][q], h2[j][q], D)
+                const u32 D = dstep<K >= MVM_DEC_K>(l2[j][q], h2[j][q], hp2[j][q], n);
 #pragma unroll
                 for (int k = 0; k < K; ++k) isum[j][k][sb] = __dp4a((int) D, (int) (q == 0 ? a2[k].x : a2[k].y), isum[j][k][sb]);
             }
@@ -629,6 +645,50 @@ __global__ __launch_bounds__(NT) void mvm_vec_kernel(const u32* W, const signed 
         else yk[0] = acc[0][k] * ir[k];
     }
 }
+
+#ifdef MVM_ABL
+// ablation: the structure of mvm_vec_kernel (prologue, activation staging unless MODE 1, prefetch ring) with the decode replaced by XORs
+template <int NT, int RPT, int PFD, int MODE = 0>
+__global__ __launch_bounds__(NT) void abl_kernel(const u32* W, const signed char* A, const float* d8, float* Y, const int G, const int parts, const int yrows) {
+    typedef typename VecW<RPT>::T V;
+    extern __shared__ __align__(16) u32 sA[];
+    const int gmax = (G + parts - 1) / parts;
+    float* sds = (float*) (sA + gmax * 32);
+    const int tid = threadIdx.x, part = blockIdx.y, rowb = blockIdx.x * NT * RPT;
+    const int g0 = (int) ((long long) part * G / parts), g1 = (int) ((long long) (part + 1) * G / parts), Gp = g1 - g0;
+    constexpr int U = PFD + 1, VS = CH / RPT;
+    const V* Wc = (const V*) (W + (size_t) (rowb / CH) * G * 7 * CH + (rowb % CH)) + tid;
+    V wb[U][7];
+#define VLOAD(b, g) { const V* p_ = Wc + (size_t) (g) * 7 * VS; _Pragma("unroll") for (int q = 0; q < 7; ++q) wb[b][q] = p_[q * VS]; }
+#pragma unroll
+    for (int s = 0; s < PFD; ++s) if (g0 + s < g1) VLOAD(s, g0 + s)
+    if (MODE == 0) {
+        const u32* Au = (const u32*) A;
+        for (int i = tid; i < Gp * 32; i += NT) sA[i] = Au[(size_t) g0 * 32 + i];
+        for (int i = tid; i < Gp * 4; i += NT) sds[i] = d8[(size_t) g0 * 4 + i];
+        __syncthreads();
+    }
+    u32 acc[RPT];
+#pragma unroll
+    for (int j = 0; j < RPT; ++j) acc[j] = 0;
+    for (int g = g0; g < g1; g += U) {
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (g + u < g1) {
+                if (g + u + PFD < g1) VLOAD((u + PFD) % U, g + u + PFD)
+                const u32 a = MODE == 0 ? sA[(g + u - g0) * 32 + (tid & 31)] : 0u;
+#pragma unroll
+                for (int j = 0; j < RPT; ++j)
+#pragma unroll
+                    for (int q = 0; q < 7; ++q) acc[j] = (acc[j] ^ VecW<RPT>::at(wb[u][q], j)) * 3u + a;
+            }
+        }
+    }
+#undef VLOAD
+#pragma unroll
+    for (int j = 0; j < RPT; ++j) Y[(size_t) part * yrows + rowb + RPT * tid + j] = (float) acc[j];
+}
+#endif
 
 // ---------------------------------------------------------------------------------------------
 // wide steps (prefill): a block owns R rows x TC tokens, a warp a tile of RW rows x 32 tokens (RW * 32 outputs, all accumulated in
@@ -1495,13 +1555,16 @@ struct Engine {
 
     float* dalloc(size_t n) { float* d; CK(cudaMalloc(&d, n * 4)); dev_bytes += n * 4; return d; }
 
-    int auto_parts(int chunks, int G, int lo) const { int want = (PARTS_HALF * n_sm / 2 + chunks - 1) / chunks; if (want < lo) want = lo; if (want > G) want = G; return want; }
+    int auto_parts(int chunks, int G, int lo) const { int want = (PARTS_Q * n_sm / 4 + chunks - 1) / chunks; if (want < lo) want = lo; if (want > G) want = G; return want; }
+    // column partitions of a matrix for steps of 1..8 tokens: the same for all of them (bit-identical results), and at least G / 20
+    // because the 8-token kernel holds at most 20 activation records per token in shared memory.  The lm head is never split.
+    int narrow_parts(int chunks, int G) const { return chunks > 100 ? 1 : auto_parts(chunks, G, (G + 19) / 20); }
 
     // fused matrix: rows of several tensors stacked, all sharing the same column count
     void load_mvm(Mvm& m, const std::vector<const gguf::Tensor*>& ts, int parts) {
         int rows = 0, cols = (int) ts[0]->ne[0]; for (auto* t : ts) rows += (int) t->ne[1];
         m.rows = rows; m.cols = cols; m.chunks = (rows + CH - 1) / CH;
-        m.parts = auto_parts(m.chunks, cols / 128, parts); if (m.chunks > 100) m.parts = 1;
+        m.parts = narrow_parts(m.chunks, cols / 128); (void) parts;
         m.yrows = m.chunks * CH;
         const int G = cols / 128;
         const size_t words = (size_t) m.chunks * G * 7 * CH;
@@ -1707,14 +1770,44 @@ struct Engine {
     }
     int eff_parts(const Mvm& m, int K) const { if (K > 8) return wide_parts(m, K); const int G = m.cols / 128; const int lim = K > 4 ? 20 : 40; return std::min(G, std::max(m.parts, (G + lim - 1) / lim)); }
     void launch_mvm(const u32* w, float* y, int K, int G, int parts, int yrows, const ssq_t* ss, GateArgs ga = GateArgs{}) {
+#ifdef MVM_ABL
+        if (K <= 8) {                                    // timing ablations (wrong results): 1 no matmul, 2 loads only, 3 no fused gate rows
+            if (MVM_ABL == 1) return;
+            if (MVM_ABL == 2) { abl_kernel<128, 2, 1><<<dim3(yrows / 256, parts), 128, MVM_SMEM(1, G, parts), st>>>(w, A, d8, y, G, parts, yrows); return; }
+            if (MVM_ABL == 3) ga = GateArgs{};
+            if (MVM_ABL == 4) { abl_kernel<128, 2, 1, 1><<<dim3(yrows / 256, parts), 128, MVM_SMEM(1, G, parts), st>>>(w, A, d8, y, G, parts, yrows); return; }
+            if (MVM_ABL == 5) { abl_kernel<256, 1, 1, 0><<<dim3(yrows / 256, parts), 256, MVM_SMEM(1, G, parts), st>>>(w, A, d8, y, G, parts, yrows); return; }
+        }
+#endif
         // narrow steps: 128-thread blocks of 2 consecutive rows per thread, one group requested ahead (K = 8: 4 rows, no prefetch)
 #define MVM_GO(KK, NT, RPT, PFD) { const int nb = yrows / ((NT) * (RPT)); ga.gy = ga.out ? (GATE96 + nb - 1) / nb : 0; \
         if (ga.gy) mvm_vec_kernel<KK, NT, RPT, PFD, MVM_LP, true><<<dim3(nb, parts + ga.gy), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); \
         else mvm_vec_kernel<KK, NT, RPT, PFD, MVM_LP, false><<<dim3(nb, parts), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); }
-        if (K == 1) MVM_GO(1, 128, 2, 1)
-        else if (K == 2) MVM_GO(2, 128, 2, 1)
-        else if (K <= 4) MVM_GO(4, 128, 2, 1)
-        else if (K <= 8) MVM_GO(8, 128, 4, 0)
+        // per token count: threads per block, rows per thread, groups prefetched (overridable at build time, e.g. -DMVM_K1_NT=256)
+#ifndef MVM_K1_NT
+#define MVM_K1_NT 128
+#define MVM_K1_RPT 2
+#define MVM_K1_PFD 1
+#endif
+#ifndef MVM_K2_NT
+#define MVM_K2_NT 128
+#define MVM_K2_RPT 2
+#define MVM_K2_PFD 1
+#endif
+#ifndef MVM_K4_NT
+#define MVM_K4_NT 128
+#define MVM_K4_RPT 2
+#define MVM_K4_PFD 1
+#endif
+#ifndef MVM_K8_NT
+#define MVM_K8_NT 128
+#define MVM_K8_RPT 4
+#define MVM_K8_PFD 0
+#endif
+        if (K == 1) MVM_GO(1, MVM_K1_NT, MVM_K1_RPT, MVM_K1_PFD)
+        else if (K == 2) MVM_GO(2, MVM_K2_NT, MVM_K2_RPT, MVM_K2_PFD)
+        else if (K <= 4) MVM_GO(4, MVM_K4_NT, MVM_K4_RPT, MVM_K4_PFD)
+        else if (K <= 8) MVM_GO(8, MVM_K8_NT, MVM_K8_RPT, MVM_K8_PFD)
         else if (K <= 32) mvm_tile_kernel<32><<<dim3(yrows / tile_rows(32), parts), TILE_NT, 0, st>>>(w, A, d8, sa, y, G, yrows, K, ss, parts);
         else if (K <= 64) mvm_tile_kernel<64><<<dim3(yrows / tile_rows(64), parts), TILE_NT, 0, st>>>(w, A, d8, sa, y, G, yrows, K, ss, parts);
         else mvm_tile_kernel<128><<<dim3(yrows / tile_rows(128), parts), TILE_NT, 0, st>>>(w, A, d8, sa, y, G, yrows, K, ss, parts);
