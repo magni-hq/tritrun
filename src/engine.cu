@@ -586,6 +586,7 @@ __device__ __forceinline__ void group_dot(const V (&w)[7], const u32* sA, const 
     }
 }
 
+// (no minimum block count in the launch bounds: with one, ptxas assumes a single block per SM and spends up to twice the registers)
 template <int K, int NT, int RPT, int PFD, int LP, bool GT>
 __global__ __launch_bounds__(NT) void mvm_vec_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
                                                      const int G, const int parts, const int yrows, const ssq_t* ss, const GateArgs ga) {
@@ -1775,19 +1776,21 @@ struct Engine {
             if (MVM_ABL == 1) return;
             if (MVM_ABL == 2) { abl_kernel<128, 2, 1><<<dim3(yrows / 256, parts), 128, MVM_SMEM(1, G, parts), st>>>(w, A, d8, y, G, parts, yrows); return; }
             if (MVM_ABL == 3) ga = GateArgs{};
-            if (MVM_ABL == 4) { abl_kernel<128, 2, 1, 1><<<dim3(yrows / 256, parts), 128, MVM_SMEM(1, G, parts), st>>>(w, A, d8, y, G, parts, yrows); return; }
-            if (MVM_ABL == 5) { abl_kernel<256, 1, 1, 0><<<dim3(yrows / 256, parts), 256, MVM_SMEM(1, G, parts), st>>>(w, A, d8, y, G, parts, yrows); return; }
         }
 #endif
-        // narrow steps: 128-thread blocks of 2 consecutive rows per thread, one group requested ahead (K = 8: 4 rows, no prefetch)
+        // narrow steps: 128-thread blocks of 2 consecutive rows per thread, one group requested ahead (K = 8: 4 rows, no prefetch);
+        // one token on GPUs with many SMs: 256 threads of one row, which keeps more warps per SM (measured on whole decode steps)
 #define MVM_GO(KK, NT, RPT, PFD) { const int nb = yrows / ((NT) * (RPT)); ga.gy = ga.out ? (GATE96 + nb - 1) / nb : 0; \
         if (ga.gy) mvm_vec_kernel<KK, NT, RPT, PFD, MVM_LP, true><<<dim3(nb, parts + ga.gy), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); \
         else mvm_vec_kernel<KK, NT, RPT, PFD, MVM_LP, false><<<dim3(nb, parts), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); }
         // per token count: threads per block, rows per thread, groups prefetched (overridable at build time, e.g. -DMVM_K1_NT=256)
-#ifndef MVM_K1_NT
+#ifdef MVM_K1_NT
+#define MVM_K1_BIG MVM_K1_NT, MVM_K1_RPT, MVM_K1_PFD
+#else
 #define MVM_K1_NT 128
 #define MVM_K1_RPT 2
 #define MVM_K1_PFD 1
+#define MVM_K1_BIG 256, 1, 1
 #endif
 #ifndef MVM_K2_NT
 #define MVM_K2_NT 128
@@ -1804,7 +1807,9 @@ struct Engine {
 #define MVM_K8_RPT 4
 #define MVM_K8_PFD 0
 #endif
-        if (K == 1) MVM_GO(1, MVM_K1_NT, MVM_K1_RPT, MVM_K1_PFD)
+#define MVM_GO_(KK, ...) MVM_GO(KK, __VA_ARGS__)
+        if (K == 1 && n_sm >= 128) MVM_GO_(1, MVM_K1_BIG)
+        else if (K == 1) MVM_GO(1, MVM_K1_NT, MVM_K1_RPT, MVM_K1_PFD)
         else if (K == 2) MVM_GO(2, MVM_K2_NT, MVM_K2_RPT, MVM_K2_PFD)
         else if (K <= 4) MVM_GO(4, MVM_K4_NT, MVM_K4_RPT, MVM_K4_PFD)
         else if (K <= 8) MVM_GO(8, MVM_K8_NT, MVM_K8_RPT, MVM_K8_PFD)
