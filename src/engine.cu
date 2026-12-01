@@ -1590,7 +1590,7 @@ struct Engine {
     cudaStream_t st2 = nullptr; cudaEvent_t ev_main = nullptr, ev_side = nullptr;   // side branch of narrow steps: L2 prefetch of the next matrix
     int pf_on = 1, mvm_res[4] = { 0, 0, 0, 0 };     // resident narrow-matmul blocks per SM for K = 1, 2, 4, 8
     double pf_frac[4] = { 0.2, 1.0, 0.2, 0.2 };      // bytes prefetched before matrix A, B, C, D of a layer, as a fraction of it
-    size_t pf_cap = 0;                               // and at most this many (a third of L2)
+    size_t pf_cap = 0;                               // and at most this many (a third of L2); off below 32 MB of L2 (T4, A10: it lost there)
     ssq_t* ssq = nullptr;                            // [2*64+2][KMAX] sums of squares, one slot per norm input
     ssq_t* slot(int s) { return ssq + (size_t) s * KMAX; }
     float rope_base = 1e7f;
@@ -1658,7 +1658,7 @@ struct Engine {
     void load(const char* path, int ctx_, bool with_mtp) {
         f.open(path);
         ctx = ctx_;
-        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); pf_cap = (size_t) pr.l2CacheSize / 3; }
+        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); pf_cap = (size_t) pr.l2CacheSize / 3; pf_on = pr.l2CacheSize >= (32 << 20); }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
         const auto& vw = f.kv.at("prism.hadamard.sign_widths").nums; const auto& sv = f.kv.at("prism.hadamard.sign_values").nums;
         size_t o = 0;
@@ -1670,8 +1670,8 @@ struct Engine {
         CK(cudaStreamCreate(&st));
         CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&ev_main, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_side, cudaEventDisableTiming));
         {
-            const char* e = getenv("TR_PF");                                     // TR_PF=0: off; TR_PF=a,b,c,d: other fractions
-            if (e) { if (!strcmp(e, "0")) pf_on = 0; else sscanf(e, "%lf,%lf,%lf,%lf", &pf_frac[0], &pf_frac[1], &pf_frac[2], &pf_frac[3]); }
+            const char* e = getenv("TR_PF");                                     // TR_PF=0: off; TR_PF=a,b,c,d: on, with these fractions
+            if (e) { pf_on = strcmp(e, "0") != 0; if (pf_on) sscanf(e, "%lf,%lf,%lf,%lf", &pf_frac[0], &pf_frac[1], &pf_frac[2], &pf_frac[3]); }
             CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[0], mvm_kernel<1, 256, 1, true, false>, 256, MVM_SMEM(1, 40, 5)));
             CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[1], mvm_kernel<2, 256, 1, true, false>, 256, MVM_SMEM(2, 40, 5)));
             CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[2], mvm_kernel<4, 128, 4, false, false>, 128, MVM_SMEM(4, 40, 5)));
