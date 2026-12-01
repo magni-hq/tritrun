@@ -2274,6 +2274,9 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     // expected tokens per time, with the acceptance probability of each draft position (given the previous ones were accepted) tracked
     // as a running average
     static const bool adapt = getenv("TR_SPEC_FIXED") == nullptr;
+    // where small steps use dp4a and wider ones the tensor-core kernel (sm_75), the cost jumps at the switch, which the linear model
+    // below does not see; wider steps do not pay there, so adaptive drafting stays below the switch
+    if (adapt && g_mma_min > 2 && D > g_mma_min - 2) D = g_mma_min - 2;
     double alpha[KREC] = { 0.8, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7 }, t_row = 1e9, t_hi = 1e9, t_lo = 1e9;
     int calib = adapt && D > 1 ? 7 : 0;                         // calibration rounds 7, 6, 5: D drafts; 4 .. 1: one draft
     while (D > 0 && e->nv_draft > 0 && !done && out_n < max_new) {
