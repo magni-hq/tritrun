@@ -696,15 +696,21 @@ __global__ void gate_kernel(const float* x, const ssq_t* ssq, const float* nw, c
     pdl_launch();
     pdl_wait();
 #pragma unroll
-    for (int t = 0; t < 8; ++t) {                               // all loads of a token in flight together
-        acc[t] = 0;
-        if (t < nk) {
-            const float ir = ssq_rms_inv(ssq[k0 + t], D_MODEL);
-            float xs[NE];
+    for (int t0 = 0; t0 < 8; t0 += 2) {                         // the loads of two tokens in flight together
+        float xs[2][NE], ir[2];
 #pragma unroll
-            for (int j = 0; j < NE; ++j) xs[j] = x[(size_t) (k0 + t) * D_MODEL + threadIdx.x + 256 * j];
+        for (int t = 0; t < 2; ++t) if (t0 + t < nk) {
+            ir[t] = ssq_rms_inv(ssq[k0 + t0 + t], D_MODEL);
 #pragma unroll
-            for (int j = 0; j < NE; ++j) acc[t] += wv[j] * (xs[j] * ir * nv[j]);
+            for (int j = 0; j < NE; ++j) xs[t][j] = x[(size_t) (k0 + t0 + t) * D_MODEL + threadIdx.x + 256 * j];
+        }
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            acc[t0 + t] = 0;
+            if (t0 + t < nk) {
+#pragma unroll
+                for (int j = 0; j < NE; ++j) acc[t0 + t] += wv[j] * (xs[t][j] * ir[t] * nv[j]);
+            }
         }
     }
 #pragma unroll
@@ -718,6 +724,8 @@ __global__ void gate_kernel(const float* x, const ssq_t* ssq, const float* nw, c
 
 // depthwise conv (4 taps) + silu + l2 norm of q/k heads; 80 blocks of 128 channels
 // raw_in (optional): recorded qkv channel inputs [k][10240] from a previous run (rollback replay); rec_out: record them
+// KT >= K: the inputs of all tokens are loaded together (each summed in partition order, as part_sum)
+template <int KT>
 __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv,
                               const float* raw_in, float* rec_out, int K) {
     __shared__ float ps[4];
@@ -726,10 +734,20 @@ __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float
     float w0 = st_in[3 * ch], w1 = st_in[3 * ch + 1], w2 = st_in[3 * ch + 2];      // state of the previous step
     const float c0 = ck[4 * ch], c1 = ck[4 * ch + 1], c2 = ck[4 * ch + 2], c3 = ck[4 * ch + 3];
     pdl_wait();
-    for (int k = 0; k < K; ++k) {
-        float v = 0;
-        if (raw_in) v = raw_in[(size_t) k * QKV + ch];
-        else v = part_sum(yA + (size_t) k * parts * yrows + ch, parts, yrows);
+    float vin[KT];
+    if (raw_in) {
+#pragma unroll
+        for (int k = 0; k < KT; ++k) vin[k] = k < K ? raw_in[(size_t) k * QKV + ch] : 0.0f;
+    } else {
+        const float* ys[KT];
+#pragma unroll
+        for (int k = 0; k < KT; ++k) ys[k] = yA + (size_t) min(k, K - 1) * parts * yrows + ch;
+        part_sum_n<KT>(ys, parts, yrows, vin);
+    }
+#pragma unroll
+    for (int k = 0; k < KT; ++k) {
+        if (k >= K) break;
+        const float v = vin[k];
         if (rec_out) rec_out[(size_t) k * QKV + ch] = v;
         float o = silu_f(w0 * c0 + w1 * c1 + w2 * c2 + v * c3);
         w0 = w1; w1 = w2; w2 = v;
@@ -746,6 +764,8 @@ __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float
 }
 
 // gated delta net: 48 v-heads, 128x128 state per head (stored [head][col][row]); tokens are applied sequentially.
+// KT >= K: the inputs of all tokens are loaded before the recurrence starts
+template <int KT>
 __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
                            const float* S_in, float* S_out, float* out, int K) {
     const int h = blockIdx.x, cgrp = blockIdx.y;
@@ -757,19 +777,27 @@ __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt
     float s_[4];
     pdl_launch();
     for (int r = 0; r < 4; ++r) s_[r] = Sr[r * 32 + lane];         // state of the previous step: no kernel of this step writes it before
+    const float sa_h = ssm_a[h], dtb = dt_bias[h];
     pdl_wait();
-    for (int k = 0; k < K; ++k) {
+    float kr[KT][4], qr[KT][4], vv[KT], gb[KT], ga[KT];
+#pragma unroll
+    for (int k = 0; k < KT; ++k) if (k < K) {
         const float* qk = qkv + (size_t) k * QKV;
-        const float bet = 1.0f / (1.0f + expf(-g_raw[k * GATE96 + h]));
-        const float gv = expf(ssm_a[h] * softplus_f(g_raw[k * GATE96 + 48 + h] + dt_bias[h]));
-        float kr[4], qr[4];
-        for (int r = 0; r < 4; ++r) { kr[r] = qk[2048 + nk * 128 + r * 32 + lane]; qr[r] = qk[nk * 128 + r * 32 + lane]; }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) { kr[k][r] = qk[2048 + nk * 128 + r * 32 + lane]; qr[k][r] = qk[nk * 128 + r * 32 + lane]; }
+        vv[k] = qk[4096 + h * 128 + col]; gb[k] = g_raw[k * GATE96 + h]; ga[k] = g_raw[k * GATE96 + 48 + h];
+    }
+#pragma unroll
+    for (int k = 0; k < KT; ++k) {
+        if (k >= K) break;
+        const float bet = 1.0f / (1.0f + expf(-gb[k]));
+        const float gv = expf(sa_h * softplus_f(ga[k] + dtb));
         float kv = 0;
-        for (int r = 0; r < 4; ++r) kv += s_[r] * kr[r];
+        for (int r = 0; r < 4; ++r) kv += s_[r] * kr[k][r];
         kv = warp_sum(kv);
-        const float delta = (qk[4096 + h * 128 + col] - gv * kv) * bet;
+        const float delta = (vv[k] - gv * kv) * bet;
         float acc = 0;
-        for (int r = 0; r < 4; ++r) { s_[r] = gv * s_[r] + kr[r] * delta; acc += s_[r] * qr[r]; }
+        for (int r = 0; r < 4; ++r) { s_[r] = gv * s_[r] + kr[k][r] * delta; acc += s_[r] * qr[k][r]; }
         acc = warp_sum(acc) * 0.088388347648318447f;        // 1 / sqrt(128)
         if (lane == 0 && out) out[(size_t) k * D_INNER + h * 128 + col] = acc;
     }
@@ -1834,10 +1862,16 @@ struct Engine {
     }
     void lm_head(int K, const ssq_t* ss, float* y) { launch_mvm(out.w, y, K, 40, eff_parts(out, K), out.yrows, ss); }
     void addres(Mvm& m, int K, ssq_t* ss) { klaunch(K <= 8, addres_kernel, dim3((D_MODEL + 1023) / 1024, K), dim3(256), 0, st, rx, (const float*) ybuf, (int) D_MODEL, eff_parts(m, K), m.yrows, 0, ss); }
+    // narrow steps: conv + gated delta net of layer y, reading conv/gdn from copy `cur`, writing copy cur^1
+    void conv_gdn(Layer& y, int K, const float* raw_in, float* rec_out, bool pdl) {
+#define CG_GO(KT) { klaunch(pdl, convqk_kernel<KT>, dim3(80), dim3(128), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.conv_k, (const float*) y.conv[cur], y.conv[cur ^ 1], qkv, raw_in, rec_out, K); \
+        klaunch(pdl, gdn_kernel<KT>, dim3(48, 16), dim3(256), 0, st, (const float*) qkv, (const float*) y.g_raw, (const float*) y.dt_bias, (const float*) y.ssm_a, (const float*) y.gdn[cur], y.gdn[cur ^ 1], gout, K); }
+        if (K == 1) CG_GO(1) else if (K <= 4) CG_GO(4) else CG_GO(8)
+#undef CG_GO
+    }
     void gdn_part(int il, int K, const float* raw_in) {          // conv + gated delta net, reading conv/gdn from copy `cur`, writing copy cur^1
         Layer& y = L[il];
-        convqk_kernel<<<80, 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, raw_in, (raw_in || K > KREC) ? nullptr : y.rec_conv, K);
-        gdn_kernel<<<dim3(48, 16), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K);
+        conv_gdn(y, K, raw_in, (raw_in || K > KREC) ? nullptr : y.rec_conv, false);
     }
 
 #define P(name, ...) { PROF_BEGIN(st); for (int _i = 0; _i < (g_prof ? g_rep : 1); ++_i) { __VA_ARGS__; } PROF_END(st, name); }
@@ -1874,8 +1908,7 @@ struct Engine {
                 P("gdn", (gdn_wide_kernel<16><<<dim3(48, 4), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
             } else {
                 if (!gfuse) P("gate", klaunch(true, gate_kernel, dim3(96, (K + 7) / 8), dim3(256), 0, st, (const float*) rx, (const ssq_t*) sA, (const float*) y.attn_norm, (const half*) y.wb, (const half*) y.wa, y.g_raw, K));
-                P("conv", klaunch(true, convqk_kernel, dim3(80), dim3(128), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.conv_k, (const float*) y.conv[cur], y.conv[cur ^ 1], qkv, (const float*) nullptr, K > KREC ? nullptr : y.rec_conv, K));
-                P("gdn", klaunch(true, gdn_kernel, dim3(48, 16), dim3(256), 0, st, (const float*) qkv, (const float*) y.g_raw, (const float*) y.dt_bias, (const float*) y.ssm_a, (const float*) y.gdn[cur], y.gdn[cur ^ 1], gout, K));
+                P("conv+gdn", conv_gdn(y, K, nullptr, K > KREC ? nullptr : y.rec_conv, true));
             }
             P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
         } else {
