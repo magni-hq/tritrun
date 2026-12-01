@@ -793,22 +793,37 @@ __global__ __launch_bounds__(256) void gate_wide_kernel(const float* x, const ss
     if (tid < 64 && (tid & 7) < nk) { float v = 0; for (int w = 0; w < 8; ++w) v += part[w][tid]; out[(k0 + (tid & 7)) * GATE96 + r0 + (tid >> 3)] = v; }
 }
 
-// depthwise conv: no recurrence, so every (channel, token) is independent; the inputs before the step come from the state
+// depthwise conv: no recurrence, so every (channel, token) is independent; the inputs before the step come from the state.  A block
+// takes 128 channels and TT tokens, so each token's inputs (column partials) are read once instead of once per tap
+template <int TT>
 __global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv, int K) {
-    __shared__ float ps[4];
-    const int b = blockIdx.x, k = blockIdx.y, tid = threadIdx.x, ch = b * 128 + tid;
-    float x[4];
+    __shared__ float ps[TT][4];
+    const int b = blockIdx.x, k0 = blockIdx.y * TT, tid = threadIdx.x, ch = b * 128 + tid;
+    float x[TT + 3];                                            // inputs of tokens k0 - 3 .. k0 + TT - 1
 #pragma unroll
-    for (int j = 0; j < 4; ++j) { const int kk = k - 3 + j; x[j] = kk >= 0 ? part_sum(yA + (size_t) kk * parts * yrows + ch, parts, yrows) : st_in[3 * ch + 3 + kk]; }
-    float o = silu_f(x[0] * ck[4 * ch] + x[1] * ck[4 * ch + 1] + x[2] * ck[4 * ch + 2] + x[3] * ck[4 * ch + 3]);
-    if (b < 32) {
-        const float ss = warp_sum(o * o);
-        if ((tid & 31) == 0) ps[tid >> 5] = ss;
-        __syncthreads();
-        o *= 1.0f / fmaxf(sqrtf(ps[0] + ps[1] + ps[2] + ps[3]), 1e-6f);
+    for (int j = 0; j < TT + 3; ++j) {
+        const int kk = k0 - 3 + j;
+        x[j] = kk < 0 ? st_in[3 * ch + 3 + kk] : (kk < K ? part_sum(yA + (size_t) kk * parts * yrows + ch, parts, yrows) : 0.0f);
     }
-    qkv[(size_t) k * QKV + ch] = o;
-    if (k >= K - 3) st_out[3 * ch + k - (K - 3)] = x[3];
+    const float c0 = ck[4 * ch], c1 = ck[4 * ch + 1], c2 = ck[4 * ch + 2], c3 = ck[4 * ch + 3];
+    float o[TT];
+#pragma unroll
+    for (int t = 0; t < TT; ++t) o[t] = silu_f(x[t] * c0 + x[t + 1] * c1 + x[t + 2] * c2 + x[t + 3] * c3);
+    if (b < 32) {
+#pragma unroll
+        for (int t = 0; t < TT; ++t) { const float ss = warp_sum(o[t] * o[t]); if ((tid & 31) == 0) ps[t][tid >> 5] = ss; }
+        __syncthreads();
+#pragma unroll
+        for (int t = 0; t < TT; ++t) o[t] *= 1.0f / fmaxf(sqrtf(ps[t][0] + ps[t][1] + ps[t][2] + ps[t][3]), 1e-6f);
+    }
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+        const int k = k0 + t;
+        if (k < K) {
+            qkv[(size_t) k * QKV + ch] = o[t];
+            if (k >= K - 3) st_out[3 * ch + k - (K - 3)] = x[t + 3];
+        }
+    }
 }
 
 // gated delta net over many tokens: the keys, queries, values and gates of TT tokens are staged in shared memory once per block
@@ -1602,7 +1617,7 @@ struct Engine {
         if (y.recr) {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
                 P("gate", (gate_wide_kernel<<<dim3(12, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
-                P("conv", (convqk_wide_kernel<<<dim3(80, K), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
+                P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
                 P("gdn", (gdn_wide_kernel<16><<<dim3(48, 4), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
             } else {
                 if (!gfuse) P("gate", (gate_kernel<<<dim3(96, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
