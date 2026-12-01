@@ -69,7 +69,7 @@ def run(variants="mma;dp4a=cur:TR_MMA=0", ks="1,2,3,4,5,6,7,8", prof="", reps=1,
             p = subprocess.run([sys.executable, "/tmp/vl_child.py", lib, ks], capture_output=True, text=True, env={**os.environ, **env})
             out += f"=== rep {rep} variant {label} {env}\n" + p.stdout + (p.stderr[-3000:] if p.returncode else "")
             if prof:
-                p = subprocess.run([sys.executable, "/tmp/vl_child.py", lib, prof], capture_output=True, text=True, env={**os.environ, **env, "TR_PROF": "1", "TR_REP": "8"})
+                p = subprocess.run([sys.executable, "/tmp/vl_child.py", lib, prof], capture_output=True, text=True, env={**os.environ, **env, "TR_PROF": "1", "TR_REP": os.environ.get("VL_REP", "8")})
                 out += f"--- profile {label}\n" + p.stderr[-9000:]
             print(out, flush=True); out = ""
 

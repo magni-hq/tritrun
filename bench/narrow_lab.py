@@ -50,9 +50,9 @@ int main(int argc, char** argv) {
 '''
 # the tensor-core launch of the current source (overridable by variants)
 MMA_LAUNCH = ("{ const size_t sm = (size_t) wg * MMA_GB * 16; "
-              "mvm_mma_kernel<1, false><<<dim3(yrows / 256, parts), 256, sm, st>>>(W, A, d8, sa, Y, G, parts, yrows, K, ss, ga, wg); }")
+              "mvm_mma_kernel<1, false><<<dim3(yrows / 256, parts), 256, sm, st>>>(W, A, d8, sa, Y, G, parts, yrows, K, ss, ga, wg, 4); }")
 
-LB = ("__global__ __launch_bounds__(256, 3) void mvm_mma_kernel", "__global__ __launch_bounds__(256, 2) void mvm_mma_kernel")
+LB = ("__global__ __launch_bounds__(256, 2) void mvm_mma_kernel", "__global__ __launch_bounds__(256, 3) void mvm_mma_kernel")   # lb3: 3 blocks per SM
 FLOAT = ("""                            const float x = __int_as_float(D[p]) - F_MAGIC_F;                // = (float) (isum - ss), exactly
                             if (q == 0) fp[j][f][p] = 0.0f;
                             fp[j][f][p] += ((p & 1) ? s1 : s0) * x;""",
@@ -65,11 +65,11 @@ STAGE = [("uint4 (*stg)[2][2][16] = sD[wp];", "uint4 (*stg)[2][2][16] = sD[wp]; 
 SYNC = ("                __syncwarp();                                   // the previous sub-block's fragments have been read\n", "")
 VARIANTS = {                                                    # name: (source replacements, launch or None)
     "base": ([], None),
-    "lb2": ([LB], None),
-    "lb2_nofloat": ([LB, FLOAT], None),
-    "lb2_nostage": ([LB] + STAGE, None),
-    "lb2_nostage_nofloat": ([LB, FLOAT] + STAGE, None),
-    "rt2": ([LB], "{ const size_t sm = (size_t) wg * MMA_GB * 16; mvm_mma_kernel<2, false><<<dim3(yrows / 512, parts), 256, sm, st>>>(W, A, d8, sa, Y, G, parts, yrows, K, ss, ga, wg); }"),
+    "lb3": ([LB], None),
+    "nofloat": ([FLOAT], None),
+    "nostage": (STAGE, None),
+    "nostage_nofloat": ([FLOAT] + STAGE, None),
+    "rt2": ([], "{ const size_t sm = (size_t) wg * MMA_GB * 16; mvm_mma_kernel<2, false><<<dim3(yrows / 512, parts), 256, sm, st>>>(W, A, d8, sa, Y, G, parts, yrows, K, ss, ga, wg, 4); }"),
 }
 
 def build(arch, variant, spec):

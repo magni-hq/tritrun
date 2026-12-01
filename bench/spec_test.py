@@ -146,6 +146,9 @@ def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=Non
                 if D and sum(h): line += "; P(>=k accepted) " + " ".join(f"{sum(h[k:]) / sum(h):.3f}" for k in range(1, D + 1))
                 ph = [sum(r["hist"][i] for r in rs) for i in (11, 9, 10)]
                 if D and sum(ph) and rounds: line += "; ms/round draft {:.3f} verify {:.3f} commit+catch-up {:.3f}".format(*[x / rounds * 1e3 for x in ph])
+                if D == 0:                                      # how many generated tokens a draft vocabulary of the first N ids covers
+                    toks_all = [x for r in rs for x in r["seq"]]
+                    line += "; ids below 8K/16K/32K/64K: " + "/".join(f"{sum(x < n for x in toks_all) / max(1, len(toks_all)):.3f}" for n in (8192, 16384, 32768, 65536))
                 line += "; " + ("all outputs identical to plain greedy" if not bad else f"MISMATCH (run, prompt, first divergence, len, plain len): {bad}")
                 print(line, flush=True)
     print(subprocess.run("nvidia-smi --query-gpu=memory.used --format=csv,noheader", shell=True, capture_output=True, text=True).stdout, flush=True)
