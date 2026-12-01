@@ -124,6 +124,7 @@ struct PrepArgs {
     int n; int G; int wide;
     signed char* A; float* d8; int* sa;     // A [k][G][128] int8 planes, d8 [k][G][4] sub-block scales, sa [k][G][4] sub-block sums
                                             // wide: A in the word order of mvm_tile_kernel, sa slot 0 = group correction (float)
+    const float* apart; const float2* aml; const float* agate; const int* aposd; int asp, asmax, ak;   // mode 4: split attention
 };
 
 // byte position inside the 128-byte activation record of one group: words permuted to match the trit decode order
@@ -200,6 +201,22 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
             v[i] = silu_f(z[i]) * (v[i] * irms * a.w[tid & 127]);
         }
         __syncthreads();
+    } else if (mode == 4) {                                     // attention output: the splits of attn_split_kernel combined in order, times the gate
+        const int S = (*a.aposd + a.ak + a.asp - 1) / a.asp;    // splits that hold positions of the step
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int h = seg * 4 + i;                          // 4 heads of 256 per segment
+            const size_t r = ((size_t) k * 24 + h) * a.asmax;
+            float M = -1e30f;
+            for (int q = 0; q < S; ++q) M = fmaxf(M, a.aml[r + q].x);
+            float l = 0.0f, o = 0.0f;
+            for (int q = 0; q < S; ++q) {
+                const float2 st = a.aml[r + q];
+                const float wq = expf(st.x - M);
+                l += st.y * wq; o += a.apart[(r + q) * 256 + tid] * wq;
+            }
+            v[i] = o / l * a.agate[(size_t) k * D_INNER + h * 256 + tid];
+        }
     } else {
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = a.src[(size_t) k * a.n + base + tid + 256 * i];
@@ -992,6 +1009,183 @@ __global__ __launch_bounds__(256, 1) void attn_kernel(const float* Q, const floa
     }
 }
 
+// narrow steps (K <= 8): attention split over the KV range (flash decoding).  Block (kv head, split of SP positions) scores its
+// positions against the 6 query heads of the kv head and the step's tokens, in chunks of AS_CP positions staged in shared memory
+// (NB = 2: the next chunk loads while this one is used), with the softmax kept online across chunks; it leaves per (token, head,
+// split) the maximum, the sum of exponentials and the unnormalised output, and prep mode 4 combines the splits in order and
+// applies the gate.  A (token, head) pair is evaluated the same way whatever the other tokens of the step are (masked positions
+// add exact zeros, chunks past a token's position leave its state unchanged), so narrow steps stay bit-identical.  The grid
+// covers the whole context; splits past the step return at once.
+// Roles: pair q (= token * 6 + head) is scored by warp q % 8, whose lanes hold 4 positions x a quarter of the dimensions; the warp
+// keeps the pair's running maximum and sum.  Values: thread owns 2 dimensions for one half of each chunk's positions.
+static const int AS_NT = 256, AS_TT = 4, AS_CP = 32, AS_KS = 264;  // threads; tokens per pass; positions per chunk; padded key row (halves)
+#define AS_SMEM(NB) ((AS_TT * 6 * 256 + AS_TT * 6 * AS_CP + AS_TT * 6) * 4 + (NB) * AS_CP * (AS_KS + 256) * 2)
+__device__ __forceinline__ void as_copy16(void* s, const void* g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((u32) __cvta_generic_to_shared(s)), "l"(g) : "memory");
+#else
+    *(uint4*) s = *(const uint4*) g;
+#endif
+}
+__device__ __forceinline__ void as_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+template <int N> __device__ __forceinline__ void as_wait() {        // all but the N most recent groups complete
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
+#endif
+}
+__device__ __forceinline__ void h8_to_f(const uint4 w, float (&f)[8]) {
+    float2 t = __half22float2(*(const __half2*) &w.x); f[0] = t.x; f[1] = t.y;
+    t = __half22float2(*(const __half2*) &w.y); f[2] = t.x; f[3] = t.y;
+    t = __half22float2(*(const __half2*) &w.z); f[4] = t.x; f[5] = t.y;
+    t = __half22float2(*(const __half2*) &w.w); f[6] = t.x; f[7] = t.y;
+}
+template <int NB>
+__global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
+                                                           float* part, float2* ml, const int* posd, int pos) {
+    constexpr int NU = AS_TT * 6 / 8;                           // pairs per warp
+    extern __shared__ __align__(16) float as_smem[];
+    float* sQ = as_smem;                                        // [pair][256]: queries, pair = token * 6 + head of this kv head
+    float* sS = sQ + AS_TT * 6 * 256;                           // [pair][AS_CP]: exponentials of the chunk
+    float* sC = sS + AS_TT * 6 * AS_CP;                         // [pair]: rescale of the running output for this chunk
+    half* sK0 = (half*) (sC + AS_TT * 6);                       // NB x [AS_CP][AS_KS] keys, then NB x [AS_CP][256] values
+    half* sV0 = sK0 + NB * AS_CP * AS_KS;
+    pdl_launch();
+    pdl_wait();
+    if (posd) pos = *posd;
+    const int g = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int Lmax = pos + K, p0 = s * SP;                      // positions 0..Lmax-1 hold keys and values
+    if (p0 >= Lmax) return;
+    const int pend = min(p0 + SP, Lmax), nch = (pend - p0 + AS_CP - 1) / AS_CP;
+    const half* Kp = kc + (size_t) g * ctx * 256;
+    const half* Vp = vc + (size_t) g * ctx * 256;
+    // chunk c into buffer b: 16-byte pieces; values past the step are zeroed (their exponentials are 0, and 0 * 0 adds nothing)
+#define AS_LOAD(c, b) for (int i = tid; i < AS_CP * 32; i += AS_NT) { const int r = i >> 5, q = i & 31, p = p0 + (c) * AS_CP + r; \
+        half* sk = sK0 + (b) * AS_CP * AS_KS + r * AS_KS + q * 8; half* sv = sV0 + (b) * AS_CP * 256 + r * 256 + q * 8; \
+        if (p < pend) { as_copy16(sk, Kp + (size_t) p * 256 + q * 8); as_copy16(sv, Vp + (size_t) p * 256 + q * 8); } \
+        else *(uint4*) sv = make_uint4(0, 0, 0, 0); }
+    const int pg = lane & 7, dq = lane >> 3;                    // scores: positions pg + 8 i, dimensions 64 dq ..
+    const int vd = 2 * (tid & 127), vh = tid >> 7;              // values: dimensions vd, vd + 1; positions 16 vh .. 16 vh + 15
+    for (int t0 = 0; t0 < K; t0 += AS_TT) {
+        const int nt = min(AS_TT, K - t0), np = nt * 6;
+        __syncthreads();                                        // the previous pass is done with shared memory
+        AS_LOAD(0, 0) as_commit();
+        if (NB == 2) { if (nch > 1) AS_LOAD(1, 1) as_commit(); }
+        for (int i = tid; i < np * 64; i += AS_NT) ((float4*) sQ)[i] = ((const float4*) Q)[((size_t) (t0 + i / 384) * 24 + g * 6) * 64 + i % 384];
+        float mrun[NU], lrun[NU], acc[AS_TT * 6][2];
+#pragma unroll
+        for (int u = 0; u < NU; ++u) { mrun[u] = -1e30f; lrun[u] = 0.0f; }
+#pragma unroll
+        for (int q = 0; q < AS_TT * 6; ++q) acc[q][0] = acc[q][1] = 0.0f;
+        for (int c = 0; c < nch; ++c) {
+            const int b = NB == 2 ? (c & 1) : 0, pc = p0 + c * AS_CP;
+            const half* sK = sK0 + b * AS_CP * AS_KS;
+            const half* sV = sV0 + b * AS_CP * 256;
+            if (NB == 2) as_wait<1>(); else as_wait<0>();
+            __syncthreads();                                    // chunk c (and the queries) are in shared memory
+            {                                                   // scores and the online softmax of this warp's pairs
+                float sc[NU][4];
+#pragma unroll
+                for (int u = 0; u < NU; ++u) sc[u][0] = sc[u][1] = sc[u][2] = sc[u][3] = 0.0f;
+#pragma unroll 2
+                for (int d8 = 0; d8 < 8; ++d8) {
+                    const int d = dq * 64 + d8 * 8;
+                    float kf[4][8];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) h8_to_f(*(const uint4*) (sK + (pg + 8 * i) * AS_KS + d), kf[i]);
+#pragma unroll
+                    for (int u = 0; u < NU; ++u) {
+                        const int q = warp + 8 * u;
+                        if (q < np) {
+                            const float4 qa = *(const float4*) &sQ[q * 256 + d], qb = *(const float4*) &sQ[q * 256 + d + 4];
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                float x = sc[u][i];
+                                x = fmaf(qa.x, kf[i][0], x); x = fmaf(qa.y, kf[i][1], x); x = fmaf(qa.z, kf[i][2], x); x = fmaf(qa.w, kf[i][3], x);
+                                x = fmaf(qb.x, kf[i][4], x); x = fmaf(qb.y, kf[i][5], x); x = fmaf(qb.z, kf[i][6], x); x = fmaf(qb.w, kf[i][7], x);
+                                sc[u][i] = x;
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < NU; ++u) {
+                    const int q = warp + 8 * u;
+                    if (q < np) {
+                        float x[4], cm = -1e30f;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {           // quarters: (dq 0 + dq 1) + (dq 2 + dq 3), the same in every lane
+                            float y = sc[u][i];
+                            y += __shfl_xor_sync(0xFFFFFFFFu, y, 8);
+                            y += __shfl_xor_sync(0xFFFFFFFFu, y, 16);
+                            const int p = pc + pg + 8 * i;
+                            x[i] = (p < pend && p <= pos + t0 + q / 6) ? y * 0.0625f : -1e30f;
+                            cm = fmaxf(cm, x[i]);
+                        }
+#pragma unroll
+                        for (int o = 1; o < 8; o <<= 1) cm = fmaxf(cm, __shfl_xor_sync(0xFFFFFFFFu, cm, o));
+                        const float mn = fmaxf(mrun[u], cm), r = expf(mrun[u] - mn);
+                        float l = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float e = x[i] > -1e29f ? expf(x[i] - mn) : 0.0f;
+                            l += e;
+                            if (dq == 0) sS[q * AS_CP + pg + 8 * i] = e;
+                        }
+#pragma unroll
+                        for (int o = 1; o < 8; o <<= 1) l += __shfl_xor_sync(0xFFFFFFFFu, l, o);
+                        mrun[u] = mn; lrun[u] = lrun[u] * r + l;
+                        if (lane == 0) sC[q] = r;
+                    }
+                }
+            }
+            __syncthreads();                                    // exponentials and rescales visible
+#pragma unroll
+            for (int q = 0; q < AS_TT * 6; ++q) if (q < np) { const float r = sC[q]; acc[q][0] *= r; acc[q][1] *= r; }
+#pragma unroll 2
+            for (int pp = 16 * vh; pp < 16 * vh + 16; pp += 4) {
+                float2 v[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) v[u] = __half22float2(*(const __half2*) &sV[(pp + u) * 256 + vd]);
+#pragma unroll
+                for (int q = 0; q < AS_TT * 6; ++q) if (q < np) {
+                    const float4 e = *(const float4*) &sS[q * AS_CP + pp];
+                    float x0 = acc[q][0], x1 = acc[q][1];
+                    x0 = fmaf(e.x, v[0].x, x0); x1 = fmaf(e.x, v[0].y, x1);
+                    x0 = fmaf(e.y, v[1].x, x0); x1 = fmaf(e.y, v[1].y, x1);
+                    x0 = fmaf(e.z, v[2].x, x0); x1 = fmaf(e.z, v[2].y, x1);
+                    x0 = fmaf(e.w, v[3].x, x0); x1 = fmaf(e.w, v[3].y, x1);
+                    acc[q][0] = x0; acc[q][1] = x1;
+                }
+            }
+            __syncthreads();                                    // buffer b, the exponentials and the rescales are free
+            if (NB == 2) { if (c + 2 < nch) AS_LOAD(c + 2, b) as_commit(); }
+            else if (c + 1 < nch) { AS_LOAD(c + 1, 0) as_commit(); }
+        }
+        // results: the second half of the positions is added to the first through shared memory (the tile buffers are free)
+        as_wait<0>();
+        float* sH = (float*) sK0;                               // [pair][256]
+        if (vh == 1) {
+#pragma unroll
+            for (int q = 0; q < AS_TT * 6; ++q) if (q < np) *(float2*) &sH[q * 256 + vd] = make_float2(acc[q][0], acc[q][1]);
+        }
+#pragma unroll
+        for (int u = 0; u < NU; ++u) { const int q = warp + 8 * u; if (q < np && lane == 0) ml[((size_t) (t0 + q / 6) * 24 + g * 6 + q % 6) * smax + s] = make_float2(mrun[u], lrun[u]); }
+        __syncthreads();
+        if (vh == 0) {
+#pragma unroll
+            for (int q = 0; q < AS_TT * 6; ++q) if (q < np) {
+                const float2 h = *(const float2*) &sH[q * 256 + vd];
+                *(float2*) &part[(((size_t) (t0 + q / 6) * 24 + g * 6 + q % 6) * smax + s) * 256 + vd] = make_float2(acc[q][0] + h.x, acc[q][1] + h.y);
+            }
+        }
+    }
+#undef AS_LOAD
+}
+
 // packed argmax: key = (order-preserving value bits) << 32 | (~index), so ties keep the lowest index; one atomic per warp
 __global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out) {
     const int k = blockIdx.y;
@@ -1320,6 +1514,7 @@ struct Engine {
     ssq_t* ssq = nullptr;                            // [2*64+2][KMAX] sums of squares, one slot per norm input
     ssq_t* slot(int s) { return ssq + (size_t) s * KMAX; }
     float rope_base = 1e7f;
+    int asp = 128, asmax = 32, as_nb = 1, cc_major = 0; float2* aml = nullptr;  // narrow-step attention: positions per split, splits for the whole context, (max, sum) per split
     int cur = 0;                                     // active recurrent-state copy
     size_t dev_bytes = 0;
 
@@ -1383,7 +1578,7 @@ struct Engine {
     void load(const char* path, int ctx_, bool with_mtp) {
         f.open(path);
         ctx = ctx_;
-        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); }
+        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
         const auto& vw = f.kv.at("prism.hadamard.sign_widths").nums; const auto& sv = f.kv.at("prism.hadamard.sign_values").nums;
         size_t o = 0;
@@ -1449,7 +1644,13 @@ struct Engine {
         rx = dalloc((size_t) KMAX * D_MODEL); irms = dalloc(KMAX); CK(cudaMalloc(&ssq, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t)));
         CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 128)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16));
         wide_cap = 0; for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) wide_cap = std::max(wide_cap, m->yrows);
-        { size_t mx = 0; for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, KMAX }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); }
+        asp = AS_CP * ((ctx + 64 * AS_CP - 1) / (64 * AS_CP)); asmax = (ctx + asp - 1) / asp;     // at most 64 splits
+        as_nb = cc_major >= 8 ? 2 : 1;                     // cp.async double buffering from sm_80
+        if (as_nb == 2) CK(cudaFuncSetAttribute(attn_split_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2)));
+        else CK(cudaFuncSetAttribute(attn_split_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1)));
+        CK(cudaMalloc(&aml, (size_t) 8 * 24 * asmax * sizeof(float2)));
+        { size_t mx = (size_t) 8 * 24 * asmax * 256;        // also holds the split attention's partial outputs
+          for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, KMAX }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); }
         y_logits = dalloc((size_t) KLOG * out.yrows);
         qkv = dalloc((size_t) KMAX * QKV); gout = dalloc((size_t) KMAX * D_INNER); gated = dalloc((size_t) KMAX * D_INNER);
         // attention layers use the recurrent layers' scratch (24 x 256 = 6144 = D_INNER values per token each)
@@ -1519,7 +1720,7 @@ struct Engine {
     }
     // --- launches ---
     void prep(int mode, const float* src, int n, int ncols, int parts, int yrows, const float* sgn, const float* w, int upoff, const float* yp, int K, ssq_t* ss = nullptr) {
-        PrepArgs a; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8; a.A = A; a.d8 = d8; a.sa = sa;
+        PrepArgs a{}; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8; a.A = A; a.d8 = d8; a.sa = sa;
         klaunch(K <= 8, prep_kernel, dim3(n / 1024, K), dim3(256), 0, st, a, mode);
     }
     // residual update + RMS-norm input of the next block: adds the partial results of matrix m (null = nothing pending)
@@ -1559,6 +1760,16 @@ struct Engine {
     }
 
 #define P(name, ...) { PROF_BEGIN(st); for (int _i = 0; _i < (g_prof ? g_rep : 1); ++_i) { __VA_ARGS__; } PROF_END(st, name); }
+    // narrow-step attention of layer y: split partials into ybuf (free between attn_prep and mvmB), then prep mode 4 combines them
+    void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl) {
+        if (as_nb == 2) klaunch(pdl, attn_split_kernel<2>, dim3(4, asmax), dim3(AS_NT), (size_t) AS_SMEM(2), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos);
+        else klaunch(pdl, attn_split_kernel<1>, dim3(4, asmax), dim3(AS_NT), (size_t) AS_SMEM(1), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos);
+    }
+    void prep_attn(int K, bool pdl) {
+        PrepArgs a{}; a.signs = signs[1]; a.n = D_INNER; a.G = D_INNER / 128; a.A = A; a.d8 = d8; a.sa = sa;
+        a.apart = ybuf; a.aml = aml; a.agate = gate; a.aposd = d_pos; a.asp = asp; a.asmax = asmax; a.ak = K;
+        klaunch(pdl, prep_kernel, dim3(D_INNER / 1024, K), dim3(256), 0, st, a, 4);
+    }
     void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr, bool pdl = false) {
         if (K == 1) klaunch(pdl, attn_kernel<1>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else if (K <= 4) klaunch(pdl, attn_kernel<4>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
@@ -1587,8 +1798,13 @@ struct Engine {
             P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
         } else {
             P("attn_prep", klaunch(K <= 8, attn_prep_kernel, dim3(32, K), dim3(256), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.qnorm, (const float*) y.knorm, Q, gate, y.kc, y.vc, ctx, pos, rope_base, 0, (const int*) d_pos));
-            P("attn", attn(Q, gate, y.kc, y.vc, pos, attn_out, K, 0, d_pos, K <= 8));
-            P("prep_wo", prep(3, attn_out, D_INNER, D_INNER, 0, 0, signs[1], nullptr, 0, nullptr, K));
+            if (K <= 8) {
+                P("attn", attn_split(y.kc, y.vc, K, d_pos, pos, true));
+                P("prep_wo", prep_attn(K, true));
+            } else {
+                P("attn", attn(Q, gate, y.kc, y.vc, pos, attn_out, K, 0, d_pos));
+                P("prep_wo", prep(3, attn_out, D_INNER, D_INNER, 0, 0, signs[1], nullptr, 0, nullptr, K));
+            }
         }
         P("mvmB", mvm(y.B, K));
         P("prep_norm", prep_norm(&y.B, y.post_norm, K, sP));
@@ -1810,8 +2026,22 @@ double tr_test_attn(void* p, int il, int L, int K) {
     for (size_t i = 0; i < nk; ++i) { kh[i] = __float2half((rand() % 2000 - 1000) / 1000.0f * 1.5f); vh[i] = __float2half((rand() % 2000 - 1000) / 1000.0f); kf[i] = __half2float(kh[i]); vf[i] = __half2float(vh[i]); }
     CK(cudaMemcpy(e->Q, q.data(), nq * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(e->gate, g.data(), nq * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(y.kc, kh.data(), nk * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(y.vc, vh.data(), nk * 2, cudaMemcpyHostToDevice));
-    const int ps = L > 0 && K <= 8 ? 1 : 0;               // also exercises the first-visible-position argument (wide steps never use it)
-    e->attn(e->Q, e->gate, y.kc, y.vc, L, e->attn_out, K, ps); e->sync(); CK(cudaMemcpy(a.data(), e->attn_out, nq * 4, cudaMemcpyDeviceToHost));
+    const int ps = 0;                                     // the trunk always attends from position 0
+    if (K <= 8) {                                         // narrow steps: the split kernel, its splits combined here as prep mode 4 does
+        e->attn_split(y.kc, y.vc, K, nullptr, L, false); e->sync();
+        const int S = (L + K + e->asp - 1) / e->asp;
+        std::vector<float> part((size_t) 8 * 24 * e->asmax * 256); std::vector<float2> ml((size_t) 8 * 24 * e->asmax);
+        CK(cudaMemcpy(part.data(), e->ybuf, part.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(ml.data(), e->aml, ml.size() * 8, cudaMemcpyDeviceToHost));
+        for (int k = 0; k < K; ++k) for (int h = 0; h < 24; ++h) {
+            const size_t r = ((size_t) k * 24 + h) * e->asmax; float M = -1e30f;
+            for (int q = 0; q < S; ++q) M = std::max(M, ml[r + q].x);
+            for (int d = 0; d < 256; ++d) {
+                float l = 0, o = 0;
+                for (int q = 0; q < S; ++q) { const float w = std::exp(ml[r + q].x - M); l += ml[r + q].y * w; o += part[(r + q) * 256 + d] * w; }
+                a[(size_t) k * D_INNER + h * 256 + d] = o / l * g[(size_t) k * D_INNER + h * 256 + d];
+            }
+        }
+    } else { e->attn(e->Q, e->gate, y.kc, y.vc, L, e->attn_out, K, ps); e->sync(); CK(cudaMemcpy(a.data(), e->attn_out, nq * 4, cudaMemcpyDeviceToHost)); }
     double worst = 0, scale = 0;
     std::vector<double> ref(nq, 0.0);
     for (int h = 0; h < 24; ++h) for (int k = 0; k < K; ++k) {
