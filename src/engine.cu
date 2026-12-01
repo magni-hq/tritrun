@@ -1548,8 +1548,9 @@ struct Mtp {
 };
 
 static bool g_prof = getenv("TR_PROF") != nullptr;
-// narrow steps of TR_MMA..8 tokens use the tensor-core kernel (default 2; TR_MMA=0: the dp4a kernels only); TR_MMA_RT: rows per thread
-static const int g_mma_min = getenv("TR_MMA") ? atoi(getenv("TR_MMA")) : 2;
+// narrow steps of TR_MMA..8 tokens use the tensor-core kernel (TR_MMA=0: the dp4a kernels only).  Default 2, but 5 on sm_75: there the
+// mma is emulated by four m8n8k16 and shared memory is slower, so dp4a is faster up to 4 tokens.  TR_MMA_RT: rows per thread
+static int g_mma_min = getenv("TR_MMA") ? atoi(getenv("TR_MMA")) : -1;                // -1: chosen by the engine for the device
 static const int g_mma_rt = getenv("TR_MMA_RT") ? atoi(getenv("TR_MMA_RT")) : 1;
 static bool mma_ok(int K) { return g_mma_min > 0 && K >= g_mma_min && K <= 8; }
 // attention of 5..8 tokens in two groups of 4 per head (TR_ATTN_SPLIT=0: one group of 8); the reduction order does not depend on the group
@@ -1658,6 +1659,7 @@ struct Engine {
         f.open(path);
         ctx = ctx_;
         { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount;
+          if (g_mma_min < 0) g_mma_min = pr.major * 10 + pr.minor < 80 ? 5 : 2;
           // tensor-core narrow steps: activation window (groups) that leaves room for 2 blocks per SM (the register limit)
           mma_wg = std::max(4, std::min(24, (int) ((pr.sharedMemPerMultiprocessor / 2 - 8192 * (g_mma_rt == 2 ? 2 : 1) - 1024) / (MMA_GB * 16)))); }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
@@ -2264,7 +2266,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) (last_K - 1) * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
     // speculation driven by the GPU: a round is one graph of D draft rows (draft tokens and their embedding rows stay on the device) and one
     // verification step, then a single synchronisation; the rollback replay and the MTP catch-up are queued with the next round
-    static const bool sprof = getenv("TR_SPEC_PROF") != nullptr;       // time the phases of a round (synchronised): spec_hist[9..11]
+    static const bool sprof = getenv("TR_SPEC_PROF") != nullptr;       // time the phases of a round (synchronised): spec_hist[9..11], rounds timed [12]
     auto tnow = [] { return std::chrono::steady_clock::now(); };
     auto tsec = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
     // adaptive draft length (TR_SPEC_FIXED=1: always D): the first rounds measure the cost of a draft row, and of verification plus
@@ -2310,7 +2312,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         e->mtp_catchup(e->hlast, nullptr, a, pos + 1, e->tok_rows + 1120);
         CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) a * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
         if (timed) {
-            e->sync(); const double tt = tsec(t0, tnow()); e->spec_hist[10] += tt;
+            e->sync(); const double tt = tsec(t0, tnow()); e->spec_hist[10] += tt; e->spec_hist[12] += 1;
             if (calib > 0) {                                    // the first rounds capture graphs: keep the smallest measurement
                 if (dr == D) { t_row = std::min(t_row, td / dr); t_hi = std::min(t_hi, tv + tt); } else t_lo = std::min(t_lo, tv + tt);
                 --calib;

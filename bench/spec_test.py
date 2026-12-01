@@ -109,6 +109,7 @@ def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=Non
     toks = {s: toks[s] for s in sets}
     print(gname, {s: [len(t) for t, _ in p] for s, p in toks.items()}, "drafts", drafts, "variants", [(l, e) for l, _, e in vs], flush=True)
     allres = {}
+    vs_env = [(l, e) for l, _, e in vs]
     for rep in range(reps):
         for label, lib, env in vs:
             cfg = {"lib": lib, "w": W, "ctx": ctx, "max_new": max_new, "drafts": drafts, "sets": toks}
@@ -125,6 +126,7 @@ def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=Non
     def divergence(a, b): return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
     for label, runs in allres.items():
         print(f"===== {gname} variant {label}", flush=True)
+        TIMED = "TR_SPEC_PROF" in dict(vs_env).get(label, {})
         for s in sets:
             for D in drafts:
                 bad = []
@@ -144,8 +146,8 @@ def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=Non
                 line = f"[{s}] D={D}: decode-only {sorted(tps)[len(tps) // 2]:.2f} tok/s (runs {', '.join(f'{x:.2f}' for x in tps)}); tokens {sum(len(r['seq']) for r in rs)}"
                 if D: line += f"; rounds {rounds:.0f}, drafts/round {dr / max(1, rounds):.2f}, accept rate {acc / max(1, dr):.3f}, tokens/round {1 + acc / max(1, rounds):.3f}"
                 if D and sum(h): line += "; P(>=k accepted) " + " ".join(f"{sum(h[k:]) / sum(h):.3f}" for k in range(1, D + 1))
-                ph = [sum(r["hist"][i] for r in rs) for i in (11, 9, 10)]
-                if D and sum(ph) and rounds: line += "; ms/round draft {:.3f} verify {:.3f} commit+catch-up {:.3f}".format(*[x / rounds * 1e3 for x in ph])
+                ph = [sum(r["hist"][i] for r in rs) for i in (11, 9, 10)]; nt = sum(r["hist"][12] for r in rs)
+                if D and nt and TIMED: line += "; ms/round draft {:.3f} verify {:.3f} commit+catch-up {:.3f} ({:.0f} timed rounds)".format(*[x / nt * 1e3 for x in ph], nt)
                 if D == 0:                                      # how many generated tokens a draft vocabulary of the first N ids covers
                     toks_all = [x for r in rs for x in r["seq"]]
                     line += "; ids below 8K/16K/32K/64K: " + "/".join(f"{sum(x < n for x in toks_all) / max(1, len(toks_all)):.3f}" for n in (8192, 16384, 32768, 65536))
