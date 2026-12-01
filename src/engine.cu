@@ -28,6 +28,9 @@ static const int CH = 1024;            // rows per chunk
 #ifndef PARTS_HALF
 #define PARTS_HALF 2                   // column partitions x chunks per SM, in halves
 #endif
+#ifndef PS_SPLIT
+#define PS_SPLIT 16                    // narrow steps: from this many column partitions, a residual's partial results are summed by a kernel of their own
+#endif
 #ifndef MVM_TRIG
 #define MVM_TRIG 1                     // where a narrow matmul lets its successor launch: 0 at the start, 1 after its main loop
 #endif
@@ -146,6 +149,9 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
     __shared__ float s[1024];
     const int k = blockIdx.y, seg = blockIdx.x, tid = threadIdx.x;
     const int base = seg * 1024;
+    float sg[4], wn[4];                                         // constants, read before waiting for the predecessor
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { sg[i] = a.signs[base + tid + 256 * i]; wn[i] = mode == 0 ? a.w[base + tid + 256 * i] : 0.0f; }
     pdl_launch();
     pdl_wait();
     float v[4];                                                 // elements tid + 256 i
@@ -162,7 +168,7 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
             const float x = a.src[(size_t) k * a.n + e] + t[i];
             if (a.parts) a.src[(size_t) k * a.n + e] = x;
             acc += x * x;
-            v[i] = x * a.w[e];
+            v[i] = x * wn[i];
         }
         if (a.ssq) {
             acc = warp_sum(acc);
@@ -222,7 +228,7 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
         for (int i = 0; i < 4; ++i) v[i] = a.src[(size_t) k * a.n + base + tid + 256 * i];
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] *= a.signs[base + tid + 256 * i];
+    for (int i = 0; i < 4; ++i) v[i] *= sg[i];
     // radix-4 Hadamard, high address bits first, so every thread ends with 4 consecutive elements
 #define HAD4(v) { const float a0_ = v[0] + v[1], a1_ = v[0] - v[1], a2_ = v[2] + v[3], a3_ = v[2] - v[3]; v[0] = a0_ + a2_; v[1] = a1_ + a3_; v[2] = a0_ - a2_; v[3] = a1_ - a3_; }
     HAD4(v)
@@ -297,17 +303,23 @@ __global__ __launch_bounds__(NT, 1) void mvm_kernel(const u32* W, const signed c
     if (GT && (int) blockIdx.y < ga.gy) {                             // gate block: one row, 256 threads
         const int row = blockIdx.y * gridDim.x + blockIdx.x;
         if (row >= GATE96 || tid >= 256) return;
+        const half* Wg = row < 48 ? ga.wb + (size_t) row * D_MODEL : ga.wa + (size_t) (row - 48) * D_MODEL;
+        constexpr int NE = D_MODEL / 256;                       // as gate_kernel: elements tid + 256 j, added in order of j
+        float wv[NE], nv[NE];
+#pragma unroll
+        for (int j = 0; j < NE; ++j) { wv[j] = __half2float(Wg[tid + 256 * j]); nv[j] = ga.nw[tid + 256 * j]; }   // constants
         pdl_wait();
 #pragma unroll
         for (int k = 0; k < K; ++k) ir[k] = ssq_rms_inv(ss[k], D_MODEL);
-        const half* Wg = row < 48 ? ga.wb + (size_t) row * D_MODEL : ga.wa + (size_t) (row - 48) * D_MODEL;
         float acc[K];
 #pragma unroll
-        for (int t = 0; t < K; ++t) acc[t] = 0;
-        for (int e = tid; e < D_MODEL; e += 256) {
-            const float w = __half2float(Wg[e]), nwe = ga.nw[e];
+        for (int t = 0; t < K; ++t) {
+            float xs[NE];
 #pragma unroll
-            for (int t = 0; t < K; ++t) acc[t] += w * (ga.x[(size_t) t * D_MODEL + e] * ir[t] * nwe);
+            for (int j = 0; j < NE; ++j) xs[j] = ga.x[(size_t) t * D_MODEL + tid + 256 * j];
+            acc[t] = 0;
+#pragma unroll
+            for (int j = 0; j < NE; ++j) acc[t] += wv[j] * (xs[j] * ir[t] * nv[j]);
         }
 #pragma unroll
         for (int t = 0; t < K; ++t) { const float a = warp_sum(acc[t]); if ((tid & 31) == 0) sds[t * 8 + (tid >> 5)] = a; }
@@ -653,8 +665,7 @@ __global__ void addres_kernel(float* x, const float* yp, int n, int parts, int y
     pdl_launch();
     pdl_wait();
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
-        float t = 0;
-        for (int p = 0; p < parts; ++p) t += yp[(size_t) (k * parts + p) * yrows + off + i];
+        const float t = part_sum(yp + (size_t) k * parts * yrows + off + i, parts, yrows);
         const float v = x[(size_t) k * n + i] + t;
         x[(size_t) k * n + i] = v;
         acc += v * v;
@@ -663,20 +674,38 @@ __global__ void addres_kernel(float* x, const float* yp, int n, int parts, int y
     if ((threadIdx.x & 31) == 0) atomicAdd(ssq + k, (ssq_t) llrint((double) acc * 65536.0));
 }
 
+// x[k][i] += partial results of the previous matrix, summed in partition order (as part_sum_n): spread over many blocks, so that
+// a prep that follows (with no partitions left to add) does not read many partitions from a few SMs
+__global__ __launch_bounds__(256) void sumres_kernel(float* x, const float* yp, int n, int parts, int yrows) {
+    const int k = blockIdx.y, i = blockIdx.x * 256 + threadIdx.x;
+    pdl_launch();
+    pdl_wait();
+    if (i < n) x[(size_t) k * n + i] += part_sum(yp + (size_t) k * parts * yrows + i, parts, yrows);
+}
+
 // F32 beta / alpha gate projections of the RMS-normalised activation
 __global__ void gate_kernel(const float* x, const ssq_t* ssq, const float* nw, const half* wb, const half* wa, float* out, int K) {
     __shared__ float part[8][8];
     const int k0 = blockIdx.y * 8, row = blockIdx.x;
     const int nk = min(8, K - k0);
     const half* W = row < 48 ? wb + (size_t) row * D_MODEL : wa + (size_t) (row - 48) * D_MODEL;
-    float acc[8], ir[8];
+    constexpr int NE = D_MODEL / 256;                           // elements tid + 256 j of a thread, added in order of j
+    float acc[8], wv[NE], nv[NE];
+#pragma unroll
+    for (int j = 0; j < NE; ++j) { wv[j] = __half2float(W[threadIdx.x + 256 * j]); nv[j] = nw[threadIdx.x + 256 * j]; }   // constants
     pdl_launch();
     pdl_wait();
-    for (int t = 0; t < 8; ++t) { acc[t] = 0; ir[t] = t < nk ? ssq_rms_inv(ssq[k0 + t], D_MODEL) : 0.0f; }
-    for (int e = threadIdx.x; e < D_MODEL; e += 256) {
-        const float w = __half2float(W[e]), nwe = nw[e];
 #pragma unroll
-        for (int t = 0; t < 8; ++t) if (t < nk) acc[t] += w * (x[(size_t) (k0 + t) * D_MODEL + e] * ir[t] * nwe);
+    for (int t = 0; t < 8; ++t) {                               // all loads of a token in flight together
+        acc[t] = 0;
+        if (t < nk) {
+            const float ir = ssq_rms_inv(ssq[k0 + t], D_MODEL);
+            float xs[NE];
+#pragma unroll
+            for (int j = 0; j < NE; ++j) xs[j] = x[(size_t) (k0 + t) * D_MODEL + threadIdx.x + 256 * j];
+#pragma unroll
+            for (int j = 0; j < NE; ++j) acc[t] += wv[j] * (xs[j] * ir * nv[j]);
+        }
     }
 #pragma unroll
     for (int t = 0; t < 8; ++t) if (t < nk) {
@@ -1724,7 +1753,13 @@ struct Engine {
         klaunch(K <= 8, prep_kernel, dim3(n / 1024, K), dim3(256), 0, st, a, mode);
     }
     // residual update + RMS-norm input of the next block: adds the partial results of matrix m (null = nothing pending)
-    void prep_norm(const Mvm* m, const float* w, int K, ssq_t* ss) { prep(0, rx, D_MODEL, D_MODEL, m ? eff_parts(*m, K) : 0, m ? m->yrows : 0, signs[0], w, 0, ybuf, K, ss); }
+    void prep_norm(const Mvm* m, const float* w, int K, ssq_t* ss) {
+        const int parts = m ? eff_parts(*m, K) : 0;
+        if (K <= 8 && parts >= PS_SPLIT) {                       // many partitions: summed by many blocks first (the same order)
+            klaunch(true, sumres_kernel, dim3(D_MODEL / 256, K), dim3(256), 0, st, rx, (const float*) ybuf, (int) D_MODEL, parts, m->yrows);
+            prep(0, rx, D_MODEL, D_MODEL, 0, 0, signs[0], w, 0, ybuf, K, ss);
+        } else prep(0, rx, D_MODEL, D_MODEL, parts, m ? m->yrows : 0, signs[0], w, 0, ybuf, K, ss);
+    }
     // column partitions used for K tokens (wider steps allow fewer groups per block because shared memory holds K activation records)
     // wide steps: column partitions that fill the SMs best (a block per SM at a time), without more partial rows than the largest matrix has
     int wide_parts(const Mvm& m, int K) const {
