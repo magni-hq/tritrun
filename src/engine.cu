@@ -1215,6 +1215,25 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
 #undef AS_LOAD
 }
 
+// L2 prefetch of the start of the next matrix of a narrow step, launched on a side branch of the step's graph as soon as the
+// previous matrix is done, so that the memory streams weights while the small kernels between the two run.  Order: the j-th group
+// of every column partition of the first wave of blocks, for all row chunks (28 KB each: the 7 words of 1024 rows), j = 0, 1, ...
+struct L2Pf { const char* w; int chunks, G, parts, P1, nseg, j0; };      // j0: first group (narrow K <= 2 matmuls load group 0 themselves)
+__global__ void l2pf_kernel(const L2Pf f) {
+    const int n = gridDim.x * blockDim.x;
+    for (int s = blockIdx.x * blockDim.x + threadIdx.x; s < f.nseg; s += n) {
+        const int c = s % f.chunks, p = (s / f.chunks) % f.P1, j = f.j0 + s / (f.chunks * f.P1);
+        const int g0 = (int) ((long long) p * f.G / f.parts), g1 = (int) ((long long) (p + 1) * f.G / f.parts);
+        if (g0 + j >= g1) continue;
+        const char* a = f.w + ((size_t) c * f.G + g0 + j) * 7 * CH * 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(a), "r"(7 * CH * 4) : "memory");
+#else
+        for (int o = 0; o < 7 * CH * 4; o += 128) asm volatile("prefetch.global.L2 [%0];" :: "l"(a + o));
+#endif
+    }
+}
+
 // packed argmax: key = (order-preserving value bits) << 32 | (~index), so ties keep the lowest index; one atomic per warp
 __global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out) {
     const int k = blockIdx.y;
@@ -1540,6 +1559,10 @@ struct Engine {
     ssq_t* am = nullptr; ssq_t* am_host = nullptr;    // argmax keys
     float* emb_host = nullptr; float* logits_host = nullptr;
     cudaStream_t st = nullptr;
+    cudaStream_t st2 = nullptr; cudaEvent_t ev_main = nullptr, ev_side = nullptr;   // side branch of narrow steps: L2 prefetch of the next matrix
+    int pf_on = 1, mvm_res[4] = { 0, 0, 0, 0 };     // resident narrow-matmul blocks per SM for K = 1, 2, 4, 8
+    double pf_frac[4] = { 0.1, 0.6, 0.1, 0.05 };     // bytes prefetched before matrix A, B, C, D of a layer, as a fraction of it
+    size_t pf_cap = 0;                               // and at most this many (a third of L2)
     ssq_t* ssq = nullptr;                            // [2*64+2][KMAX] sums of squares, one slot per norm input
     ssq_t* slot(int s) { return ssq + (size_t) s * KMAX; }
     float rope_base = 1e7f;
@@ -1607,7 +1630,7 @@ struct Engine {
     void load(const char* path, int ctx_, bool with_mtp) {
         f.open(path);
         ctx = ctx_;
-        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); }
+        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); pf_cap = (size_t) pr.l2CacheSize / 3; }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
         const auto& vw = f.kv.at("prism.hadamard.sign_widths").nums; const auto& sv = f.kv.at("prism.hadamard.sign_values").nums;
         size_t o = 0;
@@ -1617,6 +1640,15 @@ struct Engine {
             sign_host[idx] = s; signs[idx] = upload_f32(s.data(), w);
         }
         CK(cudaStreamCreate(&st));
+        CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&ev_main, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_side, cudaEventDisableTiming));
+        {
+            const char* e = getenv("TR_PF");                                     // TR_PF=0: off; TR_PF=a,b,c,d: other fractions
+            if (e) { if (!strcmp(e, "0")) pf_on = 0; else sscanf(e, "%lf,%lf,%lf,%lf", &pf_frac[0], &pf_frac[1], &pf_frac[2], &pf_frac[3]); }
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[0], mvm_kernel<1, 256, 1, true, false>, 256, MVM_SMEM(1, 40, 5)));
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[1], mvm_kernel<2, 256, 1, true, false>, 256, MVM_SMEM(2, 40, 5)));
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[2], mvm_kernel<4, 128, 4, false, false>, 128, MVM_SMEM(4, 40, 5)));
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[3], mvm_kernel<8, 256, 4, false, false>, 256, MVM_SMEM(8, 40, 5)));
+        }
         const int NL = 64;
         L.resize(NL);
         {
@@ -1786,6 +1818,19 @@ struct Engine {
         else mvm_tile_kernel<128><<<dim3(yrows / tile_rows(128), parts), TILE_NT, 0, st>>>(w, A, d8, sa, y, G, yrows, K, ss, parts);
     }
     void mvm(Mvm& m, int K, const ssq_t* ss = nullptr, GateArgs ga = GateArgs{}) { launch_mvm(m.w, ybuf, K, m.cols / 128, eff_parts(m, K), m.yrows, ss, ga); }
+    // narrow steps: once the matrix just launched is done, a kernel on a side branch prefetches the first `frac` of matrix m into
+    // L2 (the groups that its first wave of blocks reads first), while the small kernels between the two matrices run
+    void prefetch_next(const Mvm& m, int K, double frac) {
+        if (!pf_on || K > 8 || frac <= 0) return;
+        const int rows_blk = K <= 2 ? 256 : (K <= 4 ? 512 : 1024), nb = m.yrows / rows_blk, parts = eff_parts(m, K), G = m.cols / 128;
+        const int res = mvm_res[K <= 1 ? 0 : (K <= 2 ? 1 : (K <= 4 ? 2 : 3))] * n_sm;
+        L2Pf f; f.w = (const char*) m.w; f.chunks = m.chunks; f.G = G; f.parts = parts; f.P1 = std::min(parts, (res + nb - 1) / nb);
+        f.j0 = K <= 2 ? 1 : 0;                       // K <= 2: the matmul's blocks load their first group themselves before waiting
+        const double bytes = std::min(frac * m.bytes, (double) pf_cap);
+        f.nseg = std::min(f.P1 * m.chunks * ((G + parts - 1) / parts - f.j0), (int) (bytes / (7.0 * CH * 4)) + 1);
+        CK(cudaEventRecord(ev_main, st)); CK(cudaStreamWaitEvent(st2, ev_main, 0));
+        l2pf_kernel<<<4, 128, 0, st2>>>(f);
+    }
     void lm_head(int K, const ssq_t* ss, float* y) { launch_mvm(out.w, y, K, 40, eff_parts(out, K), out.yrows, ss); }
     void addres(Mvm& m, int K, ssq_t* ss) { klaunch(K <= 8, addres_kernel, dim3((D_MODEL + 1023) / 1024, K), dim3(256), 0, st, rx, (const float*) ybuf, (int) D_MODEL, eff_parts(m, K), m.yrows, 0, ss); }
     void gdn_part(int il, int K, const float* raw_in) {          // conv + gated delta net, reading conv/gdn from copy `cur`, writing copy cur^1
@@ -1820,6 +1865,7 @@ struct Engine {
 
         if (gfuse) { ga.x = rx; ga.nw = y.attn_norm; ga.wb = y.wb; ga.wa = y.wa; ga.out = y.g_raw; }
         P("mvmA", mvm(y.A, K, sA, ga));
+        prefetch_next(y.B, K, pf_frac[1]);
         if (y.recr) {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
                 P("gate", (gate_wide_kernel<<<dim3(12, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
@@ -1842,10 +1888,13 @@ struct Engine {
             }
         }
         P("mvmB", mvm(y.B, K));
+        prefetch_next(y.C, K, pf_frac[2]);
         P("prep_norm", prep_norm(&y.B, y.post_norm, K, sP));
         P("mvmC", mvm(y.C, K, sP));
+        prefetch_next(y.D, K, pf_frac[3]);
         P("prep_swiglu", prep(1, nullptr, D_FF, D_FF, eff_parts(y.C, K), y.C.yrows, signs[2], nullptr, D_FF, ybuf, K));
         P("mvmD", mvm(y.D, K));
+        if (il + 1 < 64) prefetch_next(L[il + 1].A, K, pf_frac[0]);
     }
 
     // runs K tokens at positions pos..; fills hlast, and logits_host if want_logits.  State written into copy cur^1 (not committed)
@@ -1886,6 +1935,7 @@ struct Engine {
             }
             else for (int k = 0; k < Kl; ++k) CK(cudaMemcpyAsync(logits_host + (size_t) k * n_vocab, y_logits + (size_t) k * out.yrows, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, st));
         }
+        if (pf_on && K <= 8) { CK(cudaEventRecord(ev_side, st2)); CK(cudaStreamWaitEvent(st, ev_side, 0)); }   // join the prefetch branch
     }
     void sync() { CK(cudaStreamSynchronize(st)); }
     // GPU argmax of K logit rows; result rows in am_host after sync()
