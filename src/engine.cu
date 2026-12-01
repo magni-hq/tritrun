@@ -408,6 +408,229 @@ __global__ __launch_bounds__(NT, 1) void mvm_kernel(const u32* W, const signed c
 }
 
 // ---------------------------------------------------------------------------------------------
+// narrow matmul with vector loads (same weight layout, same results as mvm_kernel): thread t owns the RPT consecutive rows
+// rowb + RPT t ..., so one RPT-word load fetches a weight word of all its rows (a warp request moves RPT x 128 contiguous bytes) and
+// each activation read from shared memory serves RPT rows.  PFD groups are requested ahead of the one being decoded.
+// The integer sums start at (1.5 * 2^23 - sub-block sum) as float bits, so int -> float is one exact FADD instead of a conversion,
+// and the last two bytes of a block are decoded into two digit words like the others (one dp4a each instead of byte extracts).
+// The per-group float combination is mvm_kernel's, in the same order, so every output is bit-identical.
+// ---------------------------------------------------------------------------------------------
+template <int RPT> struct VecW;
+template <> struct VecW<1> { typedef u32 T; __device__ static __forceinline__ u32 at(const u32& v, int) { return v; } };
+template <> struct VecW<2> { typedef uint2 T; __device__ static __forceinline__ u32 at(const uint2& v, int j) { return j ? v.y : v.x; } };
+template <> struct VecW<4> { typedef uint4 T; __device__ static __forceinline__ u32 at(const uint4& v, int j) { return j == 0 ? v.x : (j == 1 ? v.y : (j == 2 ? v.z : v.w)); } };
+// weight loads: LP 0 plain, 1 read-only path, 2 streaming (evict first), 3 no L1 allocation, 4 L2 evict-first policy (sm_80+).
+// The weights are read once per step: not allocating them in L1 is worth 5-12% on sm_86 / sm_120 (3 and 4 are plain loads on sm_75).
+#ifndef MVM_LP
+#define MVM_LP 3
+#endif
+// programmatic dependent launch: a kernel launched early waits here for the previous one (a no-op without the launch attribute)
+__device__ __forceinline__ void grid_dep_wait() {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+#if __CUDA_ARCH__ >= 800
+__device__ __forceinline__ unsigned long long l2_evict_first() { unsigned long long p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
+#endif
+template <int LP> __device__ __forceinline__ u32 ldw(const u32* p) {
+    if (LP == 1) return __ldg(p);
+    if (LP == 2) return __ldcs(p);
+#if __CUDA_ARCH__ >= 800
+    if (LP == 3) { u32 r; asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(p)); return r; }
+    if (LP == 4) { u32 r; asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(r) : "l"(p), "l"(l2_evict_first())); return r; }
+#endif
+    return *p;
+}
+template <int LP> __device__ __forceinline__ uint2 ldw(const uint2* p) {
+    if (LP == 1) return __ldg(p);
+    if (LP == 2) return __ldcs(p);
+#if __CUDA_ARCH__ >= 800
+    if (LP == 3) { uint2 r; asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p)); return r; }
+    if (LP == 4) { uint2 r; asm("ld.global.nc.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;" : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(l2_evict_first())); return r; }
+#endif
+    return *p;
+}
+template <int LP> __device__ __forceinline__ uint4 ldw(const uint4* p) {
+    if (LP == 1) return __ldg(p);
+    if (LP == 2) return __ldcs(p);
+#if __CUDA_ARCH__ >= 800
+    if (LP == 3) { uint4 r; asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p)); return r; }
+    if (LP == 4) { uint4 r; asm("ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(l2_evict_first())); return r; }
+#endif
+    return *p;
+}
+
+// one gate row (beta / alpha projection) per block, reduced exactly as by gate_kernel's 256 threads: virtual thread v = tid + NT h
+// sums elements v, v + 256, ...; then warp sums and the 8 warp partials in order
+template <int K, int NT>
+__device__ __forceinline__ void gate_block(const ssq_t* ss, const GateArgs& ga, float* red, const int tid) {
+    constexpr int VT = NT >= 256 ? 1 : 256 / NT;
+    const int row = blockIdx.y * gridDim.x + blockIdx.x;
+    if (row >= GATE96 || tid >= 256) return;
+    grid_dep_wait();
+    float ir[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) ir[k] = ssq_rms_inv(ss[k], D_MODEL);
+    const half* Wg = row < 48 ? ga.wb + (size_t) row * D_MODEL : ga.wa + (size_t) (row - 48) * D_MODEL;
+    float acc[VT][K];
+#pragma unroll
+    for (int h = 0; h < VT; ++h) {
+#pragma unroll
+        for (int t = 0; t < K; ++t) acc[h][t] = 0;
+        for (int e = tid + h * NT; e < D_MODEL; e += 256) {
+            const float w = __half2float(Wg[e]), nwe = ga.nw[e];
+#pragma unroll
+            for (int t = 0; t < K; ++t) acc[h][t] += w * (ga.x[(size_t) t * D_MODEL + e] * ir[t] * nwe);
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < VT; ++h)
+#pragma unroll
+        for (int t = 0; t < K; ++t) { const float a = warp_sum(acc[h][t]); if ((tid & 31) == 0) red[t * 8 + ((tid + h * NT) >> 5)] = a; }
+    __syncthreads();
+    if (tid < K) { float t = 0; for (int i = 0; i < 8; ++i) t += red[tid * 8 + i]; ga.out[tid * GATE96 + row] = t; }
+}
+
+// dot products of one 128-weight group of RPT rows with K activation records (shared memory, record gi of Gp per token)
+template <int K, int RPT, typename V>
+__device__ __forceinline__ void group_dot(const V (&w)[7], const u32* sA, const float* sds, const int* sss, const int Gp, const int gi, float (&acc)[RPT][K]) {
+    float4 ds[K]; int isum[RPT][K][4];
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        ds[k] = *(const float4*) (sds + (k * Gp + gi) * 4);
+        const int4 s4 = *(const int4*) (sss + (k * Gp + gi) * 4);
+        const int b0 = F_MAGIC_I - s4.x, b1 = F_MAGIC_I - s4.y, b2 = F_MAGIC_I - s4.z, b3 = F_MAGIC_I - s4.w;
+#pragma unroll
+        for (int j = 0; j < RPT; ++j) { isum[j][k][0] = b0; isum[j][k][1] = b1; isum[j][k][2] = b2; isum[j][k][3] = b3; }
+    }
+    u32 lo[RPT][4], hi[RPT][4], l2[RPT][2], h2[RPT][2];
+#pragma unroll
+    for (int j = 0; j < RPT; ++j) {
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { const u32 x = VecW<RPT>::at(w[q], j); lo[j][q] = x & 0x00FF00FFu; hi[j][q] = __byte_perm(x, 0, 0x4341); }
+#pragma unroll
+        for (int q = 0; q < 2; ++q) { const u32 x = VecW<RPT>::at(w[4 + q], j); l2[j][q] = x & 0x00FF00FFu; h2[j][q] = __byte_perm(x, 0, 0x4341); }
+    }
+    // bytes 0..15: 5 digit steps of 16 elements; one 128-bit activation load per token and step
+#pragma unroll
+    for (int n = 0; n < 5; ++n) {
+        uint4 a4[K];
+#pragma unroll
+        for (int k = 0; k < K; ++k) a4[k] = ((const uint4*) sA)[(k * Gp + gi) * 8 + n];
+#pragma unroll
+        for (int j = 0; j < RPT; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                u32 D; DIGIT_STEP(lo[j][q], hi[j][q], D)
+#pragma unroll
+                for (int k = 0; k < K; ++k) {
+                    const u32 aw = q == 0 ? a4[k].x : (q == 1 ? a4[k].y : (q == 2 ? a4[k].z : a4[k].w));
+                    isum[j][k][n >> 1] = __dp4a((int) D, (int) aw, isum[j][k][n >> 1]);
+                }
+            }
+    }
+    // bytes 16..23: 5 digit steps of 8 elements
+#pragma unroll
+    for (int n = 0; n < 5; ++n) {
+        const int sb = n < 2 ? 2 : 3;
+        uint2 a2[K];
+#pragma unroll
+        for (int k = 0; k < K; ++k) a2[k] = ((const uint2*) sA)[(k * Gp + gi) * 16 + 10 + n];
+#pragma unroll
+        for (int j = 0; j < RPT; ++j)
+#pragma unroll
+            for (int q = 0; q < 2; ++q) {
+                u32 D; DIGIT_STEP(l2[j][q], h2[j][q], D)
+#pragma unroll
+                for (int k = 0; k < K; ++k) isum[j][k][sb] = __dp4a((int) D, (int) (q == 0 ? a2[k].x : a2[k].y), isum[j][k][sb]);
+            }
+    }
+    // bytes 24, 25 (16-bit lanes): digit words (b24 d0, b25 d0, b24 d1, b25 d1) and (.. d2 .., .. d3 ..) = elements 120..127 in order
+    uint2 a3[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) a3[k] = ((const uint2*) sA)[(k * Gp + gi) * 16 + 15];
+#pragma unroll
+    for (int j = 0; j < RPT; ++j) {
+        const u32 x6 = VecW<RPT>::at(w[6], j);
+        u32 v = __byte_perm(x6, 0, 0x4140);
+        const u32 t0 = v * 3u; v = t0 & 0x00FF00FFu; const u32 t1 = v * 3u; v = t1 & 0x00FF00FFu; const u32 t2 = v * 3u; v = t2 & 0x00FF00FFu; const u32 t3 = v * 3u;
+        const u32 D0 = __byte_perm(t0, t1, 0x7531), D1 = __byte_perm(t2, t3, 0x7531);
+#pragma unroll
+        for (int k = 0; k < K; ++k) isum[j][k][3] = __dp4a((int) D1, (int) a3[k].y, __dp4a((int) D0, (int) a3[k].x, isum[j][k][3]));
+        const float dh = __half2float(__ushort_as_half((unsigned short) (x6 >> 16)));
+#pragma unroll
+        for (int k = 0; k < K; ++k) {
+            const float dq[4] = { ds[k].x, ds[k].y, ds[k].z, ds[k].w };
+            float f = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) f += dq[q] * (__int_as_float(isum[j][k][q]) - F_MAGIC_F);
+            acc[j][k] += dh * f;
+        }
+    }
+}
+
+template <int K, int NT, int RPT, int PFD, int LP, bool GT>
+__global__ __launch_bounds__(NT) void mvm_vec_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
+                                                     const int G, const int parts, const int yrows, const ssq_t* ss, const GateArgs ga) {
+    typedef typename VecW<RPT>::T V;
+    extern __shared__ __align__(16) u32 sA[];
+    const int gmax = (G + parts - 1) / parts;
+    float* sds = (float*) (sA + K * gmax * 32);
+    int* sss = (int*) (sds + K * gmax * 4);
+    const int tid = threadIdx.x;
+    if (GT && (int) blockIdx.y < ga.gy) { gate_block<K, NT>(ss, ga, sds, tid); return; }
+    const int part = blockIdx.y - (GT ? ga.gy : 0), rowb = blockIdx.x * NT * RPT;
+    const int g0 = (int) ((long long) part * G / parts), g1 = (int) ((long long) (part + 1) * G / parts);
+    const int Gp = g1 - g0;
+    constexpr int U = PFD + 1, VS = CH / RPT;                        // register buffers, vector stride of a weight word
+    const V* Wc = (const V*) (W + (size_t) (rowb / CH) * G * 7 * CH + (rowb % CH)) + tid;
+    V wb[U][7];
+#define VLOAD(b, g) { const V* p_ = Wc + (size_t) (g) * 7 * VS; _Pragma("unroll") for (int q = 0; q < 7; ++q) wb[b][q] = ldw<LP>(p_ + q * VS); }
+    // the first weights are requested before the activations are copied, so the two latencies overlap (and, with programmatic
+    // dependent launch, before the previous kernel has finished: weights do not depend on it, the activations, ss and Y do)
+#pragma unroll
+    for (int s = 0; s < PFD; ++s) if (g0 + s < g1) VLOAD(s, g0 + s)
+    grid_dep_wait();
+    float ir[K];
+#pragma unroll
+    for (int k = 0; k < K; ++k) ir[k] = ss ? ssq_rms_inv(ss[k], D_MODEL) : 1.0f;
+    const u32* Au = (const u32*) A;
+    for (int i = tid; i < K * Gp * 32; i += NT) {
+        const int k = i / (Gp * 32), r = i - k * Gp * 32;
+        sA[i] = Au[(size_t) (k * G + g0) * 32 + r];
+    }
+    for (int i = tid; i < K * Gp * 4; i += NT) {
+        const int k = i / (Gp * 4), r = i - k * Gp * 4;
+        sds[i] = d8[(size_t) (k * G + g0) * 4 + r];
+        sss[i] = sa[(size_t) (k * G + g0) * 4 + r];
+    }
+    __syncthreads();
+    float acc[RPT][K];
+#pragma unroll
+    for (int j = 0; j < RPT; ++j)
+#pragma unroll
+        for (int k = 0; k < K; ++k) acc[j][k] = 0.0f;
+    for (int g = g0; g < g1; g += U) {
+#pragma unroll
+        for (int u = 0; u < U; ++u) {
+            if (g + u < g1) {
+                if (g + u + PFD < g1) VLOAD((u + PFD) % U, g + u + PFD)
+                group_dot<K, RPT>(wb[u], sA, sds, sss, Gp, g + u - g0, acc);
+            }
+        }
+    }
+#undef VLOAD
+#pragma unroll
+    for (int k = 0; k < K; ++k) {
+        float* yk = Y + (size_t) (k * parts + part) * yrows + rowb + RPT * tid;
+        if (RPT == 4) *(float4*) yk = make_float4(acc[0][k] * ir[k], acc[RPT > 1 ? 1 : 0][k] * ir[k], acc[RPT > 2 ? 2 : 0][k] * ir[k], acc[RPT > 3 ? 3 : 0][k] * ir[k]);
+        else if (RPT == 2) *(float2*) yk = make_float2(acc[0][k] * ir[k], acc[RPT > 1 ? 1 : 0][k] * ir[k]);
+        else yk[0] = acc[0][k] * ir[k];
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // wide steps (prefill): a block owns R rows x TC tokens, a warp a tile of RW rows x 32 tokens (RW * 32 outputs, all accumulated in
 // registers).  Per 128-column group the rows are decoded once into shared memory as digit words and the activation records are
 // copied verbatim; evaluation is a product of INT8 fragments.  Shared memory delivers about 64 bytes per clock and SM, so the layouts
@@ -1484,13 +1707,14 @@ struct Engine {
     }
     int eff_parts(const Mvm& m, int K) const { if (K > 8) return wide_parts(m, K); const int G = m.cols / 128; const int lim = K > 4 ? 20 : 40; return std::min(G, std::max(m.parts, (G + lim - 1) / lim)); }
     void launch_mvm(const u32* w, float* y, int K, int G, int parts, int yrows, const ssq_t* ss, GateArgs ga = GateArgs{}) {
-#define MVM_GO(KK, NT, RPT, PF) { const int nb = yrows / ((NT) * (RPT)); ga.gy = ga.out ? (GATE96 + nb - 1) / nb : 0; \
-        if (ga.gy) mvm_kernel<KK, NT, RPT, PF, true><<<dim3(nb, parts + ga.gy), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); \
-        else mvm_kernel<KK, NT, RPT, PF, false><<<dim3(nb, parts), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); }
-        if (K == 1) MVM_GO(1, 256, 1, true)
-        else if (K == 2) MVM_GO(2, 256, 1, true)
-        else if (K <= 4) MVM_GO(4, 128, 4, false)     // small blocks: many fit on an SM
-        else if (K <= 8) MVM_GO(8, 256, 4, false)
+        // narrow steps: 128-thread blocks of 2 consecutive rows per thread, one group requested ahead (K = 8: 4 rows, no prefetch)
+#define MVM_GO(KK, NT, RPT, PFD) { const int nb = yrows / ((NT) * (RPT)); ga.gy = ga.out ? (GATE96 + nb - 1) / nb : 0; \
+        if (ga.gy) mvm_vec_kernel<KK, NT, RPT, PFD, MVM_LP, true><<<dim3(nb, parts + ga.gy), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); \
+        else mvm_vec_kernel<KK, NT, RPT, PFD, MVM_LP, false><<<dim3(nb, parts), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); }
+        if (K == 1) MVM_GO(1, 128, 2, 1)
+        else if (K == 2) MVM_GO(2, 128, 2, 1)
+        else if (K <= 4) MVM_GO(4, 128, 2, 1)
+        else if (K <= 8) MVM_GO(8, 128, 4, 0)
         else if (K <= 32) mvm_tile_kernel<32><<<dim3(yrows / tile_rows(32), parts), TILE_NT, 0, st>>>(w, A, d8, sa, y, G, yrows, K, ss, parts);
         else if (K <= 64) mvm_tile_kernel<64><<<dim3(yrows / tile_rows(64), parts), TILE_NT, 0, st>>>(w, A, d8, sa, y, G, yrows, K, ss, parts);
         else mvm_tile_kernel<128><<<dim3(yrows / tile_rows(128), parts), TILE_NT, 0, st>>>(w, A, d8, sa, y, G, yrows, K, ss, parts);
