@@ -827,10 +827,8 @@ __global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int p
 }
 
 // gated delta net over many tokens: the keys, queries, values and gates of TT tokens are staged in shared memory once per block
-// (they are the same for all 128 columns of a head), and the reductions are done together:
-// with S the state before the token, out = g (S q) + delta (k q), delta = (v - g (S k)) beta.
-// Tokens go in pairs, so that the chain of reductions is walked once per two tokens: with S' = g0 S + k0 delta0 the state after
-// the first, S' k1 = g0 (S k1) + delta0 (k0 k1) and S' q1 = g0 (S q1) + delta0 (k0 q1), so all four products come from S.
+// (they are the same for all 128 columns of a head), and the two reductions of a token are done together:
+// with S the state before the token, out = g (S q) + delta (k q), delta = (v - g (S k)) beta
 #ifndef GDN_TT
 #define GDN_TT 32                                               // tokens staged at a time
 #endif
@@ -842,7 +840,7 @@ __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const f
                                                        const float* S_in, float* S_out, float* out, int K) {
     __shared__ __align__(16) float sk[TT][128];
     __shared__ __align__(16) float sq[TT][128];
-    __shared__ float sv[TT][NTH / 8], sg[TT], sbt[TT], skq[TT], skk1[TT], skq1[TT];   // k q, k k(next), k q(next) of each token
+    __shared__ float sv[TT][NTH / 8], sg[TT], sbt[TT], skq[TT];
     // block: NTH / 8 columns of one head; 8 lanes per column, lane j of a column holds rows 4 j + 32 i + (0..3), i = 0..3
     constexpr int NC = NTH / 8;
     const int h = blockIdx.x, cgrp = blockIdx.y, tid = threadIdx.x, sub = tid & 7, cl = tid >> 3;
@@ -865,47 +863,14 @@ __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const f
         }
         __syncthreads();
         for (int t = tid >> 5; t < nt; t += NTH / 32) {
-            const int t1 = min(t + 1, nt - 1);
-            float p = 0, p1 = 0, p2 = 0;
+            float p = 0;
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
-                const float kv = sk[t][r * 32 + (tid & 31)];
-                p += kv * sq[t][r * 32 + (tid & 31)]; p1 += kv * sk[t1][r * 32 + (tid & 31)]; p2 += kv * sq[t1][r * 32 + (tid & 31)];
-            }
-            p = warp_sum(p); p1 = warp_sum(p1); p2 = warp_sum(p2);
-            if ((tid & 31) == 0) { skq[t] = p; skk1[t] = p1; skq1[t] = p2; }
+            for (int r = 0; r < 4; ++r) p += sk[t][r * 32 + (tid & 31)] * sq[t][r * 32 + (tid & 31)];
+            p = warp_sum(p);
+            if ((tid & 31) == 0) skq[t] = p;
         }
         __syncthreads();
-        int t = 0;
-        for (; t + 1 < nt; t += 2) {
-            float k0r[16], k1r[16], a0 = 0, c0 = 0, a1 = 0, c1 = 0;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float4 kv = *(const float4*) &sk[t][32 * i + 4 * sub], qv = *(const float4*) &sq[t][32 * i + 4 * sub];
-                const float4 kw = *(const float4*) &sk[t + 1][32 * i + 4 * sub], qw = *(const float4*) &sq[t + 1][32 * i + 4 * sub];
-                k0r[4 * i] = kv.x; k0r[4 * i + 1] = kv.y; k0r[4 * i + 2] = kv.z; k0r[4 * i + 3] = kv.w;
-                k1r[4 * i] = kw.x; k1r[4 * i + 1] = kw.y; k1r[4 * i + 2] = kw.z; k1r[4 * i + 3] = kw.w;
-                a0 += s_[4 * i] * kv.x + s_[4 * i + 1] * kv.y + s_[4 * i + 2] * kv.z + s_[4 * i + 3] * kv.w;
-                c0 += s_[4 * i] * qv.x + s_[4 * i + 1] * qv.y + s_[4 * i + 2] * qv.z + s_[4 * i + 3] * qv.w;
-                a1 += s_[4 * i] * kw.x + s_[4 * i + 1] * kw.y + s_[4 * i + 2] * kw.z + s_[4 * i + 3] * kw.w;
-                c1 += s_[4 * i] * qw.x + s_[4 * i + 1] * qw.y + s_[4 * i + 2] * qw.z + s_[4 * i + 3] * qw.w;
-            }
-#pragma unroll
-            for (int o = 4; o > 0; o >>= 1) {
-                a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, o); c0 += __shfl_xor_sync(0xFFFFFFFFu, c0, o);
-                a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, o); c1 += __shfl_xor_sync(0xFFFFFFFFu, c1, o);
-            }
-            const float g0 = sg[t], d0 = (sv[t][cl] - g0 * a0) * sbt[t];
-            a1 = g0 * a1 + d0 * skk1[t]; c1 = g0 * c1 + d0 * skq1[t];
-            const float g1 = sg[t + 1], d1 = (sv[t + 1][cl] - g1 * a1) * sbt[t + 1];
-#pragma unroll
-            for (int r = 0; r < 16; ++r) s_[r] = g1 * (g0 * s_[r] + k0r[r] * d0) + k1r[r] * d1;
-            if (sub == 0 && out) {
-                out[(size_t) (k0 + t) * D_INNER + h * 128 + col] = (g0 * c0 + d0 * skq[t]) * 0.088388347648318447f;
-                out[(size_t) (k0 + t + 1) * D_INNER + h * 128 + col] = (g1 * c1 + d1 * skq[t + 1]) * 0.088388347648318447f;
-            }
-        }
-        for (; t < nt; ++t) {
+        for (int t = 0; t < nt; ++t) {
             float kr[16], a = 0, c = 0;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
