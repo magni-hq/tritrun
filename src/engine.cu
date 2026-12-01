@@ -1552,6 +1552,8 @@ static bool g_prof = getenv("TR_PROF") != nullptr;
 static const int g_mma_min = getenv("TR_MMA") ? atoi(getenv("TR_MMA")) : 2;
 static const int g_mma_rt = getenv("TR_MMA_RT") ? atoi(getenv("TR_MMA_RT")) : 1;
 static bool mma_ok(int K) { return g_mma_min > 0 && K >= g_mma_min && K <= 8; }
+// attention of 5..8 tokens in two groups of 4 per head (TR_ATTN_SPLIT=0: one group of 8); the reduction order does not depend on the group
+static bool attn_split() { static const bool s = !getenv("TR_ATTN_SPLIT") || atoi(getenv("TR_ATTN_SPLIT")) != 0; return s; }
 static const int g_rep = getenv("TR_REP") ? std::max(1, atoi(getenv("TR_REP"))) : 1;   // profiling: launches per sample, so that sync latency averages out
 static std::map<std::string, std::pair<double, int>> g_times;
 #define PROF_BEGIN(st) std::chrono::steady_clock::time_point _t0; if (g_prof) { CK(cudaStreamSynchronize(st)); _t0 = std::chrono::steady_clock::now(); }
@@ -1882,6 +1884,7 @@ struct Engine {
     void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr) {
         if (K == 1) attn_kernel<1><<<dim3(24, 1), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else if (K <= 4) attn_kernel<4><<<dim3(24, 1), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
+        else if (K <= 8 && attn_split()) attn_kernel<4><<<dim3(24, 2), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);   // same sums, twice the blocks
         else if (K <= 8 || pstart) attn_kernel<8><<<dim3(24, (K + 7) / 8), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else attn_wide_kernel<<<dim3(24, (K + AW_T - 1) / AW_T), 128, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K);
     }
