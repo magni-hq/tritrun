@@ -23,13 +23,28 @@ static int lab_parts(int rows, int G, int K, int nsm, int R) {             // En
     for (int p = 1; p * yrows <= 34816 && G / p >= 8; ++p) { const double e = (double) nb * p / ((double) nsm * ((nb * p + nsm - 1) / nsm)); if (e > be + 0.01) { be = e; best = p; } }
     return best;
 }
+static int lab_nw = 8;
+#ifdef WIDE_RF
+static int lab_cfg(int yrows, int G, int nsm) {                          // Engine::wide_cfg with wide_cap = 34816 (LAB_NW forces the block size)
+    int best = 1, bnw = 8; double be = 0;
+    for (int nw : { 8, 7 }) {
+        if (getenv("LAB_NW") && atoi(getenv("LAB_NW")) && atoi(getenv("LAB_NW")) != nw) continue;
+        const int nb = (yrows + WIDE_ROWS(nw) - 1) / WIDE_ROWS(nw);
+        for (int p = 1; p * yrows <= 34816 && G / p >= 8; ++p) {
+            const double e = (double) yrows / WIDE_ROWS(nw) * p / ((double) nsm * ((nb * p + nsm - 1) / nsm));
+            if (e > be + 0.01) { be = e; best = p; bnw = nw; }
+        }
+    }
+    lab_nw = bnw; return best;
+}
+#endif
 int main(int argc, char** argv) {
     const int K = atoi(argv[1]), check = atoi(argv[2]), reps = atoi(argv[3]);
     cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, 0)); const int nsm = pr.multiProcessorCount;
     const Shape shapes[] = { { "C 34816x5120", 34816, 5120 }, { "A 16384x5120", 16384, 5120 }, { "B 5120x6144", 5120, 6144 }, { "D 5120x17408", 5120, 17408 } };
     std::mt19937 rng(7);
     signed char* A; float* d8; int* sa; float2* ws = nullptr; float* x; float* sg; float* Y; float* Yn;
-    CK((cudaMalloc)((void**) &A, (size_t) KMAX * 136 * 148)); CK((cudaMalloc)((void**) &d8, (size_t) KMAX * 136 * 16)); CK((cudaMalloc)((void**) &sa, (size_t) KMAX * 136 * 16));
+    CK((cudaMalloc)((void**) &A, (size_t) KMAX * 136 * 144)); CK((cudaMalloc)((void**) &d8, (size_t) KMAX * 136 * 16)); CK((cudaMalloc)((void**) &sa, (size_t) KMAX * 136 * 16));
     LAB_ALLOC_WS
     CK((cudaMalloc)((void**) &x, (size_t) KMAX * 17408 * 4)); CK((cudaMalloc)((void**) &sg, 17408 * 4));
     CK((cudaMalloc)((void**) &Y, (size_t) 34816 * KMAX * 4 * 2)); CK((cudaMalloc)((void**) &Yn, (size_t) 34816 * 4 * 4));
@@ -47,11 +62,15 @@ int main(int argc, char** argv) {
         std::vector<float> hx((size_t) K * cols), hs(cols);
         for (auto& v : hx) { const float u = dx(rng); v = u * u * u * 4.0f; }
         for (auto& v : hs) v = (rng() & 1) ? 1.0f : -1.0f;
-        u32* W; CK((cudaMalloc)((void**) &W, hw.size() * 4)); CK(cudaMemcpy(W, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice));
+        // copies of the weights, rotated through so that they are read from DRAM as in the engine (L2 holds up to 96 MB on some cards)
+        const size_t nw = hw.size(); const int ncopy = std::max(2, (int) ((3.0 * pr.l2CacheSize) / (nw * 4.0)) + 1);
+        u32* Wbase; CK((cudaMalloc)((void**) &Wbase, nw * 4 * ncopy));
+        for (int c = 0; c < ncopy; ++c) CK(cudaMemcpy(Wbase + nw * c, hw.data(), nw * 4, cudaMemcpyHostToDevice));
+        u32* W = Wbase;
         CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(sg, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice));
         PrepArgs a{}; a.src = x; a.signs = sg; a.n = cols; a.G = G; a.wide = 1; a.A = A; a.d8 = d8; a.sa = sa; LAB_SET_WS
         prep_kernel<<<dim3(cols / 1024, K), 256, 0, st>>>(a, 3);
-        const int parts = lab_parts(rows, G, K, nsm, LAB_ROWS), yrows = rows;
+        const int parts = LAB_PARTS, yrows = rows;
         auto launch = [&]() { LAB_LAUNCH; };
         launch(); CK(cudaStreamSynchronize(st)); CK(cudaGetLastError());
         double err = -1;
@@ -71,27 +90,28 @@ int main(int argc, char** argv) {
             }
             prep_kernel<<<dim3(cols / 1024, K), 256, 0, st>>>(a, 3);       // the wide records again (the check overwrote them)
         }
-        for (int i = 0; i < 5; ++i) launch();
+        for (int i = 0; i < 5; ++i) { W = Wbase + nw * (i % ncopy); launch(); }
         CK(cudaStreamSynchronize(st));
         cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-        CK(cudaEventRecord(e0, st)); for (int i = 0; i < reps; ++i) launch(); CK(cudaEventRecord(e1, st)); CK(cudaEventSynchronize(e1));
+        CK(cudaEventRecord(e0, st)); for (int i = 0; i < reps; ++i) { W = Wbase + nw * (i % ncopy); launch(); } CK(cudaEventRecord(e1, st)); CK(cudaEventSynchronize(e1));
         float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); const double us = ms * 1e3 / reps, mac = (double) rows * cols * K;
         tot_us += us; tot_mac += mac;
         int clk = 0; CK(cudaDeviceGetAttribute(&clk, cudaDevAttrClockRate, 0));
         const double peak = (double) nsm * 1024 * clk * 1e3;      // INT8 MAC/s at the boost clock (1024 per SM and clock: sm_75 .. sm_120 dense)
-        printf("LAB %-14s K=%d parts=%d  %8.1f us  %6.2f TMAC/s  %5.1f%% of int8 peak  err %.1e\n", sh.name, K, parts, us, mac / us / 1e6, 100 * mac / us / 1e-6 / peak, err);
-        CK((cudaFree)(W));
+        printf("LAB %-14s K=%d nw=%d parts=%d  %8.1f us  %6.2f TMAC/s  %5.1f%% of int8 peak  err %.1e\n", sh.name, K, lab_nw, parts, us, mac / us / 1e6, 100 * mac / us / 1e-6 / peak, err);
+        CK((cudaFree)(Wbase));
     }
     printf("LAB layer total %.1f us  %.2f TMAC/s\n", tot_us, tot_mac / tot_us / 1e6);
 }
 '''
-OURS = dict(LAB_ALLOC_WS="", LAB_SET_WS="", LAB_ROWS="wide_rows(K)",
+OURS = dict(LAB_ALLOC_WS="", LAB_SET_WS="", LAB_PARTS="lab_cfg(rows, G, nsm)",
             LAB_LAUNCH="float* y = Y; const ssq_t* ss = nullptr; const int cc = pr.major; "
-                       "if (K <= 32) LAB_GO(4, 1) else if (K <= 64) LAB_GO(8, 1) else LAB_GO(16 / WIDE_SPLIT128, WIDE_SPLIT128)")
-LAB_GO = ("#define LAB_GO(TF, TS) { const size_t sm_ = wide_smem((TF) * 8 * (TS), WIDE_ROWS(TS), cc); "
-          "CK(cudaFuncSetAttribute(mvm_wide_kernel<TF, TS>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_)); "
-          "mvm_wide_kernel<TF, TS><<<dim3(yrows / WIDE_ROWS(TS), parts), WIDE_NWARP * 32, sm_, st>>>(W, (const uint4*) A, y, G, yrows, K, ss, parts); }\n")
-BASE = dict(LAB_ALLOC_WS="", LAB_SET_WS="", LAB_ROWS="(K <= 32 ? tile_rows(32) : (K <= 64 ? tile_rows(64) : tile_rows(128)))",
+                       "if (K <= 32) { if (lab_nw == 8) LAB_GO(4, 8) else LAB_GO(4, 7) } else if (K <= 64) { if (lab_nw == 8) LAB_GO(8, 8) else LAB_GO(8, 7) } "
+                       "else { if (lab_nw == 8) LAB_GO(16, 8) else LAB_GO(16, 7) }")
+LAB_GO = ("#define LAB_GO(TF, NW) { const size_t sm_ = wide_smem((TF) * 8, WIDE_ROWS(NW), cc); "
+          "CK(cudaFuncSetAttribute(mvm_wide_kernel<TF, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_)); "
+          "mvm_wide_kernel<TF, NW><<<dim3((yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts), NW * 32, sm_, st>>>(W, (const uint4*) A, y, G, yrows, K, ss, parts); }\n")
+BASE = dict(LAB_ALLOC_WS="", LAB_SET_WS="", LAB_PARTS="lab_parts(rows, G, K, nsm, (K <= 32 ? tile_rows(32) : (K <= 64 ? tile_rows(64) : tile_rows(128))))",
             LAB_LAUNCH="if (K <= 32) mvm_tile_kernel<32><<<dim3(yrows / tile_rows(32), parts), TILE_NT, 0, st>>>(W, A, d8, sa, Y, G, yrows, K, nullptr, parts); "
                        "else if (K <= 64) mvm_tile_kernel<64><<<dim3(yrows / tile_rows(64), parts), TILE_NT, 0, st>>>(W, A, d8, sa, Y, G, yrows, K, nullptr, parts); "
                        "else mvm_tile_kernel<128><<<dim3(yrows / tile_rows(128), parts), TILE_NT, 0, st>>>(W, A, d8, sa, Y, G, yrows, K, nullptr, parts)")
