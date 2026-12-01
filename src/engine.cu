@@ -1561,7 +1561,7 @@ struct Engine {
     cudaStream_t st = nullptr;
     cudaStream_t st2 = nullptr; cudaEvent_t ev_main = nullptr, ev_side = nullptr;   // side branch of narrow steps: L2 prefetch of the next matrix
     int pf_on = 1, mvm_res[4] = { 0, 0, 0, 0 };     // resident narrow-matmul blocks per SM for K = 1, 2, 4, 8
-    double pf_frac[4] = { 0.1, 0.6, 0.1, 0.05 };     // bytes prefetched before matrix A, B, C, D of a layer, as a fraction of it
+    double pf_frac[4] = { 0.2, 1.0, 0.2, 0.2 };      // bytes prefetched before matrix A, B, C, D of a layer, as a fraction of it
     size_t pf_cap = 0;                               // and at most this many (a third of L2)
     ssq_t* ssq = nullptr;                            // [2*64+2][KMAX] sums of squares, one slot per norm input
     ssq_t* slot(int s) { return ssq + (size_t) s * KMAX; }
@@ -1829,7 +1829,8 @@ struct Engine {
         const double bytes = std::min(frac * m.bytes, (double) pf_cap);
         f.nseg = std::min(f.P1 * m.chunks * ((G + parts - 1) / parts - f.j0), (int) (bytes / (7.0 * CH * 4)) + 1);
         CK(cudaEventRecord(ev_main, st)); CK(cudaStreamWaitEvent(st2, ev_main, 0));
-        l2pf_kernel<<<4, 128, 0, st2>>>(f);
+        static const int pfb = getenv("TR_PFB") ? atoi(getenv("TR_PFB")) : 64, pft = getenv("TR_PFT") ? atoi(getenv("TR_PFT")) : 32;
+        l2pf_kernel<<<pfb, pft, 0, st2>>>(f);         // many small blocks: a block's bulk prefetches are issued one after another
     }
     void lm_head(int K, const ssq_t* ss, float* y) { launch_mvm(out.w, y, K, 40, eff_parts(out, K), out.yrows, ss); }
     void addres(Mvm& m, int K, ssq_t* ss) { klaunch(K <= 8, addres_kernel, dim3((D_MODEL + 1023) / 1024, K), dim3(256), 0, st, rx, (const float*) ybuf, (int) D_MODEL, eff_parts(m, K), m.yrows, 0, ss); }
