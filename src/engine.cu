@@ -1749,7 +1749,7 @@ struct Engine {
         m.y_logits = dalloc(out.yrows);
         m.ok = true;
         // draft head over the first nv_draft tokens (TR_DRAFT_VOCAB, 0 = the whole vocabulary and host-driven drafts), with their embedding rows
-        nv_draft = getenv("TR_DRAFT_VOCAB") ? atoi(getenv("TR_DRAFT_VOCAB")) : 32768;
+        nv_draft = getenv("TR_DRAFT_VOCAB") ? atoi(getenv("TR_DRAFT_VOCAB")) : 65536;
         if (nv_draft > n_vocab) nv_draft = n_vocab;
         if (nv_draft > 0) {
             draft_yrows = (nv_draft + 255) / 256 * 256;
@@ -2264,19 +2264,20 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     static const bool sprof = getenv("TR_SPEC_PROF") != nullptr;       // time the phases of a round (synchronised): spec_hist[9..11]
     auto tnow = [] { return std::chrono::steady_clock::now(); };
     auto tsec = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
-    // adaptive draft length (TR_SPEC_FIXED=1: always D): the first rounds measure the cost of a draft row and of verification plus
-    // rollback; afterwards each round drafts the d <= D that maximises expected tokens per time, with the acceptance probability of each
-    // draft position (given the previous ones were accepted) tracked as a running average
+    // adaptive draft length (TR_SPEC_FIXED=1: always D): the first rounds measure the cost of a draft row, and of verification plus
+    // rollback with D and with 1 draft (verification grows with its width); afterwards each round drafts the d <= D that maximises
+    // expected tokens per time, with the acceptance probability of each draft position (given the previous ones were accepted) tracked
+    // as a running average
     static const bool adapt = getenv("TR_SPEC_FIXED") == nullptr;
-    double alpha[KREC] = { 0.8, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7 }, t_row = 1e9, t_fix = 1e9;
-    int calib = adapt && D > 1 ? 3 : 0;
+    double alpha[KREC] = { 0.8, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7 }, t_row = 1e9, t_hi = 1e9, t_lo = 1e9;
+    int calib = adapt && D > 1 ? 7 : 0;                         // calibration rounds 7, 6, 5: D drafts; 4 .. 1: one draft
     while (D > 0 && e->nv_draft > 0 && !done && out_n < max_new) {
-        int dr = D;
+        int dr = calib && calib <= 4 ? 1 : D;
         if (adapt && D > 1 && !calib) {
             double best = 0, ex = 1, pr = 1;
             for (int d = 1; d <= D; ++d) {
                 pr *= alpha[d - 1]; ex += pr;
-                const double r = ex / (t_fix + d * t_row);
+                const double r = ex / (t_lo + (t_hi - t_lo) * (d - 1) / (D - 1) + d * t_row);
                 if (r > best) { best = r; dr = d; }
             }
         }
@@ -2308,7 +2309,8 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         if (timed) {
             e->sync(); const double tt = tsec(t0, tnow()); e->spec_hist[10] += tt;
             if (calib > 0) {                                    // the first rounds capture graphs: keep the smallest measurement
-                t_row = std::min(t_row, td / dr); t_fix = std::min(t_fix, tv + tt); --calib;
+                if (dr == D) { t_row = std::min(t_row, td / dr); t_hi = std::min(t_hi, tv + tt); } else t_lo = std::min(t_lo, tv + tt);
+                --calib;
             }
         }
         pos += kept;
