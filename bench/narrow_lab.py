@@ -69,6 +69,8 @@ VARIANTS = {                                                    # name: (source 
     "nofloat": ([FLOAT], None),
     "nostage": (STAGE, None),
     "nostage_nofloat": ([FLOAT] + STAGE, None),
+    "dp4a4pf": ([], "{ if (K <= 4) mvm_kernel<4, 256, 1, true, false><<<dim3(yrows / 256, parts), 256, MVM_SMEM(4, G, parts), st>>>(W, A, d8, sa, Y, G, parts, yrows, ss, ga); }"),
+    "dp4a4r2": ([], "{ if (K <= 4) mvm_kernel<4, 256, 2, true, false><<<dim3(yrows / 512, parts), 256, MVM_SMEM(4, G, parts), st>>>(W, A, d8, sa, Y, G, parts, yrows, ss, ga); }"),
     "rt2": ([], "{ const size_t sm = (size_t) wg * MMA_GB * 16; mvm_mma_kernel<2, false><<<dim3(yrows / 512, parts), 256, sm, st>>>(W, A, d8, sa, Y, G, parts, yrows, K, ss, ga, wg, 4); }"),
 }
 
