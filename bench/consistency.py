@@ -7,8 +7,10 @@ app = modal.App("bonsai25-engine-consistency", image=image.add_local_python_sour
 W = f"/w/{GGUF}"
 
 @app.function(gpu=GPU, volumes={"/w": VOL}, timeout=1800, cpu=8, memory=24576)
-def run():
+def run(env: str = ""):
     import numpy as np
+    for kv in filter(None, (env or os.environ.get("CONS_ENV", "")).split(",")): k, v = kv.split("=", 1); os.environ[k] = v   # engine settings (read when the library loads)
+    print("engine env:", env or os.environ.get("CONS_ENV", ""), flush=True)
     r = subprocess.run(f"nvcc -O3 -std=c++17 -arch={gpu_arch()} --use_fast_math -shared -Xcompiler -fPIC -o /tmp/l.so /src/engine.cu", shell=True, capture_output=True, text=True)
     if r.returncode: print(r.stderr[-3000:]); raise SystemExit("build")
     lib = ctypes.CDLL("/tmp/l.so")
@@ -44,5 +46,20 @@ def run():
         d = {i: float(np.abs(g[i] - ref[i]).max()) for i in g}
         am = sum(int(g[i].argmax() == ref[i].argmax()) for i in g)
         print(f"{name}: positions {len(g)} max|logit diff| {max(d.values()):.6f} same argmax {am}/{len(g)}", flush=True)
+    # narrow steps: the logits of every token of the step (verification of up to 7 drafts reads all of them)
+    if hasattr(lib, "tr_eval_all"):
+        lib.tr_eval_all.restype = ctypes.c_int
+        lib.tr_eval_all.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+        buf8 = (ctypes.c_float * (V * 8))()
+        for kk in range(2, 9):
+            lib.tr_reset(e); got = {}; p = 0
+            while p + kk <= 140:
+                rows = lib.tr_eval_all(e, (ctypes.c_int * kk)(*toks[p:p + kk]), kk, p, buf8)
+                a = np.frombuffer(buf8, dtype=np.float32)[: V * rows].reshape(rows, V)
+                for r in range(rows): got[p + kk - rows + r] = a[r].copy()
+                p += kk
+            d = max(float(np.abs(got[i] - ref[i]).max()) for i in got)
+            am = sum(int(got[i].argmax() == ref[i].argmax()) for i in got)
+            print(f"K={kk} all rows: positions {len(got)} max|logit diff| {d:.6f} same argmax {am}/{len(got)}", flush=True)
 @app.local_entrypoint()
-def main(): run.remote()
+def main(env: str = ""): run.remote(env)

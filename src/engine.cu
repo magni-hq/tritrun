@@ -28,9 +28,10 @@ static const int CH = 1024;            // rows per chunk
 #ifndef PARTS_HALF
 #define PARTS_HALF 2                   // column partitions x chunks per SM, in halves
 #endif
-static const int KREC = 4;             // tokens per step that can be rolled back
+static const int KREC = 8;             // tokens per step that can be rolled back
 static const int KMAX = 128;         // tokens per step (prefill width)
-static const int KLOG = 4;           // tokens per step that can return logits (wider steps return the last token only)
+static const int KLOG = 8;           // tokens per step whose logits are evaluated (wider steps: the last token only)
+static const int KHOST = 4;          // tokens per step whose logits can be copied to the host by tr_eval (wider steps: the last token only)
 static const int D_MODEL = 5120, D_INNER = 6144, D_FF = 17408;
 static const int QKV = 10240, GATE96 = 96;
 
@@ -1176,6 +1177,241 @@ __global__ __launch_bounds__(512, 1) void q4mv_kernel(const u32* nib, const half
 }
 
 // ---------------------------------------------------------------------------------------------
+// narrow steps of 2..8 tokens (MTP verification) on INT8 tensor cores.  Every thread decodes whole rows exactly as mvm_kernel does and
+// puts the digit words of one sub-block in a small per-warp staging area, from which the warp reloads them as mma fragments (ldmatrix):
+// a fragment is 16 rows x one 32-element sub-block, so one product gives the exact integer sums of 16 rows x 8 tokens.  The activation
+// record is already in fragment order (words t and t + 4 of a sub-block are the k-slots of lane t of a quad); a block copies the records
+// of a window of groups into shared memory once, regrouped so that a lane gets the B fragments of two sub-blocks, and the scales and
+// M - sums of its two accumulator columns, with one 128-bit load each.  The per-group float combination is mvm_kernel's, in the same
+// order (sum - ss enters through the 1.5 * 2^23 trick: the accumulator starts at M - ss, and F - M is exact), so the results are
+// bit-identical to the dp4a kernel, while the work per row hardly grows with the number of tokens.  The column partitions are the K = 1
+// ones.  Extra blocks (blockIdx.y < gy) evaluate the F16 gate rows, MMA_GR each, with mvm_kernel's per-row reduction.
+// ---------------------------------------------------------------------------------------------
+static const int MMA_GR = 4;
+static const int MMA_GB = 80;                                   // uint4 per group in the activation window: 64 B fragments, 16 scales
+__device__ __forceinline__ void mma_s8c(int (&D)[4], const u32 (&Af)[4], const u32 b0, const u32 b1, const int c0, const int c1) {
+#if __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %10, %11};"
+        : "=r"(D[0]), "=r"(D[1]), "=r"(D[2]), "=r"(D[3]) : "r"(Af[0]), "r"(Af[1]), "r"(Af[2]), "r"(Af[3]), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
+#else                                                           // the same product as four m8n8k16
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};" : "=r"(D[0]), "=r"(D[1]) : "r"(Af[0]), "r"(b0), "r"(c0), "r"(c1));
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%4, %5};" : "=r"(D[2]), "=r"(D[3]) : "r"(Af[1]), "r"(b0), "r"(c0), "r"(c1));
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(D[0]), "+r"(D[1]) : "r"(Af[2]), "r"(b1));
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(D[2]), "+r"(D[3]) : "r"(Af[3]), "r"(b1));
+#endif
+}
+template <int RT, bool GT>
+__global__ __launch_bounds__(256, 3) void mvm_mma_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
+                                                         const int G, const int parts, const int yrows, const int K, const ssq_t* ssq, const GateArgs ga, const int WG) {
+    __shared__ __align__(16) uint4 sD[8][RT][2][2][16];         // [warp][row set][fragment][k half][row]: one sub-block of the warp's rows
+    extern __shared__ __align__(16) uint4 sX[];                 // activation window: per group [pair of sub-blocks][token][lane t] B fragments,
+                                                                // then [pair][scales, M - sums][lane t] for tokens 2 t, 2 t + 1
+    const int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, gq = lane >> 2, tq = lane & 3;
+    if (GT && (int) blockIdx.y < ga.gy) {
+        float* red = (float*) &sD[0][0][0][0][0];               // [token][warp]
+        const int r0 = (blockIdx.y * gridDim.x + blockIdx.x) * MMA_GR;
+        if (r0 >= GATE96) return;
+        float ir[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) ir[t] = t < K ? ssq_rms_inv(ssq[t], D_MODEL) : 0.0f;
+        for (int row = r0; row < min(r0 + MMA_GR, GATE96); ++row) {
+            const half* Wg = row < 48 ? ga.wb + (size_t) row * D_MODEL : ga.wa + (size_t) (row - 48) * D_MODEL;
+            float acc[8];
+#pragma unroll
+            for (int t = 0; t < 8; ++t) acc[t] = 0;
+            for (int e = tid; e < D_MODEL; e += 256) {
+                const float w = __half2float(Wg[e]), nwe = ga.nw[e];
+#pragma unroll
+                for (int t = 0; t < 8; ++t) if (t < K) acc[t] += w * (ga.x[(size_t) t * D_MODEL + e] * ir[t] * nwe);
+            }
+#pragma unroll
+            for (int t = 0; t < 8; ++t) if (t < K) { const float a = warp_sum(acc[t]); if (lane == 0) red[t * 8 + wp] = a; }
+            __syncthreads();
+            if (tid < K) { float s = 0; for (int i = 0; i < 8; ++i) s += red[tid * 8 + i]; ga.out[tid * GATE96 + row] = s; }
+            __syncthreads();
+        }
+        return;
+    }
+    const int part = blockIdx.y - (GT ? ga.gy : 0);
+    const int g0 = (int) ((long long) part * G / parts), g1 = (int) ((long long) (part + 1) * G / parts);
+    const int rowb = blockIdx.x * 256 * RT, wrow = rowb + wp * 32 * RT;             // rows of this warp: wrow + 32 j + lane
+    const u32* Wc = W + (size_t) (rowb / CH) * G * 7 * CH + (wrow % CH) + lane;
+    u32 w[RT][7];
+    {
+        const u32* Wg_ = Wc + (size_t) g0 * 7 * CH;
+#pragma unroll
+        for (int j = 0; j < RT; ++j)
+#pragma unroll
+            for (int q = 0; q < 7; ++q) w[j][q] = Wg_[q * CH + 32 * j];
+    }
+    float ir[2];
+#pragma unroll
+    for (int v = 0; v < 2; ++v) ir[v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
+    float acc[RT][2][4];
+#pragma unroll
+    for (int j = 0; j < RT; ++j)
+#pragma unroll
+        for (int f = 0; f < 2; ++f)
+#pragma unroll
+            for (int p = 0; p < 4; ++p) acc[j][f][p] = 0.0f;
+    uint4 (*stg)[2][2][16] = sD[wp];
+    for (int x0 = g0; x0 < g1; x0 += WG) {
+        const int nw = min(WG, g1 - x0);
+        if (x0 != g0) __syncthreads();                          // the previous window has been read
+        for (int i = tid; i < K * nw * 8; i += 256) {           // 16-byte piece c of a record = sub-block c >> 1, slots 4 (c & 1) + t
+            const int tok = i / (nw * 8), r = i - tok * nw * 8, gi = r >> 3, c = r & 7;
+            const uint4 v = ((const uint4*) A)[((size_t) tok * G + x0 + gi) * 8 + c];
+            u32* dst = (u32*) (sX + (size_t) gi * MMA_GB + (c >> 2) * 32 + tok * 4) + (c & 3);
+            dst[0] = v.x; dst[4] = v.y; dst[8] = v.z; dst[12] = v.w;
+        }
+        for (int i = tid; i < K * nw; i += 256) {
+            const int tok = i / nw, gi = i - tok * nw, t = tok >> 1, v = tok & 1;
+            const size_t o = ((size_t) tok * G + x0 + gi) * 4;
+            const float4 d = *(const float4*) (d8 + o); const int4 s4 = *(const int4*) (sa + o);
+            float* dst = (float*) (sX + (size_t) gi * MMA_GB + 64 + t);
+            dst[v * 2] = d.x; dst[v * 2 + 1] = d.y; dst[32 + v * 2] = d.z; dst[32 + v * 2 + 1] = d.w;
+            int* dm = (int*) dst + 16;
+            dm[v * 2] = F_MAGIC_I - s4.x; dm[v * 2 + 1] = F_MAGIC_I - s4.y; dm[32 + v * 2] = F_MAGIC_I - s4.z; dm[32 + v * 2 + 1] = F_MAGIC_I - s4.w;
+        }
+        __syncthreads();
+        for (int g = x0; g < x0 + nw; ++g) {
+            const uint4* X = sX + (size_t) (g - x0) * MMA_GB;
+            const u32* Wn = Wc + (size_t) (g + 1) * 7 * CH;
+            const bool more = g + 1 < g1;
+            u32 lo[RT][4], hi[RT][4], l2[RT][4], c6[RT];
+            float dhv[RT];
+#pragma unroll
+            for (int j = 0; j < RT; ++j)
+#pragma unroll
+                for (int q = 0; q < 4; ++q) { lo[j][q] = w[j][q] & 0x00FF00FFu; hi[j][q] = (w[j][q] >> 8) & 0x00FF00FFu; }
+            if (more) {                                         // next group's bytes 0..15 (the ones of this group are in lo / hi now)
+#pragma unroll
+                for (int j = 0; j < RT; ++j)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) w[j][q] = Wn[q * CH + 32 * j];
+            }
+            float fp[RT][2][4];
+            uint4 bv; float4 dv; int4 mv;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {                       // sub-block q
+                if (q == 2) {
+#pragma unroll
+                    for (int j = 0; j < RT; ++j) {
+                        l2[j][0] = w[j][4] & 0x00FF00FFu; l2[j][1] = (w[j][4] >> 8) & 0x00FF00FFu;
+                        l2[j][2] = w[j][5] & 0x00FF00FFu; l2[j][3] = (w[j][5] >> 8) & 0x00FF00FFu;
+                        c6[j] = (w[j][6] & 0xFFu) | ((w[j][6] & 0xFF00u) << 8);
+                        dhv[j] = __half2float(__ushort_as_half((unsigned short) (w[j][6] >> 16)));
+                    }
+                    if (more) {
+#pragma unroll
+                        for (int j = 0; j < RT; ++j)
+#pragma unroll
+                            for (int q2 = 4; q2 < 7; ++q2) w[j][q2] = Wn[q2 * CH + 32 * j];
+                    }
+                }
+                __syncwarp();                                   // the previous sub-block's fragments have been read
+#pragma unroll
+                for (int j = 0; j < RT; ++j) {
+                    uint4 v0, v1;
+                    if (q < 2) {                                // steps 2q, 2q + 1 of bytes 0..15: record words 8q .. 8q + 7
+                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
+                        DIGIT_STEP(lo[j][0], hi[j][0], v1.x) DIGIT_STEP(lo[j][1], hi[j][1], v1.y) DIGIT_STEP(lo[j][2], hi[j][2], v1.z) DIGIT_STEP(lo[j][3], hi[j][3], v1.w)
+                    } else if (q == 2) {                        // step 4 of bytes 0..15 (words 16..19); steps 0, 1 of bytes 16..23 (words 20..23)
+                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
+                        DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y) DIGIT_STEP(l2[j][0], l2[j][1], v1.z) DIGIT_STEP(l2[j][2], l2[j][3], v1.w)
+                    } else {                                    // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
+                        DIGIT_STEP(l2[j][0], l2[j][1], v0.x) DIGIT_STEP(l2[j][2], l2[j][3], v0.y) DIGIT_STEP(l2[j][0], l2[j][1], v0.z) DIGIT_STEP(l2[j][2], l2[j][3], v0.w)
+                        DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y)
+                        u32 c = c6[j];
+                        const u32 t0 = c * 3u; c = t0 & 0x00FF00FFu; const u32 t1 = c * 3u; c = t1 & 0x00FF00FFu; const u32 t2 = c * 3u; c = t2 & 0x00FF00FFu; const u32 t3 = c * 3u;
+                        v1.z = __byte_perm(t0, t1, 0x7531); v1.w = __byte_perm(t2, t3, 0x7531);   // elements 120..127 in natural order
+                    }
+                    stg[j][lane >> 4][0][lane & 15] = v0;
+                    stg[j][lane >> 4][1][lane & 15] = v1;
+                }
+                __syncwarp();
+                if ((q & 1) == 0) {                             // B fragments of sub-blocks q, q + 1 (token gq), scales and M - sums (tokens 2 tq, 2 tq + 1)
+                    bv = gq < K ? X[(q >> 1) * 32 + gq * 4 + tq] : make_uint4(0u, 0u, 0u, 0u);
+                    dv = ((const float4*) X)[64 + (q >> 1) * 8 + tq];
+                    mv = ((const int4*) X)[64 + (q >> 1) * 8 + 4 + tq];
+                }
+                const u32 b0 = (q & 1) ? bv.z : bv.x, b1 = (q & 1) ? bv.w : bv.y;
+                const int c0 = (q & 1) ? mv.y : mv.x, c1 = (q & 1) ? mv.w : mv.z;
+                const float s0 = (q & 1) ? dv.y : dv.x, s1 = (q & 1) ? dv.w : dv.z;
+#pragma unroll
+                for (int j = 0; j < RT; ++j)
+#pragma unroll
+                    for (int f = 0; f < 2; ++f) {
+                        u32 Af[4]; int D[4];
+                        ldsm_x4(Af, &stg[j][f][lane >> 4][lane & 15]);
+                        mma_s8c(D, Af, b0, b1, c0, c1);
+#pragma unroll
+                        for (int p = 0; p < 4; ++p) {
+                            const float x = __int_as_float(D[p]) - F_MAGIC_F;                // = (float) (isum - ss), exactly
+                            if (q == 0) fp[j][f][p] = 0.0f;
+                            fp[j][f][p] += ((p & 1) ? s1 : s0) * x;
+                        }
+                        if (q == 3) {
+                            const float dh0 = __shfl_sync(0xFFFFFFFFu, dhv[j], 16 * f + gq), dh1 = __shfl_sync(0xFFFFFFFFu, dhv[j], 16 * f + gq + 8);
+#pragma unroll
+                            for (int p = 0; p < 4; ++p) acc[j][f][p] += (p < 2 ? dh0 : dh1) * fp[j][f][p];
+                        }
+                    }
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < RT; ++j)
+#pragma unroll
+        for (int f = 0; f < 2; ++f)
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const int tok = 2 * tq + (p & 1);
+                if (tok < K) Y[((size_t) tok * parts + part) * yrows + wrow + 32 * j + 16 * f + gq + 8 * (p >> 1)] = acc[j][f][p] * ir[p & 1];
+            }
+}
+
+// ---------------------------------------------------------------------------------------------
+// MTP drafts on the GPU: the draft head is the first rows of the LM head (frequent tokens), evaluated in column partitions; the argmax
+// of the summed partials picks the draft, whose id and PTQ1_0 embedding row are written for the next draft row and the verification
+// step, so a whole round of drafts runs without the host.  Drafts need no bit-identity: verification decides what is kept.
+// ---------------------------------------------------------------------------------------------
+__global__ void argmax_parts_kernel(const float* y, int parts, int yrows, int n, ssq_t* out) {
+    float bv = -1e38f; int bi = 0x7fffffff;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
+        float v = 0;
+        for (int p = 0; p < parts; ++p) v += y[(size_t) p * yrows + i];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v2 = __shfl_xor_sync(0xFFFFFFFFu, bv, o); const int i2 = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+        if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
+    }
+    if ((threadIdx.x & 31) == 0) {
+        const u32 b = (u32) __float_as_int(bv);
+        const u32 ord = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+        atomicMax(out, ((ssq_t) ord << 32) | (ssq_t) (u32) (~(u32) bi));
+    }
+}
+// draft d: id -> d_tok[d + 1], embedding row (1120 bytes = 70 x 16) -> rows[d + 1]; the key is cleared for the next draft
+// (a cleared key means the pick was done already: profiling repeats launches)
+__global__ void draft_pick_kernel(ssq_t* key, const uint4* table, uint4* rows, int* d_tok, int d, int nv) {
+    __shared__ int tok;
+    if (threadIdx.x == 0) {
+        const ssq_t k = key[0];
+        int t = k ? (int) (u32) ~(u32) (k & 0xFFFFFFFFu) : -1;
+        if (k && (unsigned) t >= (unsigned) nv) t = 0;
+        tok = t;
+        if (t >= 0) d_tok[d + 1] = t;
+    }
+    __syncthreads();
+    if (tok < 0) return;
+    if (threadIdx.x < 70) rows[(size_t) (d + 1) * 70 + threadIdx.x] = table[(size_t) tok * 70 + threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x == 0) key[0] = 0;
+}
+
+// ---------------------------------------------------------------------------------------------
 // host engine
 // ---------------------------------------------------------------------------------------------
 struct Mvm { u32* w = nullptr; int rows = 0, cols = 0, chunks = 0, parts = 1, yrows = 0; size_t bytes = 0; };
@@ -1228,6 +1464,10 @@ struct Mtp {
 };
 
 static bool g_prof = getenv("TR_PROF") != nullptr;
+// narrow steps of TR_MMA..8 tokens use the tensor-core kernel (default 2; TR_MMA=0: the dp4a kernels only); TR_MMA_RT: rows per thread
+static const int g_mma_min = getenv("TR_MMA") ? atoi(getenv("TR_MMA")) : 2;
+static const int g_mma_rt = getenv("TR_MMA_RT") ? atoi(getenv("TR_MMA_RT")) : 1;
+static bool mma_ok(int K) { return g_mma_min > 0 && K >= g_mma_min && K <= 8; }
 static const int g_rep = getenv("TR_REP") ? std::max(1, atoi(getenv("TR_REP"))) : 1;   // profiling: launches per sample, so that sync latency averages out
 static std::map<std::string, std::pair<double, int>> g_times;
 #define PROF_BEGIN(st) std::chrono::steady_clock::time_point _t0; if (g_prof) { CK(cudaStreamSynchronize(st)); _t0 = std::chrono::steady_clock::now(); }
@@ -1252,7 +1492,7 @@ static std::vector<float> to_f32(const gguf::Tensor& t) {
 
 struct Engine {
     gguf::File f;
-    int ctx = 4096, n_vocab = 248320, n_sm = 40, wide_cap = 1 << 30;
+    int ctx = 4096, n_vocab = 248320, n_sm = 40, wide_cap = 1 << 30, mma_wg = 8;
     std::vector<Layer> L;
     Mvm out;                                         // lm head
     Mtp mtp;
@@ -1269,6 +1509,7 @@ struct Engine {
     float rope_base = 1e7f;
     int cur = 0;                                     // active recurrent-state copy
     size_t dev_bytes = 0;
+    double spec_hist[16] = {0};                      // rounds of the last tr_generate call by accepted drafts
 
     float* dalloc(size_t n) { float* d; CK(cudaMalloc(&d, n * 4)); dev_bytes += n * 4; return d; }
 
@@ -1330,7 +1571,9 @@ struct Engine {
     void load(const char* path, int ctx_, bool with_mtp) {
         f.open(path);
         ctx = ctx_;
-        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; }
+        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount;
+          // tensor-core narrow steps: activation window (groups) that leaves room for 3 blocks per SM
+          mma_wg = std::max(4, std::min(24, (int) ((pr.sharedMemPerMultiprocessor / 3 - 8192 * (g_mma_rt == 2 ? 2 : 1) - 1024) / (MMA_GB * 16)))); }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
         const auto& vw = f.kv.at("prism.hadamard.sign_widths").nums; const auto& sv = f.kv.at("prism.hadamard.sign_values").nums;
         size_t o = 0;
@@ -1421,7 +1664,26 @@ struct Engine {
         m.Q = dalloc(24 * 256); m.gateb = dalloc(D_INNER); m.attn_out = dalloc(D_INNER); m.wo_out = dalloc(D_MODEL); CK(cudaMalloc(&m.slots, 16 * sizeof(ssq_t)));
         m.y_logits = dalloc(out.yrows);
         m.ok = true;
+        // draft head over the first nv_draft tokens (TR_DRAFT_VOCAB, 0 = the whole vocabulary and host-driven drafts), with their embedding rows
+        nv_draft = getenv("TR_DRAFT_VOCAB") ? atoi(getenv("TR_DRAFT_VOCAB")) : 32768;
+        if (nv_draft > n_vocab) nv_draft = n_vocab;
+        if (nv_draft > 0) {
+            draft_yrows = (nv_draft + 255) / 256 * 256;
+            draft_parts = std::max(1, std::min(8, (2 * n_sm + draft_yrows / 256 - 1) / (draft_yrows / 256)));
+            if ((size_t) draft_parts * draft_yrows > (size_t) out.yrows) draft_parts = std::max(1, out.yrows / draft_yrows);
+            const gguf::Tensor& t = f.get("token_embd.weight");
+            CK(cudaMalloc(&tok_table, (size_t) nv_draft * 1120)); dev_bytes += (size_t) nv_draft * 1120;
+            CK(cudaMemcpy(tok_table, t.data, (size_t) nv_draft * 1120, cudaMemcpyHostToDevice));
+        }
+        CK(cudaMalloc(&d_tok, 64 * sizeof(int))); CK(cudaMalloc(&am_d, 8 * sizeof(ssq_t))); CK(cudaMemset(am_d, 0, 8 * sizeof(ssq_t)));
+        CK(cudaMalloc(&d_mpos, 64 * sizeof(int))); CK(cudaHostAlloc(&h_tok, 128 * sizeof(int), cudaHostAllocDefault));
+        CK(cudaMalloc(&h_last, D_MODEL * 4));
     }
+    // ---- MTP drafts driven by the GPU (nv_draft > 0)
+    int nv_draft = 0, draft_yrows = 0, draft_parts = 1;
+    unsigned char* tok_table = nullptr;              // PTQ1_0 embedding rows of the draft vocabulary
+    int* d_tok = nullptr; int* d_mpos = nullptr; int* h_tok = nullptr; ssq_t* am_d = nullptr; float* h_last = nullptr;
+    std::map<int, cudaGraphExec_t> dgraphs, rgraphs;
 
     // host-side embedding lookup with the inverse Hadamard applied
     void embed(int tok, float* out_) {
@@ -1482,8 +1744,24 @@ struct Engine {
         }
         return best;
     }
-    int eff_parts(const Mvm& m, int K) const { if (K > 8) return wide_parts(m, K); const int G = m.cols / 128; const int lim = K > 4 ? 20 : 40; return std::min(G, std::max(m.parts, (G + lim - 1) / lim)); }
+    int eff_parts(const Mvm& m, int K) const {
+        if (K > 8) return wide_parts(m, K);
+        if (mma_ok(K)) K = 1;                               // the tensor-core kernel stages activations in windows: K = 1 partitions (bit-identical sums)
+        const int G = m.cols / 128; const int lim = K > 4 ? 20 : 40; return std::min(G, std::max(m.parts, (G + lim - 1) / lim));
+    }
+    // logit rows evaluated for a step of K tokens (the last ones)
+    static int logit_rows(int K) { return K <= (mma_ok(K) ? KLOG : 4) ? K : 1; }
     void launch_mvm(const u32* w, float* y, int K, int G, int parts, int yrows, const ssq_t* ss, GateArgs ga = GateArgs{}) {
+        if (mma_ok(K)) {
+            const int nb = yrows / (256 * (g_mma_rt == 2 ? 2 : 1)), wg = std::min(mma_wg, (G + parts - 1) / parts);
+            const size_t sm = (size_t) wg * MMA_GB * 16;
+            ga.gy = ga.out ? ((GATE96 + MMA_GR - 1) / MMA_GR + nb - 1) / nb : 0;
+#define MMA_GO(RT_) { if (ga.gy) mvm_mma_kernel<RT_, true><<<dim3(nb, parts + ga.gy), 256, sm, st>>>(w, A, d8, sa, y, G, parts, yrows, K, ss, ga, wg); \
+                      else mvm_mma_kernel<RT_, false><<<dim3(nb, parts), 256, sm, st>>>(w, A, d8, sa, y, G, parts, yrows, K, ss, ga, wg); }
+            if (g_mma_rt == 2) MMA_GO(2) else MMA_GO(1)
+#undef MMA_GO
+            return;
+        }
 #define MVM_GO(KK, NT, RPT, PF) { const int nb = yrows / ((NT) * (RPT)); ga.gy = ga.out ? (GATE96 + nb - 1) / nb : 0; \
         if (ga.gy) mvm_kernel<KK, NT, RPT, PF, true><<<dim3(nb, parts + ga.gy), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); \
         else mvm_kernel<KK, NT, RPT, PF, false><<<dim3(nb, parts), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); }
@@ -1516,7 +1794,7 @@ struct Engine {
         ssq_t* sA = slot(2 * il); ssq_t* sP = slot(2 * il + 1);
         P("prep_norm", prep_norm(il ? &L[il - 1].D : nullptr, y.attn_norm, K, sA));
         GateArgs ga{};
-        const bool gfuse = y.recr && K <= 2;                    // wider steps: extra blocks cost more than a launch of their own
+        const bool gfuse = y.recr && (K <= 2 || mma_ok(K));    // dp4a steps of 4 or 8: extra blocks cost more than a launch of their own
 
         if (gfuse) { ga.x = rx; ga.nw = y.attn_norm; ga.wb = y.wb; ga.wa = y.wa; ga.out = y.g_raw; }
         P("mvmA", mvm(y.A, K, sA, ga));
@@ -1549,7 +1827,7 @@ struct Engine {
     std::map<int, cudaGraphExec_t> graphs;
     const bool use_graphs = getenv("TR_NOGRAPH") == nullptr;
     void step(const int* toks, int K, int pos, int want_logits) {
-        embed_upload(toks, K, pos);
+        if (toks) embed_upload(toks, K, pos);                   // null: token rows and position are on the device already (GPU drafts)
         if (K > 8 || g_prof || !use_graphs) { step_body(K, pos, want_logits); return; }
         const int key = (K * 2 + cur) * 4 + want_logits;
         auto it = graphs.find(key);
@@ -1570,11 +1848,14 @@ struct Engine {
         addres(L[63].D, K, slot(128));
         norm_store_kernel<<<dim3((D_MODEL + 255) / 256, K), 256, 0, st>>>(rx, slot(128), out_norm, hlast, D_MODEL, D_MODEL);
         if (want_logits) {
-            const int L0 = K > 4 ? K - 1 : 0, Kl = K - L0;          // wide (prefill) steps only need the last token's logits
+            const int Kl = logit_rows(K), L0 = K - Kl;              // wide (prefill) steps only need the last token's logits
             prep(0, rx + (size_t) L0 * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, Kl);
             lm_head(Kl, slot(128) + L0, y_logits);
             if (want_logits == 2) argmax_gpu(y_logits, Kl, out.yrows);
-            else for (int k = 0; k < Kl; ++k) CK(cudaMemcpyAsync(logits_host + (size_t) k * n_vocab, y_logits + (size_t) k * out.yrows, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, st));
+            else {                                                  // 1: tr_eval (up to KHOST rows, else the last one); 3: every row
+                const int c0 = want_logits == 3 || Kl <= KHOST ? 0 : Kl - 1;
+                for (int k = c0; k < Kl; ++k) CK(cudaMemcpyAsync(logits_host + (size_t) (k - c0) * n_vocab, y_logits + (size_t) k * out.yrows, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, st));
+            }
         }
     }
     void sync() { CK(cudaStreamSynchronize(st)); }
@@ -1587,8 +1868,21 @@ struct Engine {
     static int argmax_tok(ssq_t key) { return (int) (u32) ~(u32) (key & 0xFFFFFFFFu); }
     // after step(): keep only the first `kept` of K tokens.  Full acceptance = swap; otherwise replay the recorded inputs.
     void commit(int K, int kept) {
-        if (kept < K)
-            for (int il = 0; il < 64; ++il) if (L[il].recr) gdn_part(il, kept, L[il].rec_conv);
+        if (kept < K) {
+            auto body = [&] { for (int il = 0; il < 64; ++il) if (L[il].recr) gdn_part(il, kept, L[il].rec_conv); };
+            if (g_prof || !use_graphs || kept > KREC) body();
+            else {                                              // replay as a graph: one per (kept, state copy)
+                const int key = kept * 2 + cur;
+                auto it = rgraphs.find(key);
+                if (it == rgraphs.end()) {
+                    cudaGraph_t g; cudaGraphExec_t ex;
+                    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal)); body(); CK(cudaStreamEndCapture(st, &g));
+                    CK(cudaGraphInstantiate(&ex, g, 0)); CK(cudaGraphDestroy(g));
+                    it = rgraphs.emplace(key, ex).first;
+                }
+                CK(cudaGraphLaunch(it->second, st));
+            }
+        }
         cur ^= 1;
     }
     void reset_state() {
@@ -1611,11 +1905,12 @@ struct Engine {
         else q4mv_kernel<4><<<dim3((nr + 63) / 64, (K + 3) / 4), 512, 0, st>>>(m.nib, m.sc, x, y, m.rows, r0, m.nblk, ystride, K);
     }
     // MTP K/V rows for K consecutive tokens: (embedding of toks[k], h[k]) at positions pos..pos+K-1.  Uses trunk scratch, no extra VRAM
-    void mtp_catchup(const float* h, const int* toks, int K, int pos) {
+    void mtp_catchup(const float* h, const int* toks, int K, int pos, const unsigned char* rows = nullptr) {
         if (K <= 0) return;
         Mtp& m = mtp;
         float* be = rx; float* cat = qkv; float* y0 = gout; float* yn = gated; float* ykv = Q;
-        embed_gpu(toks, K, be);
+        if (rows) embed_kernel<<<dim3(5, K), 256, 0, st>>>(rows, signs[0], be);     // rows already on the device (GPU drafts)
+        else embed_gpu(toks, K, be);
         norm(be, nullptr, nullptr, m.enorm, cat, 2 * D_MODEL, K);
         norm(h, nullptr, nullptr, m.hnorm, cat + D_MODEL, 2 * D_MODEL, K);
         q4mv(m.eh, cat, y0, D_MODEL, K);
@@ -1645,6 +1940,50 @@ struct Engine {
         P("m_argmax", argmax_gpu(m.y_logits, 1, out.yrows));
         sync();
         return argmax_tok(am_host[0]);
+    }
+    // a round starts: token row 0 and the step position (embed_upload), and the MTP positions pos .. pos + D - 1 of the draft rows
+    void round_upload(int cur_tok, int pos, int D) {
+        embed_upload(&cur_tok, 1, pos);
+        for (int d = 0; d < D; ++d) h_tok[64 + d] = pos + d;
+        CK(cudaMemcpyAsync(d_mpos, h_tok + 64, D * sizeof(int), cudaMemcpyHostToDevice, st));
+    }
+    // draft row d of a round: input token row tok_rows[d], hidden h; output: draft id in d_tok[d + 1], its row in tok_rows[d + 1], h_next
+    void mtp_draft_row(const float* h, int d) {
+        Mtp& m = mtp;
+        P("d_embed", (embed_kernel<<<dim3(5, 1), 256, 0, st>>>(tok_rows + (size_t) d * 1120, signs[0], m.b_e)));
+        P("d_norm", norm(m.b_e, nullptr, nullptr, m.enorm, m.b_cat, D_MODEL, 1));
+        P("d_norm", norm(h, nullptr, nullptr, m.hnorm, m.b_cat + D_MODEL, D_MODEL, 1));
+        P("d_q4_eh", q4mv(m.eh, m.b_cat, m.y0));
+        P("d_norm", norm(m.y0, nullptr, nullptr, m.attn_norm, m.yn, D_MODEL, 1));
+        P("d_q4_qkv", q4mv(m.qkv, m.yn, m.yq));
+        P("d_attn_prep", (attn_prep_kernel<<<dim3(32, 1), 256, 0, st>>>(m.yq, 1, 14336, m.qnorm, m.knorm, m.Q, m.gateb, m.kc, m.vc, ctx, 0, rope_base, 0, d_mpos + d)));
+        P("d_attn", attn(m.Q, m.gateb, m.kc, m.vc, 0, m.attn_out, 1, 1, d_mpos + d));
+        P("d_q4_wo", q4mv(m.wo, m.attn_out, m.wo_out));
+        P("d_norm", norm(m.y0, m.wo_out, m.y1, m.post_norm, m.pn, D_MODEL, 1));
+        P("d_q4_ffn", q4mv(m.gu, m.pn, m.fg));
+        P("d_swiglu", (swiglu_kernel<<<(D_FF + 255) / 256, 256, 0, st>>>(m.fg, m.fu, m.fs, D_FF)));
+        P("d_q4_down", q4mv(m.down, m.fs, m.y2));
+        P("d_norm", norm(m.y1, m.y2, m.y2, m.head_norm, m.h_next, D_MODEL, 1, m.slots + 4));
+        P("d_prep", prep(0, m.y2, D_MODEL, D_MODEL, 0, 0, signs[0], m.head_norm, 0, nullptr, 1));
+        P("d_head", launch_mvm(out.w, m.y_logits, 1, 40, draft_parts, draft_yrows, m.slots + 4));
+        P("d_argmax", (argmax_parts_kernel<<<std::min(64, draft_yrows / 256), 256, 0, st>>>(m.y_logits, draft_parts, draft_yrows, nv_draft, am_d)));
+        P("d_pick", (draft_pick_kernel<<<1, 96, 0, st>>>(am_d, (const uint4*) tok_table, (uint4*) tok_rows, d_tok, d, nv_draft)));
+    }
+    // D draft rows from (tok_rows[0], h_last); the draft ids end in h_tok[0 .. D - 1] (after a sync).  One CUDA graph per D.
+    void draft_chain(int D) {
+        auto body = [&] {
+            for (int d = 0; d < D; ++d) mtp_draft_row(d == 0 ? h_last : mtp.h_next, d);
+            CK(cudaMemcpyAsync(h_tok, d_tok + 1, D * sizeof(int), cudaMemcpyDeviceToHost, st));
+        };
+        if (g_prof || !use_graphs) { body(); return; }
+        auto it = dgraphs.find(D);
+        if (it == dgraphs.end()) {
+            cudaGraph_t g; cudaGraphExec_t ex;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal)); body(); CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(&ex, g, 0)); CK(cudaGraphDestroy(g));
+            it = dgraphs.emplace(D, ex).first;
+        }
+        CK(cudaGraphLaunch(it->second, st));
     }
     int argmax(const float* l) const { int b = 0; float bv = l[0]; for (int i = 1; i < n_vocab; ++i) if (l[i] > bv) { bv = l[i]; b = i; } return b; }
 };
@@ -1688,6 +2027,14 @@ double tr_mtp_row_ms(void* p, int n) {
     for (int i = 0; i < n; ++i) e->mtp_row(e->hlast, 3000 + i, 200 + i, true);
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / n * 1e3;
 }
+// one round of D draft rows driven by the GPU (draft head over the draft vocabulary), milliseconds (average of n); -1 if unavailable
+double tr_draft_ms(void* p, int D, int n) {
+    Engine* e = (Engine*) p; if (!e->mtp.ok || e->nv_draft <= 0 || D < 1 || D > KREC - 1) return -1;
+    e->round_upload(3000, 200, D); e->draft_chain(D); e->sync();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < n; ++i) { e->round_upload(3000 + i, 200, D); e->draft_chain(D); e->sync(); }
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() / n * 1e3;
+}
 // host time spent enqueueing one K-token step, and the whole step (milliseconds)
 void tr_step_split(void* p, const int* toks, int K, int pos, double* out) {
     Engine* e = (Engine*) p; e->sync();
@@ -1714,9 +2061,20 @@ void tr_eval(void* p, const int* toks, int K, int pos, float* logits) {
     Engine* e = (Engine*) p;
     e->step(toks, K, pos, logits ? 1 : 0);
     e->sync();
-    if (logits) memcpy(logits, e->logits_host, (size_t) (K > KLOG ? 1 : K) * e->n_vocab * 4);   // wide steps: last token only
+    if (logits) memcpy(logits, e->logits_host, (size_t) (K > KHOST ? 1 : K) * e->n_vocab * 4);   // wider steps: last token only
     e->commit(K, K);
     e->sync();
+}
+// tests: like tr_eval, but the logits of every token of a narrow step (K <= KLOG with the tensor-core kernel, else as tr_eval); returns the rows copied
+int tr_eval_all(void* p, const int* toks, int K, int pos, float* logits) {
+    Engine* e = (Engine*) p;
+    e->step(toks, K, pos, 3);
+    e->sync();
+    const int rows = Engine::logit_rows(K);
+    memcpy(logits, e->logits_host, (size_t) rows * e->n_vocab * 4);
+    e->commit(K, K);
+    e->sync();
+    return rows;
 }
 // compares the wide kernels with the decode kernels on identical random inputs; returns the largest relative error
 double tr_test_tile(void* p, int il, int K, int which) {
@@ -1770,15 +2128,18 @@ double tr_test_attn(void* p, int il, int L, int K) {
     return worst;
 }
 void tr_reset(void* p) { ((Engine*) p)->reset_state(); }
+void tr_spec_hist(void* p, double* out) { memcpy(out, ((Engine*) p)->spec_hist, sizeof(((Engine*) p)->spec_hist)); }
 
 // greedy generation.  prompt: n tokens; D drafts per round (0 = plain).  Returns number of generated tokens; stats: [rounds, accepted drafts, mtp calls]
 int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, int n_eos, int D, int* out, double* stats) {
     Engine* e = (Engine*) p;
     auto is_eos = [&](int t) { for (int i = 0; i < n_eos; ++i) if (eos[i] == t) return true; return false; };
     e->reset_state();
-    if (D > 3) D = 3;
+    if (D > KREC - 1) D = KREC - 1;
+    while (D > 0 && Engine::logit_rows(1 + D) != 1 + D) --D;   // the verification step needs every token's logits
     if (D > 0 && !e->mtp.ok) D = 0;
     double rounds = 0, accepted = 0, drafts = 0, kept_total = 0;
+    for (double& h : e->spec_hist) h = 0;
     // ---- prefill
     int pos = 0; int last_logit_k = 0; int last_K = 1;
     while (pos < n) {
@@ -1790,7 +2151,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         e->commit(K, K);
         // MTP catch-up rows for positions with a known next token: row (t_{j+1}, h_j) at kv position j+1
         if (D > 0) e->mtp_catchup(e->hlast, prompt + pos + 1, std::min(K, n - 1 - pos), pos + 1);
-        last_logit_k = K > 4 ? 0 : K - 1;
+        last_logit_k = Engine::logit_rows(K) - 1;
         pos += K;
     }
     int cur_tok = Engine::argmax_tok(e->am_host[last_logit_k]);
@@ -1799,8 +2160,42 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     out[out_n++] = cur_tok;
     bool done = is_eos(cur_tok);
     // hidden of the last processed trunk token is hlast[last_logit_k] -- copy to a stable buffer
-    float* h_last; CK((cudaMalloc)((void**) &h_last, D_MODEL * 4));
+    float* h_last = e->h_last;
+    if (!h_last) CK((cudaMalloc)((void**) &h_last, D_MODEL * 4));
     CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) (last_K - 1) * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
+    // speculation driven by the GPU: a round is one graph of D draft rows (draft tokens and their embedding rows stay on the device) and one
+    // verification step, then a single synchronisation; the rollback replay and the MTP catch-up are queued with the next round
+    static const bool sprof = getenv("TR_SPEC_PROF") != nullptr;       // time the phases of a round (synchronised): spec_hist[9..11]
+    auto tnow = [] { return std::chrono::steady_clock::now(); };
+    auto tsec = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
+    while (D > 0 && e->nv_draft > 0 && !done && out_n < max_new) {
+        auto t0 = tnow();
+        if (sprof) e->sync();
+        e->round_upload(cur_tok, pos, D);
+        e->draft_chain(D);
+        if (sprof) { e->sync(); const auto t1 = tnow(); e->spec_hist[11] += tsec(t0, t1); t0 = t1; }
+        const int K = 1 + D;
+        e->step(nullptr, K, pos, 2);
+        e->sync();
+        if (sprof) { const auto t1 = tnow(); e->spec_hist[9] += tsec(t0, t1); t0 = t1; }
+        drafts += D;
+        int drafted[KREC]; for (int d = 0; d < D; ++d) drafted[d] = e->h_tok[d];
+        int a = 0, next = 0;
+        for (int k = 0; k < K; ++k) {
+            next = Engine::argmax_tok(e->am_host[k]);
+            if (k < D) { if (next == drafted[k]) a++; else break; }
+        }
+        const int kept = 1 + a;
+        e->commit(K, kept);
+        rounds++; accepted += a; kept_total += kept;
+        e->spec_hist[a] += 1;
+        e->mtp_catchup(e->hlast, nullptr, a, pos + 1, e->tok_rows + 1120);
+        CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) a * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
+        if (sprof) { e->sync(); e->spec_hist[10] += tsec(t0, tnow()); }
+        pos += kept;
+        for (int i = 0; i < a && out_n < max_new; ++i) { out[out_n++] = drafted[i]; if (is_eos(drafted[i])) { done = true; break; } }
+        if (!done) { cur_tok = next; if (out_n < max_new) out[out_n++] = cur_tok; done = is_eos(cur_tok); }
+    }
     while (!done && out_n < max_new) {
         if (D == 0) {
             e->step(&cur_tok, 1, pos, 2); e->sync(); e->commit(1, 1);
@@ -1811,14 +2206,14 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
             continue;
         }
         // drafts: rows at kv positions pos (embed cur_tok, h_last), pos+1, ...
-        int drafted[3]; int dn = 0; const float* hp = h_last;
+        int drafted[KREC]; int dn = 0; const float* hp = h_last;
         for (int d = 0; d < D; ++d) {
             const int t = d == 0 ? cur_tok : drafted[d - 1];
             drafted[d] = e->mtp_row(hp, t, pos + d, true); drafts++;
             hp = e->mtp.h_next; dn++;
             // note: the h_next pointer is overwritten by the next row; it is consumed by the next row before being overwritten (hnorm reads it first)
         }
-        int batch[4]; batch[0] = cur_tok; for (int d = 0; d < D; ++d) batch[1 + d] = drafted[d];
+        int batch[KREC]; batch[0] = cur_tok; for (int d = 0; d < D; ++d) batch[1 + d] = drafted[d];
         const int K = 1 + D;
         e->step(batch, K, pos, 2); e->sync();
         // verify
@@ -1831,6 +2226,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         const int kept = 1 + a;
         e->commit(K, kept);
         rounds++; accepted += a; kept_total += kept;
+        e->spec_hist[a] += 1;
         // MTP catch-up for the accepted drafts using the trunk's hiddens (rows at kv pos pos+1..pos+a)
         // hidden of batch index k is hlast[k] (trunk hidden for pos+k); row for drafted[i] (position pos+1+i) uses hlast[i]
         e->mtp_catchup(e->hlast, drafted, a, pos + 1);
@@ -1841,7 +2237,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         if (!done) { cur_tok = next; if (out_n < max_new) out[out_n++] = cur_tok; done = is_eos(cur_tok); }
         }
     e->sync();
-    CK(cudaFree(h_last));
+    if (h_last != e->h_last) CK(cudaFree(h_last));
     if (stats) { stats[0] = rounds; stats[1] = accepted; stats[2] = drafts; stats[3] = kept_total; stats[4] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count(); }
     return out_n;
 }
