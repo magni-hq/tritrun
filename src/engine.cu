@@ -1392,13 +1392,13 @@ __global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int p
 #define GDN_TT 32                                               // tokens staged at a time
 #endif
 #ifndef GDN_NTH
-#define GDN_NTH 256                                             // threads per block (GDN_L per column)
+#define GDN_NTH 128                                             // threads per block (GDN_L per column group)
 #endif
 #ifndef GDN_L
 #define GDN_L 8                                                 // lanes per column (each holds 128 / GDN_L state rows)
 #endif
 #ifndef GDN_CPT
-#define GDN_CPT 1                                               // columns per thread (sharing its keys and queries)
+#define GDN_CPT 4                                               // columns per thread (sharing its keys and queries)
 #endif
 template <int TT, int NTH>
 __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
@@ -2742,7 +2742,9 @@ struct Engine {
     // has.  Blocks of 7 warps (224 rows) fill 170 SMs better than 8, but measured slower on the RTX 5090, so only 8 is offered
     int wide_cfg(int yrows, int G, int* nw_out = nullptr) const {
         int best = 1, bnw = 8; double be = 0;
-        for (int nw : { 8 }) {
+        static const int nw_only = getenv("TR_WIDE_NW") ? atoi(getenv("TR_WIDE_NW")) : 0;
+        for (int nw : { 8, 4 }) {                           // 4 warps (128 rows): small matrices fill many SMs better
+            if (nw_only && nw != nw_only) continue;
             const int nb = (yrows + WIDE_ROWS(nw) - 1) / WIDE_ROWS(nw);
             for (int p = 1; p * yrows <= wide_cap && G / p >= 8; ++p) {
                 const double e = (double) yrows / WIDE_ROWS(nw) * p / ((double) n_sm * ((nb * p + n_sm - 1) / n_sm));
@@ -2803,10 +2805,8 @@ struct Engine {
         mvm_wide_kernel<TF, NW><<<dim3((yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts), NW * WIDE_NWX * 32, sm_, st>>>(w, (const uint4*) A, y, G, yrows, K, ss, parts); }
         else {
             int nw = 8; wide_cfg(yrows, G, &nw);
-            (void) nw;
-            if (K <= 32) WIDE_GO(4, 8)
-            else if (K <= 64) WIDE_GO(8, 8)
-            else WIDE_GO(16, 8)
+            if (nw == 4) { if (K <= 32) WIDE_GO(4, 4) else if (K <= 64) WIDE_GO(8, 4) else WIDE_GO(16, 4) }
+            else { if (K <= 32) WIDE_GO(4, 8) else if (K <= 64) WIDE_GO(8, 8) else WIDE_GO(16, 8) }
         }
 #undef WIDE_GO
     }

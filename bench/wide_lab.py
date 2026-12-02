@@ -27,8 +27,8 @@ static int lab_nw = 8;
 #ifdef WIDE_RF
 static int lab_cfg(int yrows, int G, int nsm) {                          // Engine::wide_cfg with wide_cap = 34816 (LAB_NW forces the block size)
     int best = 1, bnw = 8; double be = 0;
-    for (int nw : { 8, 7, 4 }) {
-        if (nw == 4 && !(getenv("LAB_NW") && atoi(getenv("LAB_NW")) == 4)) continue;
+    for (int nw : { 8, 4, 7 }) {                                          // the engine's choice among 8 and 4 (7 only with LAB_NW=7)
+        if (nw == 7 && !(getenv("LAB_NW") && atoi(getenv("LAB_NW")) == 7)) continue;
         if (getenv("LAB_NW") && atoi(getenv("LAB_NW")) && atoi(getenv("LAB_NW")) != nw) continue;
         const int nb = (yrows + WIDE_ROWS(nw) - 1) / WIDE_ROWS(nw);
         for (int p = 1; p * yrows <= 34816 && G / p >= 8; ++p) {
@@ -107,7 +107,8 @@ int main(int argc, char** argv) {
 '''
 OURS = dict(LAB_REF_WIDE="2", LAB_ALLOC_WS="", LAB_SET_WS="", LAB_PARTS="lab_cfg(rows, G, nsm)",
             LAB_LAUNCH="float* y = Y; const ssq_t* ss = nullptr; const int cc = pr.major; "
-                       "if (K <= 32) { if (lab_nw == 8) LAB_GO(4, 8) else LAB_GO(4, 7) } else if (K <= 64) { if (lab_nw == 8) LAB_GO(8, 8) else LAB_GO(8, 7) } "
+                       "if (K <= 32) { if (lab_nw == 8) LAB_GO(4, 8) else if (lab_nw == 7) LAB_GO(4, 7) else LAB_GO(4, 4) } "
+                       "else if (K <= 64) { if (lab_nw == 8) LAB_GO(8, 8) else if (lab_nw == 7) LAB_GO(8, 7) else LAB_GO(8, 4) } "
                        "else { if (lab_nw == 8) LAB_GO(16, 8) else if (lab_nw == 7) LAB_GO(16, 7) else LAB_GO(16, 4) }")
 LAB_GO = ("#ifndef WIDE_NWX\n#define WIDE_NWX 1\n#endif\n#define LAB_GO(TF, NW) { const size_t sm_ = wide_smem((TF) * 8, WIDE_ROWS(NW), cc); "
           "CK(cudaFuncSetAttribute(mvm_wide_kernel<TF, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_)); "
