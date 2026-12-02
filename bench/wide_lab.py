@@ -27,9 +27,13 @@ static int lab_nw = 8;
 #ifdef WIDE_RF
 static int lab_cfg(int yrows, int G, int nsm) {                          // Engine::wide_cfg with wide_cap = 34816 (LAB_NW forces the block size)
     int best = 1, bnw = 8; double be = 0;
-    for (int nw : { 8, 4, 7 }) {                                          // the engine's choice among 8 and 4 (7 only with LAB_NW=7)
-        if (nw == 7 && !(getenv("LAB_NW") && atoi(getenv("LAB_NW")) == 7)) continue;
-        if (getenv("LAB_NW") && atoi(getenv("LAB_NW")) && atoi(getenv("LAB_NW")) != nw) continue;
+#ifndef LAB_NW_FORCE
+#define LAB_NW_FORCE 0                                                    // a variant's forced block size (-DLAB_NW_FORCE=8)
+#endif
+    const int fnw = getenv("LAB_NW") ? atoi(getenv("LAB_NW")) : LAB_NW_FORCE;
+    for (int nw : { 8, 4, 7 }) {                                          // the engine's choice among 8 and 4 (7 only when forced)
+        if (nw == 7 && fnw != 7) continue;
+        if (fnw ? fnw != nw : (nw == 4 && nsm < 128)) continue;
         const int nb = (yrows + WIDE_ROWS(nw) - 1) / WIDE_ROWS(nw);
         for (int p = 1; p * yrows <= 34816 && G / p >= 8; ++p) {
             const double e = (double) yrows / WIDE_ROWS(nw) * p / ((double) nsm * ((nb * p + nsm - 1) / nsm));

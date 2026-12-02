@@ -2743,8 +2743,8 @@ struct Engine {
     int wide_cfg(int yrows, int G, int* nw_out = nullptr) const {
         int best = 1, bnw = 8; double be = 0;
         static const int nw_only = getenv("TR_WIDE_NW") ? atoi(getenv("TR_WIDE_NW")) : 0;
-        for (int nw : { 8, 4 }) {                           // 4 warps (128 rows): small matrices fill many SMs better
-            if (nw_only && nw != nw_only) continue;
+        for (int nw : { 8, 4 }) {                           // 4 warps (128 rows): the small matrices fill many SMs better (measured
+            if (nw_only ? nw != nw_only : (nw == 4 && n_sm < 128)) continue;   // faster on the RTX 5090, slower on T4, L4, A10)
             const int nb = (yrows + WIDE_ROWS(nw) - 1) / WIDE_ROWS(nw);
             for (int p = 1; p * yrows <= wide_cap && G / p >= 8; ++p) {
                 const double e = (double) yrows / WIDE_ROWS(nw) * p / ((double) n_sm * ((nb * p + n_sm - 1) / n_sm));
