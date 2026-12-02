@@ -728,9 +728,11 @@ __global__ void gate_kernel(const float* x, const ssq_t* ssq, const float* nw, c
 // depthwise conv (4 taps) + silu + l2 norm of q/k heads; 80 blocks of 128 channels
 // raw_in (optional): recorded qkv channel inputs [k][10240] from a previous run (rollback replay); rec_out: record them
 // KT >= K: the inputs of all tokens are loaded together (each summed in partition order, as part_sum)
+// zs (optional): the first 48 blocks also sum the z-gate rows of the same matmul (zs[k][QKV + i], 6144 per token), so that the
+// prep of the gated delta net's output reads one partition instead of many with its few blocks
 template <int KT>
 __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv,
-                              const float* raw_in, float* rec_out, int K) {
+                              const float* raw_in, float* rec_out, int K, float* zs) {
     __shared__ float ps[4];
     const int b = blockIdx.x, tid = threadIdx.x, ch = b * 128 + tid;
     pdl_launch();
@@ -745,7 +747,14 @@ __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float
         const float* ys[KT];
 #pragma unroll
         for (int k = 0; k < KT; ++k) ys[k] = yA + (size_t) min(k, K - 1) * parts * yrows + ch;
-        part_sum_n<KT>(ys, parts, yrows, vin);
+        if (zs && b < D_INNER / 128) {                          // with the z rows' loads in flight together
+            const float* ys2[2 * KT]; float t2[2 * KT];
+#pragma unroll
+            for (int k = 0; k < KT; ++k) { ys2[k] = ys[k]; ys2[KT + k] = ys[k] + QKV; }
+            part_sum_n<2 * KT>(ys2, parts, yrows, t2);
+#pragma unroll
+            for (int k = 0; k < KT; ++k) { vin[k] = t2[k]; if (k < K) zs[(size_t) k * (QKV + D_INNER) + QKV + ch] = t2[KT + k]; }
+        } else part_sum_n<KT>(ys, parts, yrows, vin);
     }
 #pragma unroll
     for (int k = 0; k < KT; ++k) {
@@ -1594,6 +1603,7 @@ struct Engine {
     float* out_norm = nullptr; float* signs[3] = {nullptr, nullptr, nullptr};   // 5120, 6144, 17408
     std::vector<float> sign_host[3];
     float* rx = nullptr; float* irms = nullptr; signed char* A = nullptr; float* d8 = nullptr; int* sa = nullptr;
+    float* zsum = nullptr;                           // narrow steps: z-gate rows of the DeltaNet input matmul, summed [8][QKV + D_INNER]
     float* ybuf = nullptr; float* y_logits = nullptr; float* qkv = nullptr; float* gout = nullptr; float* gated = nullptr; float* Q = nullptr; float* gate = nullptr; float* attn_out = nullptr;
     float* hlast = nullptr;                          // [KMAX][5120] final-normed hidden of the last step (MTP input)
     ssq_t* am = nullptr; ssq_t* am_host = nullptr;    // argmax keys
@@ -1760,6 +1770,7 @@ struct Engine {
           for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, KMAX }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); }
         y_logits = dalloc((size_t) KLOG * out.yrows);
         qkv = dalloc((size_t) KMAX * QKV); gout = dalloc((size_t) KMAX * D_INNER); gated = dalloc((size_t) KMAX * D_INNER);
+        zsum = dalloc((size_t) 8 * (QKV + D_INNER));
         // attention layers use the recurrent layers' scratch (24 x 256 = 6144 = D_INNER values per token each)
         Q = gout; gate = gated; attn_out = qkv;
         hlast = dalloc((size_t) KMAX * D_MODEL);
@@ -1882,7 +1893,7 @@ struct Engine {
     void addres(Mvm& m, int K, ssq_t* ss) { klaunch(K <= 8, addres_kernel, dim3((D_MODEL + 1023) / 1024, K), dim3(256), 0, st, rx, (const float*) ybuf, (int) D_MODEL, eff_parts(m, K), m.yrows, 0, ss); }
     // narrow steps: conv + gated delta net of layer y, reading conv/gdn from copy `cur`, writing copy cur^1
     void conv_gdn(Layer& y, int K, const float* raw_in, float* rec_out, bool pdl) {
-#define CG_GO(KT) { klaunch(pdl, convqk_kernel<KT>, dim3(80), dim3(128), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.conv_k, (const float*) y.conv[cur], y.conv[cur ^ 1], qkv, raw_in, rec_out, K); \
+#define CG_GO(KT) { klaunch(pdl, convqk_kernel<KT>, dim3(80), dim3(128), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.conv_k, (const float*) y.conv[cur], y.conv[cur ^ 1], qkv, raw_in, rec_out, K, raw_in ? nullptr : zsum); \
         klaunch(pdl, gdn_kernel<KT>, dim3(48, 16), dim3(256), 0, st, (const float*) qkv, (const float*) y.g_raw, (const float*) y.dt_bias, (const float*) y.ssm_a, (const float*) y.gdn[cur], y.gdn[cur ^ 1], gout, K); }
         if (K == 1) CG_GO(1) else if (K <= 4) CG_GO(4) else CG_GO(8)
 #undef CG_GO
@@ -1930,7 +1941,8 @@ struct Engine {
                 if (!gfuse) P("gate", klaunch(true, gate_kernel, dim3(96, (K + 7) / 8), dim3(256), 0, st, (const float*) rx, (const ssq_t*) sA, (const float*) y.attn_norm, (const half*) y.wb, (const half*) y.wa, y.g_raw, K));
                 P("conv+gdn", conv_gdn(y, K, nullptr, K > KREC ? nullptr : y.rec_conv, true));
             }
-            P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
+            if (K <= 8) P("prep_ssm", prep(2, gout, D_INNER, D_INNER, 1, QKV + D_INNER, signs[1], y.ssm_norm, 0, zsum, K))   // z summed by conv
+            else P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
         } else {
             P("attn_prep", klaunch(K <= 8, attn_prep_kernel, dim3(32, K), dim3(256), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.qnorm, (const float*) y.knorm, Q, gate, y.kc, y.vc, ctx, pos, rope_base, 0, (const int*) d_pos));
             if (K <= 8) {
