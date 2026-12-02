@@ -1658,6 +1658,241 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
 #undef AS_LOADR
 }
 
+__device__ __forceinline__ void ldsm_x4(u32 (&r)[4], const void* p) {
+    const u32 a = (u32) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void ldsm_x4_t(u32 (&r)[4], const void* p) {
+    const u32 a = (u32) __cvta_generic_to_shared(p);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+}
+__device__ __forceinline__ void mma_f16(float (&d)[4], const u32 (&a)[4], const u32 b0, const u32 b1) {
+#if __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[2]), "r"(a[3]), "r"(b1));
+#endif
+}
+__device__ __forceinline__ u32 pack_h2(float a, float b) { const __half2 h = __floats2half2_rn(a, b); return *(const u32*) &h; }
+// narrow steps (K <= 8) on tensor cores: the same splits and outputs as attn_split_kernel (prep mode 4 combines them), with the
+// products on FP16 tensor cores at about FP32 accuracy: queries and probabilities are split into an FP16 high part and an FP16
+// remainder (q = hi + lo to ~22 bits; keys and values are FP16 already), each multiplied separately, accumulating in FP32.
+// Block (kv head, split) = 4 warps, all 6 query heads of the kv head and up to 4 tokens per pass (pairs = token * 6 + head, padded to
+// 8 * NTP).  Chunks of AD_CP = 32 positions, double buffered with cp.async from sm_80.  Team hh (warps hh, hh + 2) owns positions
+// 16 hh .. 16 hh + 15 of every chunk with its own online softmax; within a team the warps split the dimensions: each scores half of
+// them (S^T = K Q^T, positions x pairs), the halves are added through shared memory in a fixed order, warp hh turns them into
+// probabilities, and both accumulate O^T = V^T P^T for their half of the output dimensions.  The two teams' states are merged at the
+// end of the split.  Every (token, head) pair is evaluated alike whatever the other pairs of the step are (an MMA output element
+// depends only on its row and column; masked positions add exact zeros), so narrow steps stay bit-identical across widths.
+// Shared memory rows of 256 halves are XOR-swizzled by 16-byte pieces (piece q of row r at q ^ (r & 7)) for conflict-free ldmatrix.
+static const int AD_NT = 128, AD_CP = 32;
+#define AD_SMEM(NTP, NB) ((size_t) 2 * 8 * (NTP) * 256 * 2 + (size_t) (NB) * 2 * AD_CP * 256 * 2 + (size_t) 2 * (NTP) * 32 * 4 * 4 + (size_t) 2 * 2 * 8 * (NTP) * 24 * 2 + (size_t) 2 * 8 * (NTP) * 4 * 2)
+__device__ __forceinline__ int sw_off(int r, int q) { return r * 256 + ((q ^ (r & 7)) << 3); }   // halves
+__device__ __forceinline__ void bar_team(int id) { asm volatile("bar.sync %0, 64;" :: "r"(id) : "memory"); }
+template <int NTP, int NB>
+__global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
+                                                         float* part, float2* ml, const int* posd, int pos) {
+    constexpr int TT = NTP == 3 ? 4 : NTP, NPP = 8 * NTP;      // tokens per pass, padded pairs
+    extern __shared__ __align__(16) half ad_smem[];
+    half* sQ = ad_smem;                                         // [hi, lo][NPP][256]
+    half* sK0 = sQ + 2 * NPP * 256;                             // [NB][AD_CP][256]
+    half* sV0 = sK0 + NB * AD_CP * 256;                         // [NB][AD_CP][256]
+    float* sX = (float*) (sV0 + NB * AD_CP * 256);              // [team][NTP][lane][4]: partial scores of the team's second warp
+    half* sP = (half*) (sX + 2 * NTP * 32 * 4);                 // [team][hi, lo][NPP][24]: probabilities
+    float* sR = (float*) (sP + 2 * 2 * NPP * 24);               // [team][NPP]: rescale of the running output; then [team][NPP][2] (max, sum)
+    pdl_launch();
+    if (posd) pos = *posd;                                      // uploaded before the step: no kernel of the step writes it
+    const int g = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t4 = lane & 3;
+    const int hh = warp & 1, dh = warp >> 1;
+    const int Lmax = pos + K, p0 = s * SP;
+    if (p0 >= Lmax) return;
+    const int pend = min(p0 + SP, Lmax), nch = (pend - p0 + AD_CP - 1) / AD_CP;
+    const half* Kp = kc + (size_t) g * ctx * 256;
+    const half* Vp = vc + (size_t) g * ctx * 256;
+#define AD_LOADR(c, b, lo, hi) for (int i = tid; i < AD_CP * 32; i += AD_NT) { const int r_ = i >> 5, q_ = i & 31, p_ = p0 + (c) * AD_CP + r_; \
+        const int o_ = (b) * AD_CP * 256 + sw_off(r_, q_); \
+        if (p_ >= (lo) && p_ < (hi)) { if (p_ < pend) { as_copy16(sK0 + o_, Kp + (size_t) p_ * 256 + q_ * 8); as_copy16(sV0 + o_, Vp + (size_t) p_ * 256 + q_ * 8); } \
+        else { *(uint4*) (sK0 + o_) = make_uint4(0, 0, 0, 0); *(uint4*) (sV0 + o_) = make_uint4(0, 0, 0, 0); } } }
+    AD_LOADR(0, 0, 0, pos)                                      // positions before the step's are final: requested before waiting
+    if (NB == 2 && nch > 1) AD_LOADR(1, 1, 0, pos)
+    pdl_wait();
+    for (int t0 = 0; t0 < K; t0 += TT) {
+        const int nt = min(TT, K - t0), np = nt * 6;
+        __syncthreads();                                        // the previous pass is done with shared memory
+        const int lo = t0 ? 0 : pos;
+        AD_LOADR(0, 0, lo, 1 << 30)
+        as_commit();
+        if (NB == 2) { if (nch > 1) AD_LOADR(1, 1, lo, 1 << 30) as_commit(); }
+        for (int i = tid; i < NPP * 32; i += AD_NT) {            // queries: high and low FP16 parts, 8 dimensions per piece
+            const int j = i >> 5, q = i & 31;
+            float4 a = make_float4(0, 0, 0, 0), b = a;
+            if (j < np) { const float4* src = (const float4*) &Q[((size_t) (t0 + j / 6) * 24 + g * 6 + j % 6) * 256 + q * 8]; a = src[0]; b = src[1]; }
+            const float v[8] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w };
+            u32 hw[4], lw[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const __half2 h2 = __floats2half2_rn(v[2 * e], v[2 * e + 1]);
+                const float2 hf = __half22float2(h2);
+                const __half2 l2 = __floats2half2_rn(v[2 * e] - hf.x, v[2 * e + 1] - hf.y);
+                hw[e] = *(const u32*) &h2; lw[e] = *(const u32*) &l2;
+            }
+            *(uint4*) (sQ + sw_off(j, q)) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+            *(uint4*) (sQ + NPP * 256 + sw_off(j, q)) = make_uint4(lw[0], lw[1], lw[2], lw[3]);
+        }
+        float o[8][NTP][4];                                     // O^T: dims 128 dh + 16 mt + (gq, gq + 8) x pairs 8 n + 2 t4 + (0, 1)
+#pragma unroll
+        for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+            for (int n = 0; n < NTP; ++n) o[mt][n][0] = o[mt][n][1] = o[mt][n][2] = o[mt][n][3] = 0.0f;
+        float mrun[NTP][2], lrun[NTP][2];                       // warp hh of the team: pairs 8 n + 2 t4 + e
+#pragma unroll
+        for (int n = 0; n < NTP; ++n) { mrun[n][0] = mrun[n][1] = -1e30f; lrun[n][0] = lrun[n][1] = 0.0f; }
+        for (int c = 0; c < nch; ++c) {
+            const int b = NB == 2 ? (c & 1) : 0, pc = p0 + c * AD_CP + 16 * hh;
+            const half* sK = sK0 + b * AD_CP * 256;
+            const half* sV = sV0 + b * AD_CP * 256;
+            if (NB == 2) as_wait<1>(); else as_wait<0>();
+            __syncthreads();                                    // chunk c (and the queries) are in shared memory
+            float sc[NTP][4];
+            {
+                float sh[NTP][4], sl[NTP][4];
+#pragma unroll
+                for (int n = 0; n < NTP; ++n)
+#pragma unroll
+                    for (int f = 0; f < 4; ++f) sh[n][f] = sl[n][f] = 0.0f;
+                const int r = 16 * hh + (lane & 7) + ((lane >> 3) & 1) * 8;
+#pragma unroll
+                for (int ks = 0; ks < 8; ks += 2) {
+                    const int q0 = dh * 16 + ks * 2;            // 16-byte piece of the first k-step
+                    u32 a0[4], a1[4];
+                    ldsm_x4(a0, sK + sw_off(r, q0 + (lane >> 4)));
+                    ldsm_x4(a1, sK + sw_off(r, q0 + 2 + (lane >> 4)));
+#pragma unroll
+                    for (int n = 0; n < NTP; ++n) {
+                        u32 bh[4], bl[4];
+                        const int j = n * 8 + (lane & 7);
+                        ldsm_x4(bh, sQ + sw_off(j, q0 + (lane >> 3)));
+                        ldsm_x4(bl, sQ + NPP * 256 + sw_off(j, q0 + (lane >> 3)));
+                        mma_f16(sh[n], a0, bh[0], bh[1]); mma_f16(sl[n], a0, bl[0], bl[1]);
+                        mma_f16(sh[n], a1, bh[2], bh[3]); mma_f16(sl[n], a1, bl[2], bl[3]);
+                    }
+                }
+#pragma unroll
+                for (int n = 0; n < NTP; ++n)
+#pragma unroll
+                    for (int f = 0; f < 4; ++f) sc[n][f] = sh[n][f] + sl[n][f];
+            }
+            if (dh == 1) {
+#pragma unroll
+                for (int n = 0; n < NTP; ++n) *(float4*) &sX[((hh * NTP + n) * 32 + lane) * 4] = make_float4(sc[n][0], sc[n][1], sc[n][2], sc[n][3]);
+            }
+            bar_team(1 + hh);
+            if (dh == 0) {                                      // scores of the team's 16 positions, online softmax, probabilities
+#pragma unroll
+                for (int n = 0; n < NTP; ++n) {
+                    const float4 x2 = *(const float4*) &sX[((hh * NTP + n) * 32 + lane) * 4];
+                    const float xs[4] = { x2.x, x2.y, x2.z, x2.w };
+#pragma unroll
+                    for (int e = 0; e < 2; ++e) {               // pair j = 8 n + 2 t4 + e; positions pc + gq, pc + gq + 8
+                        const int j = 8 * n + 2 * t4 + e, last = pos + t0 + j / 6;
+                        float x[2];
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+                            const int p = pc + gq + 8 * u;
+                            x[u] = (j < np && p < pend && p <= last) ? (sc[n][2 * u + e] + xs[2 * u + e]) * 0.0625f : -1e30f;
+                        }
+                        float cm = fmaxf(x[0], x[1]);
+                        cm = fmaxf(cm, __shfl_xor_sync(0xFFFFFFFFu, cm, 4)); cm = fmaxf(cm, __shfl_xor_sync(0xFFFFFFFFu, cm, 8)); cm = fmaxf(cm, __shfl_xor_sync(0xFFFFFFFFu, cm, 16));
+                        const float mn = fmaxf(mrun[n][e], cm), rs = expf(mrun[n][e] - mn);
+                        float pr[2], l = 0.0f;
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) { pr[u] = x[u] > -1e29f ? expf(x[u] - mn) : 0.0f; l += pr[u]; }
+                        l += __shfl_xor_sync(0xFFFFFFFFu, l, 4); l += __shfl_xor_sync(0xFFFFFFFFu, l, 8); l += __shfl_xor_sync(0xFFFFFFFFu, l, 16);
+                        mrun[n][e] = mn; lrun[n][e] = lrun[n][e] * rs + l;
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+                            const half ph = __float2half_rn(pr[u]);
+                            const half pl = __float2half_rn(pr[u] - __half2float(ph));
+                            sP[((hh * 2 + 0) * NPP + j) * 24 + gq + 8 * u] = ph;
+                            sP[((hh * 2 + 1) * NPP + j) * 24 + gq + 8 * u] = pl;
+                        }
+                        if (gq == 0) sR[hh * NPP + j] = rs;
+                    }
+                }
+            }
+            bar_team(1 + hh);
+            {                                                   // O^T += V^T P^T for dims 128 dh .., positions of the team
+                u32 bp[NTP][4];
+#pragma unroll
+                for (int n = 0; n < NTP; ++n) {
+                    const int j = n * 8 + (lane & 7);
+                    ldsm_x4(bp[n], sP + ((hh * 2 + (lane >> 4)) * NPP + j) * 24 + ((lane >> 3) & 1) * 8);
+                    const float r0 = sR[hh * NPP + n * 8 + 2 * t4], r1 = sR[hh * NPP + n * 8 + 2 * t4 + 1];
+#pragma unroll
+                    for (int mt = 0; mt < 8; ++mt) { o[mt][n][0] *= r0; o[mt][n][1] *= r1; o[mt][n][2] *= r0; o[mt][n][3] *= r1; }
+                }
+                const int rv = 16 * hh + (lane & 7) + ((lane >> 4) << 3);
+#pragma unroll
+                for (int mt = 0; mt < 8; ++mt) {
+                    u32 av[4];
+                    ldsm_x4_t(av, sV + sw_off(rv, dh * 16 + mt * 2 + ((lane >> 3) & 1)));
+#pragma unroll
+                    for (int n = 0; n < NTP; ++n) { mma_f16(o[mt][n], av, bp[n][0], bp[n][1]); mma_f16(o[mt][n], av, bp[n][2], bp[n][3]); }
+                }
+            }
+            __syncthreads();                                    // buffer b, the probabilities and the rescales are free
+            if (NB == 2) { if (c + 2 < nch) AD_LOADR(c + 2, b, 0, 1 << 30) as_commit(); }
+            else if (c + 1 < nch) { AD_LOADR(c + 1, 0, 0, 1 << 30) as_commit(); }
+        }
+        // merge the teams: team 1's state through shared memory (the tile buffers are free), team 0 writes the split's results
+        as_wait<0>();
+        float* sO = (float*) sK0;                               // [NPP][256]
+        float* sML = sR;                                        // [team][NPP][2]
+        if (dh == 0 && gq == 0) {
+#pragma unroll
+            for (int n = 0; n < NTP; ++n)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) *(float2*) &sML[(hh * NPP + 8 * n + 2 * t4 + e) * 2] = make_float2(mrun[n][e], lrun[n][e]);
+        }
+        __syncthreads();                                        // (also: every warp is done with the last chunk's buffers)
+        if (hh == 1) {
+#pragma unroll
+            for (int mt = 0; mt < 8; ++mt)
+#pragma unroll
+                for (int n = 0; n < NTP; ++n) {
+                    const int d = dh * 128 + mt * 16 + gq, j = n * 8 + 2 * t4;
+                    sO[j * 256 + d] = o[mt][n][0]; sO[(j + 1) * 256 + d] = o[mt][n][1];
+                    sO[j * 256 + d + 8] = o[mt][n][2]; sO[(j + 1) * 256 + d + 8] = o[mt][n][3];
+                }
+        }
+        __syncthreads();
+        if (hh == 0) {
+#pragma unroll
+            for (int n = 0; n < NTP; ++n)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int j = n * 8 + 2 * t4 + e;
+                    if (j >= np) continue;
+                    const float2 a = *(const float2*) &sML[j * 2], b2 = *(const float2*) &sML[(NPP + j) * 2];
+                    const float M = fmaxf(a.x, b2.x), w0 = expf(a.x - M), w1 = expf(b2.x - M);
+                    const size_t row = ((size_t) (t0 + j / 6) * 24 + g * 6 + j % 6) * smax + s;
+#pragma unroll
+                    for (int mt = 0; mt < 8; ++mt) {
+                        const int d = dh * 128 + mt * 16 + gq;
+                        part[row * 256 + d] = o[mt][n][e] * w0 + sO[j * 256 + d] * w1;
+                        part[row * 256 + d + 8] = o[mt][n][2 + e] * w0 + sO[j * 256 + d + 8] * w1;
+                    }
+                    if (dh == 0 && gq == 0) ml[row] = make_float2(M, a.y * w0 + b2.y * w1);
+                }
+        }
+    }
+#undef AD_LOADR
+}
+
 // L2 prefetch of the start of the next matrix of a narrow step, launched on a side branch of the step's graph as soon as the
 // previous matrix is done, so that the memory streams weights while the small kernels between the two run.  Order: the j-th group
 // of every column partition of the first wave of blocks, for all row chunks (28 KB each: the 7 words of 1024 rows), j = 0, 1, ...
@@ -1737,26 +1972,6 @@ __global__ void swiglu_kernel(const float* g, const float* u, float* out, int n)
 // wide steps: attention on FP16 tensor cores.  Block = (query head, 16 tokens), 4 warps; K/V chunks of 32 positions are staged in
 // shared memory.  Warp w scores positions 8w..8w+7 of a chunk against all 16 tokens, the softmax is evaluated online across the warps,
 // and warp w accumulates output dimensions 64w..64w+63.  Queries and probabilities are rounded to FP16 (as in the fork's kernels).
-__device__ __forceinline__ void ldsm_x4(u32 (&r)[4], const void* p) {
-    const u32 a = (u32) __cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-}
-__device__ __forceinline__ void ldsm_x4_t(u32 (&r)[4], const void* p) {
-    const u32 a = (u32) __cvta_generic_to_shared(p);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
-}
-__device__ __forceinline__ void mma_f16(float (&d)[4], const u32 (&a)[4], const u32 b0, const u32 b1) {
-#if __CUDA_ARCH__ >= 800
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#else
-    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[0]), "r"(a[1]), "r"(b0));
-    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a[2]), "r"(a[3]), "r"(b1));
-#endif
-}
-__device__ __forceinline__ u32 pack_h2(float a, float b) { const __half2 h = __floats2half2_rn(a, b); return *(const u32*) &h; }
 
 static const int AW_T = 16, AW_P = 32, AW_S = 256 + 8;          // tokens per block, positions per chunk, padded row (halves)
 __global__ __launch_bounds__(128) void attn_wide_kernel(const float* Q, const float* gate, const half* kc, const half* vc, int ctx, int pos, float* out, int K) {
@@ -1853,6 +2068,141 @@ __global__ __launch_bounds__(128) void attn_wide_kernel(const float* Q, const fl
                 out[(size_t) k * D_INNER + d] = o[j][2 * u + v] * il * gate[(size_t) k * D_INNER + d];
             }
     }
+}
+// wide steps, the query heads of a kv head together (GQA): block = (kv head, HPB of its 6 query heads, 16 tokens, split of the
+// positions), warp w = query head h0 + w for the block's 16 tokens.  K/V chunks of AW2_CP positions are staged in shared memory once for
+// the HPB heads (double buffered with cp.async from sm_80), so each key and value is read by 128 / 16 * 6 / HPB blocks of a step
+// instead of 48.  Each warp keeps its rows' online softmax and output in registers (probabilities go from the score accumulators
+// straight into the A operand of P V).  Queries and probabilities are rounded to FP16 as in attn_wide_kernel.  With S > 1 splits the
+// blocks leave (max, sum, unnormalised output) per split and attn_wide_combine merges them in order.
+static const int AW2_CP = 16;
+#define AW2_SMEM(HPB) ((size_t) ((HPB) * 16 + 4 * AW2_CP) * AW_S * 2)
+template <int HPB>
+__global__ __launch_bounds__(HPB * 32) void attn_wide2_kernel(const float* Q, const float* gate, const half* kc, const half* vc, int ctx, int pos, float* out, int K,
+                                                             int SPW, float* part, float2* pml) {
+    extern __shared__ __align__(16) half aw2_smem[];
+    half* sQ = aw2_smem;                                         // [HPB][16][AW_S]
+    half* sK = sQ + HPB * 16 * AW_S;                             // [2][AW2_CP][AW_S]
+    half* sV = sK + 2 * AW2_CP * AW_S;                           // [2][AW2_CP][AW_S]
+    constexpr int NT = HPB * 32, NHG = 6 / HPB;
+    const int g = blockIdx.x / NHG, h0 = g * 6 + (blockIdx.x % NHG) * HPB;
+    const int k0 = blockIdx.y * 16, s = blockIdx.z, S = gridDim.z, tid = threadIdx.x, w = tid >> 5, lane = tid & 31, gq = lane >> 2, t4 = lane & 3;
+    const int nt = min(16, K - k0), h = h0 + w;
+    const int L = pos + k0 + nt, ps = s * SPW, pe = min(ps + SPW, L);
+    if (ps >= L) return;                                         // the combine reads only the splits below L
+    const half* Kp = kc + (size_t) g * ctx * 256;
+    const half* Vp = vc + (size_t) g * ctx * 256;
+    const int nch = (pe - ps + AW2_CP - 1) / AW2_CP;
+#define AW2_LOAD(c, b) for (int i = tid; i < AW2_CP * 32; i += NT) { const int r_ = i >> 5, q_ = (i & 31) * 8, p_ = ps + (c) * AW2_CP + r_; \
+        half* dk_ = sK + ((b) * AW2_CP + r_) * AW_S + q_; half* dv_ = sV + ((b) * AW2_CP + r_) * AW_S + q_; \
+        if (p_ < pe) { as_copy16(dk_, Kp + (size_t) p_ * 256 + q_); as_copy16(dv_, Vp + (size_t) p_ * 256 + q_); } \
+        else { *(uint4*) dk_ = make_uint4(0, 0, 0, 0); *(uint4*) dv_ = make_uint4(0, 0, 0, 0); } }
+    AW2_LOAD(0, 0) as_commit();
+    if (nch > 1) AW2_LOAD(1, 1)
+    as_commit();
+    for (int i = tid; i < HPB * 16 * 64; i += NT) {              // queries as FP16 (rows of absent tokens are zero)
+        const int hh = i >> 10, r = (i >> 6) & 15, c = (i & 63) * 4;
+        float4 v = make_float4(0, 0, 0, 0);
+        if (r < nt) v = *(const float4*) &Q[((size_t) (k0 + r) * 24 + h0 + hh) * 256 + c];
+        __half2* d = (__half2*) &sQ[(hh * 16 + r) * AW_S + c];
+        d[0] = __floats2half2_rn(v.x, v.y); d[1] = __floats2half2_rn(v.z, v.w);
+    }
+    const half* sQw = sQ + w * 16 * AW_S;
+    float o[32][4];
+#pragma unroll
+    for (int j = 0; j < 32; ++j) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+    float m_[2] = { -1e30f, -1e30f }, l_[2] = { 0.0f, 0.0f };   // rows gq, gq + 8
+    const int kmax0 = pos + k0 + gq, kmax1 = kmax0 + 8;          // last visible position of the two rows
+    for (int c = 0; c < nch; ++c) {
+        const int b = c & 1, pc = ps + c * AW2_CP;
+        as_wait<1>();
+        __syncthreads();
+        const half* sKb = sK + b * AW2_CP * AW_S;
+        const half* sVb = sV + b * AW2_CP * AW_S;
+        float sc[2][2][4];                                       // [position octet][k-step parity][fragment]
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int e = 0; e < 2; ++e) sc[j][e][0] = sc[j][e][1] = sc[j][e][2] = sc[j][e][3] = 0.0f;
+#pragma unroll
+        for (int ks = 0; ks < 16; ks += 2) {
+            u32 a0[4], a1[4], b0[4], b1[4];
+            ldsm_x4(a0, &sQw[(lane & 15) * AW_S + ks * 16 + (lane >> 4) * 8]);
+            ldsm_x4(a1, &sQw[(lane & 15) * AW_S + (ks + 1) * 16 + (lane >> 4) * 8]);
+            ldsm_x4(b0, &sKb[(lane & 7) * AW_S + ks * 16 + (lane >> 3) * 8]);
+            ldsm_x4(b1, &sKb[(8 + (lane & 7)) * AW_S + ks * 16 + (lane >> 3) * 8]);
+            mma_f16(sc[0][0], a0, b0[0], b0[1]); mma_f16(sc[0][1], a1, b0[2], b0[3]);
+            mma_f16(sc[1][0], a0, b1[0], b1[1]); mma_f16(sc[1][1], a1, b1[2], b1[3]);
+        }
+        float x[2][4];                                           // [octet][fragment]: rows gq (0, 1), gq + 8 (2, 3)
+        const bool edge = pc + AW2_CP - 1 > pos + k0;           // some position of the chunk is masked for some row
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int f = 0; f < 4; ++f) {
+                const int p = pc + 8 * j + 2 * t4 + (f & 1);
+                const float v = (sc[j][0][f] + sc[j][1][f]) * 0.0625f;
+                x[j][f] = (!edge || p <= (f < 2 ? kmax0 : kmax1)) ? v : -1e30f;
+            }
+        u32 pa[4];
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            float mx = fmaxf(fmaxf(x[0][2 * u], x[0][2 * u + 1]), fmaxf(x[1][2 * u], x[1][2 * u + 1]));
+            mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 1)); mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 2));
+            const float mn = fmaxf(m_[u], mx), al = expf(m_[u] - mn);
+            float p[4];
+#pragma unroll
+            for (int q = 0; q < 4; ++q) { const float xv = x[q >> 1][2 * u + (q & 1)]; p[q] = xv > -1e29f ? expf(xv - mn) : 0.0f; }
+            float ps_ = (p[0] + p[1]) + (p[2] + p[3]);
+            ps_ += __shfl_xor_sync(0xFFFFFFFFu, ps_, 1); ps_ += __shfl_xor_sync(0xFFFFFFFFu, ps_, 2);
+            l_[u] = l_[u] * al + ps_; m_[u] = mn;
+            pa[u] = pack_h2(p[0], p[1]); pa[2 + u] = pack_h2(p[2], p[3]);   // A operand: (row, k 0..7) then (row, k 8..15)
+#pragma unroll
+            for (int j = 0; j < 32; ++j) { o[j][2 * u] *= al; o[j][2 * u + 1] *= al; }
+        }
+#pragma unroll
+        for (int j = 0; j < 32; j += 2) {
+            u32 bv[4];
+            ldsm_x4_t(bv, &sVb[(lane & 15) * AW_S + 8 * j + (lane >> 4) * 8]);
+            mma_f16(o[j], pa, bv[0], bv[1]);
+            mma_f16(o[j + 1], pa, bv[2], bv[3]);
+        }
+        __syncthreads();                                         // buffer b is free
+        if (c + 2 < nch) AW2_LOAD(c + 2, b)
+        as_commit();
+    }
+#undef AW2_LOAD
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int r = gq + 8 * u;
+        if (r >= nt) continue;
+        const int k = k0 + r;
+        if (S == 1) {
+            const float il = 1.0f / l_[u];
+#pragma unroll
+            for (int j = 0; j < 32; ++j) {
+                const int d = h * 256 + 8 * j + 2 * t4;
+                const float2 gt = *(const float2*) &gate[(size_t) k * D_INNER + d];
+                *(float2*) &out[(size_t) k * D_INNER + d] = make_float2(o[j][2 * u] * il * gt.x, o[j][2 * u + 1] * il * gt.y);
+            }
+        } else {
+            const size_t row = ((size_t) k * 24 + h) * S + s;
+#pragma unroll
+            for (int j = 0; j < 32; ++j) *(float2*) &part[row * 256 + 8 * j + 2 * t4] = make_float2(o[j][2 * u], o[j][2 * u + 1]);
+            if (t4 == 0) pml[row] = make_float2(m_[u], l_[u]);
+        }
+    }
+}
+// the S splits of attn_wide2_kernel merged in order (those below the positions of the token's block of 16), times the gate
+__global__ __launch_bounds__(256) void attn_wide_combine(const float* part, const float2* pml, const float* gate, float* out, int pos, int K, int SPW, int S) {
+    const int h = blockIdx.x, k = blockIdx.y, d = threadIdx.x;
+    const int Lb = pos + min(K, (k / 16 + 1) * 16), Sk = min(S, (Lb + SPW - 1) / SPW);
+    const size_t r0 = ((size_t) k * 24 + h) * S;
+    float M = -1e30f;
+    for (int q = 0; q < Sk; ++q) M = fmaxf(M, pml[r0 + q].x);
+    float l = 0, o = 0;
+    for (int q = 0; q < Sk; ++q) { const float2 st = pml[r0 + q]; const float wq = expf(st.x - M); l += st.y * wq; o += part[(r0 + q) * 256 + d] * wq; }
+    out[(size_t) k * D_INNER + h * 256 + d] = o / l * gate[(size_t) k * D_INNER + h * 256 + d];
 }
 template <int T>
 __global__ __launch_bounds__(512, 1) void q4mv_kernel(const u32* nib, const half* sc, const float* x, float* y, int R, int r0, int nblk, int ystride, int K) {
@@ -2274,7 +2624,8 @@ struct Engine {
     ssq_t* ssq = nullptr;                            // [2*64+2][KMAX] sums of squares, one slot per norm input
     ssq_t* slot(int s) { return ssq + (size_t) s * KMAX; }
     float rope_base = 1e7f;
-    int asp = 128, asmax = 32, as_nb = 1, as_hb = 3, cc_major = 0; float2* aml = nullptr;  // narrow-step attention: positions per split, splits for the whole context, (max, sum) per split
+    int asp = 128, asmax = 32, as_nb = 1, as_hb = 3, as_ver = 2, cc_major = 0; float2* aml = nullptr;
+    int aw2_ver = 2, aw2_hpb = 6, aw2_occ = 1, aw2_smax = 1, aw2_splits = 0;          // wide-step attention: kernel, heads per block, blocks per SM, splits (cap, forced)  // narrow-step attention: positions per split, splits for the whole context, (max, sum) per split
     int cur = 0;                                     // active recurrent-state copy
     size_t dev_bytes = 0;
     double spec_hist[16] = {0};                      // rounds of the last tr_generate call by accepted drafts
@@ -2434,19 +2785,9 @@ struct Engine {
         rx = dalloc((size_t) KMAX * D_MODEL); irms = dalloc(KMAX); CK(cudaMalloc(&ssq, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t)));
         CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 144)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16));
         wide_cap = 0; for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) wide_cap = std::max(wide_cap, m->yrows);
-        asp = AS_CP * ((ctx + 64 * AS_CP - 1) / (64 * AS_CP)); asmax = (ctx + asp - 1) / asp;     // at most 64 splits
-        as_nb = cc_major >= 8 ? 2 : 1;                     // cp.async double buffering from sm_80
-        as_hb = ctx <= 8192 ? 3 : 6;                       // query heads per block: more blocks at short contexts, less L2 traffic at long ones
-        if (as_nb == 2) {
-            CK(cudaFuncSetAttribute(attn_split_kernel<2, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2, 3)));
-            CK(cudaFuncSetAttribute(attn_split_kernel<2, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2, 6)));
-        } else {
-            CK(cudaFuncSetAttribute(attn_split_kernel<1, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1, 3)));
-            CK(cudaFuncSetAttribute(attn_split_kernel<1, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1, 6)));
-        }
-        CK(cudaMalloc(&aml, (size_t) 8 * 24 * asmax * sizeof(float2)));
-        { size_t mx = (size_t) 8 * 24 * asmax * 256;        // also holds the split attention's partial outputs
-          for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, KMAX }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); }
+        attn_setup();
+        { size_t mx = attn_part_floats();                  // also holds the split attention's partial outputs
+          for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, KMAX }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); aw2_smax = (int) std::min<size_t>(8, mx / ((size_t) KMAX * 24 * 258)); }
         y_logits = dalloc((size_t) KLOG * out.yrows);
         qkv = dalloc((size_t) KMAX * QKV); gout = dalloc((size_t) KMAX * D_INNER); gated = dalloc((size_t) KMAX * D_INNER);
         zsum = dalloc((size_t) 8 * (QKV + D_INNER));
@@ -2661,8 +3002,54 @@ struct Engine {
     }
 
 #define P(name, ...) { PROF_BEGIN(st); for (int _i = 0; _i < (g_prof ? g_rep : 1); ++_i) { __VA_ARGS__; } PROF_END(st, name); }
+    // narrow-step attention: splits of the context (fixed for the engine's ctx, so that every step width splits a position alike)
+    void attn_setup() {
+        attn_wide_setup();
+        as_nb = cc_major >= 8 ? 2 : 1;                     // cp.async double buffering from sm_80
+        { const char* v = getenv("TR_ATTN"); as_ver = v ? atoi(v) : 2; }
+        if (as_ver == 2) {                                 // tensor-core kernel: splits that fill whole waves of resident blocks
+            CK(cudaFuncSetAttribute(attn_dec_kernel<1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(1, 1)));
+            CK(cudaFuncSetAttribute(attn_dec_kernel<2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(2, 1)));
+            CK(cudaFuncSetAttribute(attn_dec_kernel<3, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(3, 1)));
+            if (as_nb == 2) {
+                CK(cudaFuncSetAttribute(attn_dec_kernel<1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(1, 2)));
+                CK(cudaFuncSetAttribute(attn_dec_kernel<2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(2, 2)));
+                CK(cudaFuncSetAttribute(attn_dec_kernel<3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(3, 2)));
+            }
+            int occ = 0;
+            if (as_nb == 2) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_dec_kernel<3, 2>, AD_NT, AD_SMEM(3, 2)));
+            else CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_dec_kernel<3, 1>, AD_NT, AD_SMEM(3, 1)));
+            const int slots = std::max(1, occ) * n_sm;
+            int S = 64; double best = 0;
+            for (int c = 32; c <= 96; ++c) { const int w = (4 * c + slots - 1) / slots; const double eff = 4.0 * c / ((double) w * slots); if (eff > best + 1e-9) { best = eff; S = c; } }
+            if (const char* v = getenv("TR_ASPLITS")) S = atoi(v);
+            asp = AD_CP * ((ctx + S * AD_CP - 1) / (S * AD_CP)); asmax = (ctx + asp - 1) / asp;
+            CK(Pool::raw((void**) &aml, (size_t) 8 * 24 * asmax * sizeof(float2)));
+            return;
+        }
+        asp = AS_CP * ((ctx + 64 * AS_CP - 1) / (64 * AS_CP)); asmax = (ctx + asp - 1) / asp;     // at most 64 splits
+        as_hb = ctx <= 8192 ? 3 : 6;                       // query heads per block: more blocks at short contexts, less L2 traffic at long ones
+        if (as_nb == 2) {
+            CK(cudaFuncSetAttribute(attn_split_kernel<2, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2, 3)));
+            CK(cudaFuncSetAttribute(attn_split_kernel<2, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2, 6)));
+        } else {
+            CK(cudaFuncSetAttribute(attn_split_kernel<1, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1, 3)));
+            CK(cudaFuncSetAttribute(attn_split_kernel<1, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1, 6)));
+        }
+        CK(Pool::raw((void**) &aml, (size_t) 8 * 24 * asmax * sizeof(float2)));
+    }
+    size_t attn_part_floats() const { return (size_t) 8 * 24 * asmax * 256; }
+    void attn_free() { CK((cudaFree)(aml)); aml = nullptr; }      // (aml is a separate allocation)
+    std::string attn_desc() const { char b[160]; snprintf(b, sizeof b, "v%d SP %d x %d NB %d HB %d", as_ver, asp, asmax, as_nb, as_hb); return b; }
     // narrow-step attention of layer y: split partials into ybuf (free between attn_prep and mvmB), then prep mode 4 combines them
     void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl) {
+        if (as_ver == 2) {
+#define AD_GO(NTP, NB) klaunch(pdl, attn_dec_kernel<NTP, NB>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(NTP, NB), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos)
+            if (as_nb == 2) { if (K == 1) AD_GO(1, 2); else if (K == 2) AD_GO(2, 2); else AD_GO(3, 2); }
+            else { if (K == 1) AD_GO(1, 1); else if (K == 2) AD_GO(2, 1); else AD_GO(3, 1); }
+#undef AD_GO
+            return;
+        }
 #define AS_GO(NB, HB) klaunch(pdl, attn_split_kernel<NB, HB>, dim3(4 * 6 / (HB), asmax), dim3(AS_NT), (size_t) AS_SMEM(NB, HB), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos)
         if (as_nb == 2) { if (as_hb == 3) AS_GO(2, 3); else AS_GO(2, 6); }
         else { if (as_hb == 3) AS_GO(1, 3); else AS_GO(1, 6); }
@@ -2673,10 +3060,35 @@ struct Engine {
         a.apart = ybuf; a.aml = aml; a.agate = gate; a.aposd = d_pos; a.asp = asp; a.asmax = asmax; a.ak = K;
         klaunch(pdl, prep_kernel, dim3(D_INNER / 1024, K), dim3(256), 0, st, a, 4);
     }
+    // wide steps: GQA-packed attention, split over the positions so that the blocks fill whole waves (partials in ybuf, free here)
+    void attn_wide2(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K) {
+        const int hpb = aw2_hpb, blocks0 = 4 * (6 / hpb) * ((K + 15) / 16), slots = std::max(1, aw2_occ) * n_sm, Lmax = pos + K;
+        int S = 1; double best = 0;
+        const int smax = std::max(1, std::min(aw2_smax, (Lmax + 4 * AW2_CP - 1) / (4 * AW2_CP)));
+        for (int c = 1; c <= smax; ++c) { const int w = (blocks0 * c + slots - 1) / slots; const double eff = (double) blocks0 * c / ((double) w * slots); if (eff > best + 0.02) { best = eff; S = c; } }
+        if (aw2_splits > 0) S = std::min(aw2_splits, smax);
+        const int SPW = AW2_CP * ((Lmax + S * AW2_CP - 1) / (S * AW2_CP)); S = (Lmax + SPW - 1) / SPW;
+        float* part = ybuf; float2* pml = (float2*) (ybuf + (size_t) K * 24 * S * 256);
+        const dim3 grid(4 * (6 / hpb), (K + 15) / 16, S);
+        if (hpb == 6) attn_wide2_kernel<6><<<grid, 6 * 32, AW2_SMEM(6), st>>>(q_, g_, kc, vc, ctx, pos, o_, K, SPW, part, pml);
+        else attn_wide2_kernel<3><<<grid, 3 * 32, AW2_SMEM(3), st>>>(q_, g_, kc, vc, ctx, pos, o_, K, SPW, part, pml);
+        if (S > 1) attn_wide_combine<<<dim3(24, K), 256, 0, st>>>(part, pml, g_, o_, pos, K, SPW, S);
+    }
+    void attn_wide_setup() {
+        { const char* v = getenv("TR_WATTN"); aw2_ver = v ? atoi(v) : 2; }
+        { const char* v = getenv("TR_WSPLITS"); aw2_splits = v ? atoi(v) : 0; }
+        aw2_hpb = (cc_major >= 8 && AW2_SMEM(6) <= 99 * 1024) ? 6 : 3;
+        if (const char* v = getenv("TR_WHPB")) aw2_hpb = atoi(v) == 3 ? 3 : 6;
+        if (aw2_hpb == 6) CK(cudaFuncSetAttribute(attn_wide2_kernel<6>, cudaFuncAttributeMaxDynamicSharedMemorySize, AW2_SMEM(6)));
+        CK(cudaFuncSetAttribute(attn_wide2_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, AW2_SMEM(3)));
+        if (aw2_hpb == 6) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&aw2_occ, attn_wide2_kernel<6>, 6 * 32, AW2_SMEM(6)));
+        else CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&aw2_occ, attn_wide2_kernel<3>, 3 * 32, AW2_SMEM(3)));
+    }
     void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr, bool pdl = false) {
         if (K == 1) klaunch(pdl, attn_kernel<1>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else if (K <= 4) klaunch(pdl, attn_kernel<4>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else if (K <= 8 || pstart) klaunch(pdl, attn_kernel<8>, dim3(24, (K + 7) / 8), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
+        else if (aw2_ver == 2) attn_wide2(q_, g_, kc, vc, pos, o_, K);
         else attn_wide_kernel<<<dim3(24, (K + AW_T - 1) / AW_T), 128, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K);
     }
     void layer(int il, int K, int pos) {
