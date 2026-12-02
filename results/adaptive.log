@@ -1,0 +1,1182 @@
+# perf/adaptive: the adaptive MTP draft length of tr_generate, rebuilt on measured round times and per-position acceptance.
+# Before (main 12014a1): 7 timed calibration rounds per call fixed a linear cost model; acceptance per position was a running
+# average updated only for positions a round drafted, so while rounds drafted one token the rates of positions 2..D kept their
+# priors (5090 16K: 1.18 drafts/round, 204 tok/s vs 230 with fixed D=3).
+# Now (src/engine.cu, tr_generate):
+#   - T(d): the time of each round from one synchronisation to the next (no extra syncs; graph captures timed and taken out), per
+#     context bucket (powers of two from 1K) and draft count, running average kept in the engine across calls.  Unmeasured counts
+#     are interpolated/extrapolated (3% optimistic); a new bucket runs one round with min(D,3) drafts and one with 1.  A count whose
+#     graphs are not captured yet pays the mean capture time spread over the rounds left.
+#   - alpha_k: acceptance counts per draft position, decayed every round; positions >= 2 shrunk to their pooled rate.  Every 8th
+#     round probes one more draft unless clearly worse; plain rounds (no drafts) stay a candidate.
+#   - the model rate E(d)/T(d) is blended with the measured tokens/second of rounds with d drafts (decayed every round, weight
+#     n/(n+8)); on repetitive text which positions fail depends on where rounds start, which per-position rates cannot see.
+#   - TR_SPEC_TRACE=1 prints one line per round (pos, drafts, time, accepted); TR_SPEC_FIXED / TR_SPEC_NOPLAIN unchanged.
+# Tried and dropped: (1) per-round truncation by the draft head's own top-1 probability (a softmax-sum kernel per draft row): on
+#   these prompts drafts at positions >= 2 with p >= 0.99 were accepted only ~25% of the time (the MTP head is over-confident on
+#   its own hidden states), so it carried no usable signal; (2) a single first-round anchor (no 1-draft round): +2% at 4K on the
+#   5090 but 16K fell to 207-213 (stuck at 1 draft); (3) a 10-round measured-rate window: chased noise on short prompts.
+# Finding for the attention track: an MTP draft row costs ~4 ms at 32K on the 5090 (0.86 ms at 4K): mtp_draft_row's attention is
+#   attn_kernel<1> on a (24,1) grid over the whole context.  At 32K the draft rows are most of a round (TR_SPEC_PROF, fixed D=3:
+#   draft 11.9 ms, verify 8.1 ms per round).  Not changed here.
+#
+# Variants: base = main 12014a1, cur = this branch (56cb24b), fx = cur with TR_SPEC_FIXED=1 (fx2/fx3/fx5: fixed D=2/3/5;
+# BENCH_D=n sets the draft count in mvm_steps), v8 = 6119dd5 (the previous commit, per-arm decay only when chosen).
+# Every A/B ran on one machine per card, variants alternating.  T4 / L4 / A10: Modal (CUDA 12.4); RTX 5090: one rented instance
+# (CUDA 12.8).  Commands (from bench/; BASE_SRC = main's src):
+#   modal run mvm_steps.py --which t4,l4,a10 --variants "base=base:;cur=src:;fx2=src:TR_SPEC_FIXED=1 BENCH_D=2;fx3=src:TR_SPEC_FIXED=1;fx5=src:TR_SPEC_FIXED=1 BENCH_D=5" --longs 4096,16384,32000 --rounds 2
+#   modal run spec_test.py --which <t4|l4|a10> --drafts 0,3,5 --sets orig,broad --variants "cur;fx=cur:TR_SPEC_FIXED=1;base=base" --reps 2
+#   GPU=T4 modal run consistency.py
+#   RTX 5090 (PYTHONPATH=bench/vast:bench): python bench/vast/run.py consistency; SPEC_D=0,3,5 SPEC_SETS=orig,broad SPEC_REPS=2
+#   SPEC_VARIANTS='cur;fx=cur:TR_SPEC_FIXED=1;base=base' python bench/vast/run.py spec; python bench/mvm_steps.py cur=src: v8=old:
+#   'fx2=src:TR_SPEC_FIXED=1 BENCH_D=2' fx3=src:TR_SPEC_FIXED=1 --longs=4096,16384,32000 --rounds=2 (base / fx5 from the same
+#   machine's earlier session with v8, final8 below).
+#
+# ================= summary (raw output below) =================
+long context (mvm_steps --longs: prompt of L repeated paired-prompt tokens, 64 decoded, fresh process per run), decode tok/s,
+both rounds listed; adaptive cap D=3 (the bench's D)
+card      L     cur (adaptive)   main            fx2             fx3             fx5      plain
+RTX 5090  4K    322.6 / 322.9    296.6 / 298.0   313.8 / 314.1   318.4 / 317.9   290.0    187.5
+RTX 5090  16K   246.1 / 230.7    201.1 / 201.3   255.7 / 255.5   227.6 / 227.3   199.8    166.5
+RTX 5090  32K   167.4 / 167.4    153.0 / 153.4   182.0 / 182.3   155.2 / 155.4   114.5    146.5
+A10       4K    123.2 / 121.9    119.5           121.6           127.1           117.7     60.1
+A10       16K    97.8 /  97.2     91.5            96.2            91.7            84.0     52.6
+A10       32K    75.5 /  74.6     76.6            76.6            71.5            55.0     44.8
+L4        4K     81.8 /  81.8     78.5            81.5            85.3            83.1     36.9
+L4        16K    70.1 /  68.2     63.7            70.1            67.9            66.2     33.4
+L4        32K    56.8 /  56.7     53.6            57.6            54.9            45.2     28.9
+T4        4K     63.5 /  63.0     63.5            62.9            65.9            54.3     32.7
+T4        16K    51.8 /  51.6     48.6            51.5            50.0            42.3     27.9
+T4        32K    40.3 /  39.8     39.7            40.7            39.0            28.6     22.6
+(Modal columns other than cur: the median line of 2 rounds, which prints the higher one.)
+- cur vs main: +8% / +15..22% / +9% on the 5090 (4K/16K/32K), A10 +3% / +7% / -1.4%, L4 +4% / +10% / +6%, T4 0% / +7% / +1.5%.
+- cur vs the best fixed D: >= at 4K on the 5090 (+1.3%), at 16K on A10/T4 and = on L4; within 1.5% of fx2 at 32K on A10/L4/T4.
+  Below it: 4K on A10/L4/T4 by 3-4% (fx3), 5090 16K by 4-10% and 32K by 8% (fx2).  These runs decode 64 tokens of repeated
+  text in a fresh process: the first rounds explore (one 1-draft round, a probe) and capture graphs, and on this text a round
+  that starts one token earlier or later meets a different hard token (traces: fx3 at 4K on L4 keeps 3/3 rounds, cur after its
+  1-draft round sees 3/0, 3/1, 3/2...; fx2's 32K win on the 5090 is such a phase: 2/2 every round, while fixed D=1 accepts 0.66
+  and D=3 2.20 of 3 on the same tokens).  fx2 is also below fx3 at 4K everywhere, so no fixed D is best at every length.
+- the old model's 5090 16K under-drafting is gone (cur 1.6-2.6 drafts/round with ~2.2 accepted vs main 1.2 / 0.85).
+- cap D=7 (BENCH_D=7) on earlier builds was worse than cap 3 at long context on the 5090 (wide rounds there pay a 4 ms draft
+  row each); cap 3 stays the bench default.
+
+short prompts (spec_test, 200 new tokens, orig = 3 raw prompts, broad = 12 chat prompts; median of 2 runs), decode tok/s
+card      set     cur D=3   cur D=5   main D=3  main D=5  fx3       fx5
+RTX 5090  orig    390.0     412.1     391.5     393.2     403.3     399.4
+RTX 5090  broad   381.6     388.8     374.2     381.1     382.2     370.0
+A10       orig    132.3     129.9     131.7     132.0     134.8     128.3
+A10       broad   127.7     127.1     124.9     127.1     127.0     119.2
+L4        orig     82.5      83.2      82.4      82.5      83.7      82.7
+L4        broad    77.3      79.0      77.2      79.4      77.9      76.0
+T4        orig     65.8      64.4      65.0      65.2      66.5      54.4
+T4        broad    62.8      63.1      62.2      62.2      63.5      51.8
+- cur D=3 vs fx3: 5090 -3.3% / -0.2% (an earlier 5090 session of the same source: 395.6 vs 393.1 and 374.9 vs 372.8, see v9 below),
+  A10 -1.9% / +0.6%, L4 -1.4% / -0.8%, T4 -1.0% / -1.2% (T4 caps adaptive drafts at 3: emulated tensor cores).  cur vs main at D=3: -0.4..+1.2% on orig, +0.1..2.2% on broad.
+- with a cap of 5 the adaptive draft length is >= every fixed D on the 5090 (412.1 / 388.8) and L4 broad (79.0), within 0.6% on L4
+  orig (83.2 vs 83.7); A10 orig is the exception (129.9 vs fx3 134.8).  Not tried at long context with this source.
+
+gates (final source 56cb24b):
+- consistency: RTX 5090 and T4: K=1 run-to-run 0.0; K=2/4/8 and K=2..8 all rows max|logit diff| 0.000000, same argmax everywhere.
+- spec_test: every prompt 'match first-divergence at N of N' for every variant and D (cur D=3/5 adaptive, fx D=3/5, base) on
+  RTX 5090 (90 lines, 0 mismatches), A10 (90 / 0), L4 (90 / 0), T4 (90 / 0).
+
+# ================= RTX 5090: consistency (final source) =================
+engine env: 
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['2.3e-07', '2.3e-07', '3.0e-07', '3.0e-07', '3.0e-07', '2.9e-07'], 'B': ['1.7e-07', '1.6e-07', '2.1e-07', '1.7e-07', '1.7e-07', '2.1e-07'], 'C': ['4.2e-07', '4.0e-07', '4.0e-07', '4.6e-07', '4.6e-07', '4.4e-07'], 'D': ['2.4e-07', '2.3e-07', '2.3e-07', '1.9e-07', '1.9e-07', '2.8e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['3.0e-07', '2.9e-07', '2.9e-07', '3.1e-07', '3.1e-07', '3.1e-07'], 'B': ['8.9e-08', '1.1e-07', '2.8e-07', '2.8e-07', '2.8e-07', '2.8e-07'], 'C': ['4.5e-07', '5.1e-07', '5.1e-07', '5.1e-07', '5.1e-07', '5.5e-07'], 'D': ['2.7e-07', '2.5e-07', '3.0e-07', '2.9e-07', '2.9e-07', '3.3e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '1.3e-07', 300: '2.3e-07', 511: '2.4e-07', 512: '2.2e-07', 513: '2.6e-07', 1500: '3.0e-07', 3000: '2.7e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.3e-07', 5: '1.4e-07', 300: '2.2e-07', 511: '1.8e-07', 512: '2.1e-07', 513: '2.1e-07', 1500: '3.1e-07', 3000: '2.9e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.4e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.0e-04', 3000: '1.5e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.3e-04', 511: '2.7e-04', 512: '2.7e-04', 513: '2.7e-04', 1500: '2.2e-04', 3000: '1.6e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.3e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.3e-04', 1500: '2.4e-04', 3000: '1.9e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.3e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.3e-04', 1500: '2.4e-04', 3000: '2.4e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.085277 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.064412 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.069131 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.061152 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.082174 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.086098 same argmax 119/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+# ================= RTX 5090: spec_test cur / fx / base, D=0,3,5 (final source) =================
+NVIDIA GeForce RTX 5090 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3, 5] variants [('cur', {}), ('fx', {'TR_SPEC_FIXED': '1'}), ('base', {})]
+rep 0 cur done
+rep 0 fx done
+rep 0 base done
+rep 1 cur done
+rep 1 fx done
+rep 1 base done
+===== NVIDIA GeForce RTX 5090 variant cur
+[orig] D=0: decode-only 212.01 tok/s (runs 212.01, 207.91); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 390.04 tok/s (runs 390.04, 380.86); tokens 600; rounds 219, drafts/round 2.76, accept rate 0.627, tokens/round 2.731; P(>=k accepted) 0.799 0.562 0.370; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 412.11 tok/s (runs 412.11, 398.34); tokens 600; rounds 181, drafts/round 4.30, accept rate 0.537, tokens/round 3.309; P(>=k accepted) 0.801 0.597 0.453 0.293 0.166; all outputs identical to plain greedy
+[broad] D=0: decode-only 210.30 tok/s (runs 210.30, 206.61); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 381.56 tok/s (runs 381.56, 370.79); tokens 1960; rounds 750, drafts/round 2.56, accept rate 0.630, tokens/round 2.613; P(>=k accepted) 0.789 0.504 0.320; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 388.83 tok/s (runs 388.83, 379.86); tokens 1960; rounds 687, drafts/round 3.25, accept rate 0.572, tokens/round 2.859; P(>=k accepted) 0.777 0.508 0.306 0.148 0.119; all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant fx
+[orig] D=0: decode-only 210.17 tok/s (runs 210.17, 207.05); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 403.32 tok/s (runs 403.32, 395.08); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; P(>=k accepted) 0.816 0.617 0.471; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 399.39 tok/s (runs 399.39, 391.99); tokens 600; rounds 176, drafts/round 5.00, accept rate 0.481, tokens/round 3.403; P(>=k accepted) 0.795 0.597 0.455 0.318 0.239; all outputs identical to plain greedy
+[broad] D=0: decode-only 208.81 tok/s (runs 208.81, 205.85); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 382.24 tok/s (runs 382.24, 374.86); tokens 1960; rounds 707, drafts/round 3.00, accept rate 0.592, tokens/round 2.777; P(>=k accepted) 0.799 0.581 0.396; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 370.00 tok/s (runs 370.00, 363.11); tokens 1960; rounds 619, drafts/round 5.00, accept rate 0.437, tokens/round 3.184; P(>=k accepted) 0.780 0.561 0.383 0.267 0.194; all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant base
+[orig] D=0: decode-only 208.86 tok/s (runs 208.86, 206.91); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 391.49 tok/s (runs 391.49, 386.01); tokens 600; rounds 214, drafts/round 2.78, accept rate 0.645, tokens/round 2.794; P(>=k accepted) 0.818 0.565 0.411; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 393.19 tok/s (runs 393.19, 388.52); tokens 600; rounds 200, drafts/round 3.46, accept rate 0.580, tokens/round 3.005; P(>=k accepted) 0.805 0.560 0.425 0.215 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 207.52 tok/s (runs 207.52, 205.53); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 374.16 tok/s (runs 374.16, 369.77); tokens 1960; rounds 743, drafts/round 2.61, accept rate 0.628, tokens/round 2.639; P(>=k accepted) 0.793 0.534 0.312; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 381.12 tok/s (runs 381.12, 377.00); tokens 1960; rounds 695, drafts/round 3.10, accept rate 0.587, tokens/round 2.820; P(>=k accepted) 0.796 0.527 0.328 0.148 0.022; all outputs identical to plain greedy
+
+# ================= RTX 5090: spec_test cur / v8 / fx, then long context cur / v8 / fx2 / fx3 (final source, earlier session) =================
+### spec
+NVIDIA GeForce RTX 5090 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3, 5] variants [('cur', {}), ('v8', {}), ('fx', {'TR_SPEC_FIXED': '1'})]
+rep 0 cur done
+rep 0 v8 done
+rep 0 fx done
+rep 1 cur done
+rep 1 v8 done
+rep 1 fx done
+===== NVIDIA GeForce RTX 5090 variant cur
+[orig] D=0: decode-only 208.70 tok/s (runs 208.70, 206.31); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 395.60 tok/s (runs 395.60, 379.67); tokens 600; rounds 209, drafts/round 2.89, accept rate 0.643, tokens/round 2.856; P(>=k accepted) 0.809 0.612 0.435; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 403.83 tok/s (runs 403.83, 398.80); tokens 600; rounds 181, drafts/round 4.30, accept rate 0.537, tokens/round 3.309; P(>=k accepted) 0.801 0.597 0.453 0.293 0.166; all outputs identical to plain greedy
+[broad] D=0: decode-only 207.26 tok/s (runs 207.26, 204.91); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 374.94 tok/s (runs 374.94, 367.47); tokens 1960; rounds 748, drafts/round 2.56, accept rate 0.634, tokens/round 2.622; P(>=k accepted) 0.785 0.512 0.325; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 378.63 tok/s (runs 378.63, 376.02); tokens 1960; rounds 710, drafts/round 2.98, accept rate 0.594, tokens/round 2.768; P(>=k accepted) 0.770 0.489 0.277 0.128 0.103; all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant v8
+[orig] D=0: decode-only 207.62 tok/s (runs 207.62, 206.04); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 389.40 tok/s (runs 380.31, 389.40); tokens 600; rounds 225, drafts/round 2.48, accept rate 0.668, tokens/round 2.658; P(>=k accepted) 0.809 0.560 0.289; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 393.73 tok/s (runs 393.73, 387.71); tokens 600; rounds 192, drafts/round 3.83, accept rate 0.552, tokens/round 3.115; P(>=k accepted) 0.802 0.599 0.417 0.193 0.104; all outputs identical to plain greedy
+[broad] D=0: decode-only 206.25 tok/s (runs 206.25, 204.64); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 373.08 tok/s (runs 366.95, 373.08); tokens 1960; rounds 771, drafts/round 2.40, accept rate 0.642, tokens/round 2.542; P(>=k accepted) 0.778 0.499 0.265; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 377.02 tok/s (runs 376.79, 377.02); tokens 1960; rounds 707, drafts/round 3.04, accept rate 0.584, tokens/round 2.778; P(>=k accepted) 0.775 0.472 0.308 0.143 0.079; all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant fx
+[orig] D=0: decode-only 206.96 tok/s (runs 206.96, 205.85); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 393.07 tok/s (runs 393.07, 391.31); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; P(>=k accepted) 0.816 0.617 0.471; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 390.55 tok/s (runs 390.55, 388.83); tokens 600; rounds 176, drafts/round 5.00, accept rate 0.481, tokens/round 3.403; P(>=k accepted) 0.795 0.597 0.455 0.318 0.239; all outputs identical to plain greedy
+[broad] D=0: decode-only 205.28 tok/s (runs 205.28, 204.49); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 372.82 tok/s (runs 372.82, 371.32); tokens 1960; rounds 707, drafts/round 3.00, accept rate 0.592, tokens/round 2.777; P(>=k accepted) 0.799 0.581 0.396; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 361.65 tok/s (runs 361.65, 360.24); tokens 1960; rounds 619, drafts/round 5.00, accept rate 0.437, tokens/round 3.184; P(>=k accepted) 0.780 0.561 0.383 0.267 0.194; all outputs identical to plain greedy
+### long
+===== NVIDIA GeForce RTX 5090
+  cur L=4096 RES 3 322.587 rounds 23 drafts/round 2.48 accepted/round 1.74
+  cur L=16384 RES 3 246.098 rounds 21 drafts/round 2.38 accepted/round 2.05
+  cur L=32000 RES 3 167.374 rounds 27 drafts/round 1.59 accepted/round 1.37
+round 0 cur          L=4096/D0 187.497  L=4096/D3 322.587  L=16384/D0 166.506  L=16384/D3 246.098  L=32000/D0 146.512  L=32000/D3 167.374
+  v8 L=4096 RES 3 322.628 rounds 23 drafts/round 2.48 accepted/round 1.74
+  v8 L=16384 RES 3 232.723 rounds 23 drafts/round 2.13 accepted/round 1.78
+  v8 L=32000 RES 3 167.323 rounds 24 drafts/round 1.96 accepted/round 1.67
+round 0 v8           L=4096/D0 187.527  L=4096/D3 322.628  L=16384/D0 166.556  L=16384/D3 232.723  L=32000/D0 146.302  L=32000/D3 167.323
+  fx2 L=4096 RES 2 313.784 rounds 25 drafts/round 2.00 accepted/round 1.52
+  fx2 L=16384 RES 2 255.716 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx2 L=32000 RES 2 182.046 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 0 fx2          L=4096/D0 187.513  L=4096/D3 313.784  L=16384/D0 166.266  L=16384/D3 255.716  L=32000/D0 146.378  L=32000/D3 182.046
+  fx3 L=4096 RES 3 318.355 rounds 22 drafts/round 3.00 accepted/round 1.86
+  fx3 L=16384 RES 3 227.593 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx3 L=32000 RES 3 155.192 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 0 fx3          L=4096/D0 187.302  L=4096/D3 318.355  L=16384/D0 166.525  L=16384/D3 227.593  L=32000/D0 146.428  L=32000/D3 155.192
+  fx3 L=4096 RES 3 317.892 rounds 22 drafts/round 3.00 accepted/round 1.86
+  fx3 L=16384 RES 3 227.284 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx3 L=32000 RES 3 155.445 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 1 fx3          L=4096/D0 187.492  L=4096/D3 317.892  L=16384/D0 166.502  L=16384/D3 227.284  L=32000/D0 146.276  L=32000/D3 155.445
+  fx2 L=4096 RES 2 314.094 rounds 25 drafts/round 2.00 accepted/round 1.52
+  fx2 L=16384 RES 2 255.538 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx2 L=32000 RES 2 182.300 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 1 fx2          L=4096/D0 187.050  L=4096/D3 314.094  L=16384/D0 166.492  L=16384/D3 255.538  L=32000/D0 146.326  L=32000/D3 182.300
+  v8 L=4096 RES 3 322.556 rounds 23 drafts/round 2.48 accepted/round 1.74
+  v8 L=16384 RES 3 230.258 rounds 23 drafts/round 2.22 accepted/round 1.78
+  v8 L=32000 RES 3 156.903 rounds 28 drafts/round 1.68 accepted/round 1.29
+round 1 v8           L=4096/D0 187.471  L=4096/D3 322.556  L=16384/D0 166.503  L=16384/D3 230.258  L=32000/D0 146.416  L=32000/D3 156.903
+  cur L=4096 RES 3 322.907 rounds 23 drafts/round 2.48 accepted/round 1.74
+  cur L=16384 RES 3 230.739 rounds 23 drafts/round 2.22 accepted/round 1.78
+  cur L=32000 RES 3 167.378 rounds 27 drafts/round 1.59 accepted/round 1.37
+round 1 cur          L=4096/D0 187.551  L=4096/D3 322.907  L=16384/D0 166.416  L=16384/D3 230.739  L=32000/D0 146.516  L=32000/D3 167.378
+median long-context decode tok/s [NVIDIA GeForce RTX 5090]:
+  cur          L=16384/D0 166.506  L=16384/D3 246.098  L=32000/D0 146.516  L=32000/D3 167.378  L=4096/D0 187.551  L=4096/D3 322.907
+  v8           L=16384/D0 166.556  L=16384/D3 232.723  L=32000/D0 146.416  L=32000/D3 167.323  L=4096/D0 187.527  L=4096/D3 322.628
+  fx2          L=16384/D0 166.492  L=16384/D3 255.716  L=32000/D0 146.378  L=32000/D3 182.300  L=4096/D0 187.513  L=4096/D3 314.094
+  fx3          L=16384/D0 166.525  L=16384/D3 227.593  L=32000/D0 146.428  L=32000/D3 155.445  L=4096/D0 187.492  L=4096/D3 318.355
+### ALLDONE
+
+# ================= RTX 5090: earlier session with v8 (6119dd5) as cur: consistency, spec_test, long context incl. base and fx5 =================
+### consistency
+engine env: 
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['2.3e-07', '2.3e-07', '3.0e-07', '3.0e-07', '3.0e-07', '2.9e-07'], 'B': ['1.7e-07', '1.6e-07', '2.1e-07', '1.7e-07', '1.7e-07', '2.1e-07'], 'C': ['4.2e-07', '4.0e-07', '4.0e-07', '4.6e-07', '4.6e-07', '4.4e-07'], 'D': ['2.4e-07', '2.3e-07', '2.3e-07', '1.9e-07', '1.9e-07', '2.8e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['3.0e-07', '2.9e-07', '2.9e-07', '3.1e-07', '3.1e-07', '3.1e-07'], 'B': ['8.9e-08', '1.1e-07', '2.8e-07', '2.8e-07', '2.8e-07', '2.8e-07'], 'C': ['4.5e-07', '5.1e-07', '5.1e-07', '5.1e-07', '5.1e-07', '5.5e-07'], 'D': ['2.7e-07', '2.5e-07', '3.0e-07', '2.9e-07', '2.9e-07', '3.3e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '1.3e-07', 300: '2.3e-07', 511: '2.4e-07', 512: '2.2e-07', 513: '2.6e-07', 1500: '3.0e-07', 3000: '2.7e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.3e-07', 5: '1.4e-07', 300: '2.2e-07', 511: '1.8e-07', 512: '2.1e-07', 513: '2.1e-07', 1500: '3.1e-07', 3000: '2.9e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.4e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.0e-04', 3000: '1.5e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.3e-04', 511: '2.7e-04', 512: '2.7e-04', 513: '2.7e-04', 1500: '2.2e-04', 3000: '1.6e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.3e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.3e-04', 1500: '2.4e-04', 3000: '1.9e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.3e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.3e-04', 1500: '2.4e-04', 3000: '2.4e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.085277 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.064412 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.069131 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.061152 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.082174 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.086098 same argmax 119/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+### spec
+NVIDIA GeForce RTX 5090 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 2, 3, 5] variants [('cur', {}), ('fx', {'TR_SPEC_FIXED': '1'}), ('base', {})]
+rep 0 cur done
+rep 0 fx done
+rep 0 base done
+rep 1 cur done
+rep 1 fx done
+rep 1 base done
+===== NVIDIA GeForce RTX 5090 variant cur
+[orig] D=0: decode-only 211.43 tok/s (runs 211.43, 207.36); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=2 prompt 0: match first-divergence at 200 of 200
+  [orig] D=2 prompt 1: match first-divergence at 200 of 200
+  [orig] D=2 prompt 2: match first-divergence at 200 of 200
+[orig] D=2: decode-only 369.27 tok/s (runs 369.27, 360.21); tokens 600; rounds 247, drafts/round 1.98, accept rate 0.723, tokens/round 2.429; P(>=k accepted) 0.818 0.611; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 382.99 tok/s (runs 382.99, 373.19); tokens 600; rounds 229, drafts/round 2.44, accept rate 0.661, tokens/round 2.611; P(>=k accepted) 0.808 0.568 0.236; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 401.79 tok/s (runs 401.79, 389.37); tokens 600; rounds 192, drafts/round 3.83, accept rate 0.552, tokens/round 3.115; P(>=k accepted) 0.802 0.599 0.417 0.193 0.104; all outputs identical to plain greedy
+[broad] D=0: decode-only 209.95 tok/s (runs 209.95, 205.93); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; all outputs identical to plain greedy
+  [broad] D=2 prompt 0: match first-divergence at 200 of 200
+  [broad] D=2 prompt 1: match first-divergence at 200 of 200
+  [broad] D=2 prompt 2: match first-divergence at 87 of 87
+  [broad] D=2 prompt 3: match first-divergence at 200 of 200
+  [broad] D=2 prompt 4: match first-divergence at 200 of 200
+  [broad] D=2 prompt 5: match first-divergence at 200 of 200
+  [broad] D=2 prompt 6: match first-divergence at 200 of 200
+  [broad] D=2 prompt 7: match first-divergence at 75 of 75
+  [broad] D=2 prompt 8: match first-divergence at 153 of 153
+  [broad] D=2 prompt 9: match first-divergence at 200 of 200
+  [broad] D=2 prompt 10: match first-divergence at 200 of 200
+  [broad] D=2 prompt 11: match first-divergence at 45 of 45
+[broad] D=2: decode-only 357.64 tok/s (runs 357.64, 351.38); tokens 1960; rounds 861, drafts/round 1.78, accept rate 0.717, tokens/round 2.273; P(>=k accepted) 0.793 0.480; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 374.42 tok/s (runs 374.42, 370.92); tokens 1960; rounds 755, drafts/round 2.54, accept rate 0.630, tokens/round 2.597; P(>=k accepted) 0.779 0.554 0.265; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 379.30 tok/s (runs 379.30, 378.91); tokens 1960; rounds 713, drafts/round 3.03, accept rate 0.580, tokens/round 2.757; P(>=k accepted) 0.769 0.496 0.257 0.153 0.083; all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant fx
+[orig] D=0: decode-only 209.53 tok/s (runs 209.53, 206.53); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=2 prompt 0: match first-divergence at 200 of 200
+  [orig] D=2 prompt 1: match first-divergence at 200 of 200
+  [orig] D=2 prompt 2: match first-divergence at 200 of 200
+[orig] D=2: decode-only 364.70 tok/s (runs 364.70, 357.45); tokens 600; rounds 247, drafts/round 2.00, accept rate 0.715, tokens/round 2.429; P(>=k accepted) 0.814 0.615; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 399.92 tok/s (runs 399.92, 392.68); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; P(>=k accepted) 0.816 0.617 0.471; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 396.33 tok/s (runs 396.33, 389.85); tokens 600; rounds 176, drafts/round 5.00, accept rate 0.481, tokens/round 3.403; P(>=k accepted) 0.795 0.597 0.455 0.318 0.239; all outputs identical to plain greedy
+[broad] D=0: decode-only 208.08 tok/s (runs 208.08, 205.12); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; all outputs identical to plain greedy
+  [broad] D=2 prompt 0: match first-divergence at 200 of 200
+  [broad] D=2 prompt 1: match first-divergence at 200 of 200
+  [broad] D=2 prompt 2: match first-divergence at 87 of 87
+  [broad] D=2 prompt 3: match first-divergence at 200 of 200
+  [broad] D=2 prompt 4: match first-divergence at 200 of 200
+  [broad] D=2 prompt 5: match first-divergence at 200 of 200
+  [broad] D=2 prompt 6: match first-divergence at 200 of 200
+  [broad] D=2 prompt 7: match first-divergence at 75 of 75
+  [broad] D=2 prompt 8: match first-divergence at 153 of 153
+  [broad] D=2 prompt 9: match first-divergence at 200 of 200
+  [broad] D=2 prompt 10: match first-divergence at 200 of 200
+  [broad] D=2 prompt 11: match first-divergence at 45 of 45
+[broad] D=2: decode-only 356.43 tok/s (runs 356.43, 349.54); tokens 1960; rounds 824, drafts/round 2.00, accept rate 0.689, tokens/round 2.377; P(>=k accepted) 0.796 0.581; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 379.28 tok/s (runs 379.28, 372.40); tokens 1960; rounds 707, drafts/round 3.00, accept rate 0.592, tokens/round 2.777; P(>=k accepted) 0.799 0.581 0.396; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 367.16 tok/s (runs 367.16, 361.17); tokens 1960; rounds 619, drafts/round 5.00, accept rate 0.437, tokens/round 3.184; P(>=k accepted) 0.780 0.561 0.383 0.267 0.194; all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant base
+[orig] D=0: decode-only 208.16 tok/s (runs 208.16, 206.04); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=2 prompt 0: match first-divergence at 200 of 200
+  [orig] D=2 prompt 1: match first-divergence at 200 of 200
+  [orig] D=2 prompt 2: match first-divergence at 200 of 200
+[orig] D=2: decode-only 358.83 tok/s (runs 358.83, 353.95); tokens 600; rounds 250, drafts/round 1.95, accept rate 0.717, tokens/round 2.400; P(>=k accepted) 0.820 0.580; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 390.33 tok/s (runs 390.33, 385.38); tokens 600; rounds 214, drafts/round 2.78, accept rate 0.646, tokens/round 2.794; P(>=k accepted) 0.818 0.565 0.411; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 392.10 tok/s (runs 392.10, 383.53); tokens 600; rounds 200, drafts/round 3.44, accept rate 0.582, tokens/round 3.005; P(>=k accepted) 0.805 0.560 0.435 0.205 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 206.94 tok/s (runs 206.94, 204.71); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; all outputs identical to plain greedy
+  [broad] D=2 prompt 0: match first-divergence at 200 of 200
+  [broad] D=2 prompt 1: match first-divergence at 200 of 200
+  [broad] D=2 prompt 2: match first-divergence at 87 of 87
+  [broad] D=2 prompt 3: match first-divergence at 200 of 200
+  [broad] D=2 prompt 4: match first-divergence at 200 of 200
+  [broad] D=2 prompt 5: match first-divergence at 200 of 200
+  [broad] D=2 prompt 6: match first-divergence at 200 of 200
+  [broad] D=2 prompt 7: match first-divergence at 75 of 75
+  [broad] D=2 prompt 8: match first-divergence at 153 of 153
+  [broad] D=2 prompt 9: match first-divergence at 200 of 200
+  [broad] D=2 prompt 10: match first-divergence at 200 of 200
+  [broad] D=2 prompt 11: match first-divergence at 45 of 45
+[broad] D=2: decode-only 351.32 tok/s (runs 351.32, 346.72); tokens 1960; rounds 838, drafts/round 1.93, accept rate 0.693, tokens/round 2.338; P(>=k accepted) 0.796 0.542; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 371.89 tok/s (runs 371.89, 367.32); tokens 1960; rounds 743, drafts/round 2.62, accept rate 0.625, tokens/round 2.639; P(>=k accepted) 0.794 0.534 0.311; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 380.75 tok/s (runs 380.75, 373.83); tokens 1960; rounds 692, drafts/round 3.12, accept rate 0.587, tokens/round 2.834; P(>=k accepted) 0.796 0.529 0.332 0.149 0.027; all outputs identical to plain greedy
+### long
+===== NVIDIA GeForce RTX 5090
+  base L=4096 RES 3 296.583 rounds 24 drafts/round 2.54 accepted/round 1.62
+  base L=16384 RES 3 201.066 rounds 34 drafts/round 1.18 accepted/round 0.85
+  base L=32000 RES 3 152.990 rounds 40 drafts/round 0.75 accepted/round 0.57
+round 0 base         L=4096/D0 187.400  L=4096/D3 296.583  L=16384/D0 166.020  L=16384/D3 201.066  L=32000/D0 146.169  L=32000/D3 152.990
+  cur L=4096 RES 3 321.904 rounds 23 drafts/round 2.48 accepted/round 1.74
+  cur L=16384 RES 3 225.177 rounds 24 drafts/round 2.12 accepted/round 1.67
+  cur L=32000 RES 3 156.572 rounds 28 drafts/round 1.68 accepted/round 1.29
+round 0 cur          L=4096/D0 187.072  L=4096/D3 321.904  L=16384/D0 166.142  L=16384/D3 225.177  L=32000/D0 146.174  L=32000/D3 156.572
+  fx2 L=4096 RES 2 313.904 rounds 25 drafts/round 2.00 accepted/round 1.52
+  fx2 L=16384 RES 2 255.568 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx2 L=32000 RES 2 181.844 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 0 fx2          L=4096/D0 187.239  L=4096/D3 313.904  L=16384/D0 166.122  L=16384/D3 255.568  L=32000/D0 145.931  L=32000/D3 181.844
+  fx3 L=4096 RES 3 317.561 rounds 22 drafts/round 3.00 accepted/round 1.86
+  fx3 L=16384 RES 3 227.180 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx3 L=32000 RES 3 155.111 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 0 fx3          L=4096/D0 187.263  L=4096/D3 317.561  L=16384/D0 166.022  L=16384/D3 227.180  L=32000/D0 146.203  L=32000/D3 155.111
+  fx5 L=4096 RES 5 289.639 rounds 19 drafts/round 5.00 accepted/round 2.32
+  fx5 L=16384 RES 5 199.821 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx5 L=32000 RES 5 114.506 rounds 18 drafts/round 5.00 accepted/round 2.56
+round 0 fx5          L=4096/D0 187.110  L=4096/D3 289.639  L=16384/D0 165.904  L=16384/D3 199.821  L=32000/D0 145.828  L=32000/D3 114.506
+  fx5 L=4096 RES 5 289.969 rounds 19 drafts/round 5.00 accepted/round 2.32
+  fx5 L=16384 RES 5 199.810 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx5 L=32000 RES 5 114.401 rounds 18 drafts/round 5.00 accepted/round 2.56
+round 1 fx5          L=4096/D0 187.277  L=4096/D3 289.969  L=16384/D0 166.132  L=16384/D3 199.810  L=32000/D0 146.207  L=32000/D3 114.401
+  fx3 L=4096 RES 3 317.401 rounds 22 drafts/round 3.00 accepted/round 1.86
+  fx3 L=16384 RES 3 227.326 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx3 L=32000 RES 3 155.261 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 1 fx3          L=4096/D0 187.271  L=4096/D3 317.401  L=16384/D0 166.506  L=16384/D3 227.326  L=32000/D0 146.359  L=32000/D3 155.261
+  fx2 L=4096 RES 2 313.789 rounds 25 drafts/round 2.00 accepted/round 1.52
+  fx2 L=16384 RES 2 255.546 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx2 L=32000 RES 2 182.003 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 1 fx2          L=4096/D0 187.078  L=4096/D3 313.789  L=16384/D0 166.452  L=16384/D3 255.546  L=32000/D0 146.449  L=32000/D3 182.003
+  cur L=4096 RES 3 322.064 rounds 23 drafts/round 2.48 accepted/round 1.74
+  cur L=16384 RES 3 229.995 rounds 23 drafts/round 2.22 accepted/round 1.78
+  cur L=32000 RES 3 149.418 rounds 34 drafts/round 1.26 accepted/round 0.85
+round 1 cur          L=4096/D0 187.229  L=4096/D3 322.064  L=16384/D0 166.343  L=16384/D3 229.995  L=32000/D0 146.331  L=32000/D3 149.418
+  base L=4096 RES 3 298.014 rounds 24 drafts/round 2.46 accepted/round 1.62
+  base L=16384 RES 3 201.271 rounds 34 drafts/round 1.18 accepted/round 0.85
+  base L=32000 RES 3 153.418 rounds 40 drafts/round 0.75 accepted/round 0.57
+round 1 base         L=4096/D0 187.297  L=4096/D3 298.014  L=16384/D0 166.123  L=16384/D3 201.271  L=32000/D0 146.548  L=32000/D3 153.418
+median long-context decode tok/s [NVIDIA GeForce RTX 5090]:
+  base         L=16384/D0 166.123  L=16384/D3 201.271  L=32000/D0 146.548  L=32000/D3 153.418  L=4096/D0 187.400  L=4096/D3 298.014
+  cur          L=16384/D0 166.343  L=16384/D3 229.995  L=32000/D0 146.331  L=32000/D3 156.572  L=4096/D0 187.229  L=4096/D3 322.064
+  fx2          L=16384/D0 166.452  L=16384/D3 255.568  L=32000/D0 146.449  L=32000/D3 182.003  L=4096/D0 187.239  L=4096/D3 313.904
+  fx3          L=16384/D0 166.506  L=16384/D3 227.326  L=32000/D0 146.359  L=32000/D3 155.261  L=4096/D0 187.271  L=4096/D3 317.561
+  fx5          L=16384/D0 166.132  L=16384/D3 199.821  L=32000/D0 146.207  L=32000/D3 114.506  L=4096/D0 187.277  L=4096/D3 289.969
+### ALLDONE
+
+# ================= RTX 5090: fixed draft counts at 4K / 32K (TR_SPEC_FIXED=1, one generation each) =================
+RES L 4096 D 1 296.800 tok/s rounds 33 drafts/round 1.00 accepted/round 0.91
+RES L 4096 D 2 320.358 tok/s rounds 25 drafts/round 2.00 accepted/round 1.52
+RES L 4096 D 3 323.537 tok/s rounds 22 drafts/round 3.00 accepted/round 1.86
+RES L 4096 D 4 308.490 tok/s rounds 20 drafts/round 4.00 accepted/round 2.15
+RES L 4096 D 5 294.490 tok/s rounds 19 drafts/round 5.00 accepted/round 2.32
+RES L 32000 D 1 150.448 tok/s rounds 38 drafts/round 1.00 accepted/round 0.66
+RES L 32000 D 2 182.856 tok/s rounds 22 drafts/round 2.00 accepted/round 1.91
+RES L 32000 D 3 155.521 tok/s rounds 20 drafts/round 3.00 accepted/round 2.20
+RES L 32000 D 4 133.989 tok/s rounds 18 drafts/round 4.00 accepted/round 2.56
+RES L 32000 D 5 114.584 tok/s rounds 18 drafts/round 5.00 accepted/round 2.56
+[exited with code 0]
+
+# ================= T4 / L4 / A10: long context (final source) =================
+===== NVIDIA A10
+===== Tesla T4
+===== NVIDIA L4
+  base L=4096 RES 3 119.539 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=4096 RES 3 77.972 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=4096 RES 3 63.471 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 91.490 rounds 22 drafts/round 2.50 accepted/round 1.91
+  base L=16384 RES 3 63.674 rounds 22 drafts/round 2.64 accepted/round 1.91
+  base L=16384 RES 3 48.411 rounds 22 drafts/round 2.45 accepted/round 1.91
+  base L=32000 RES 3 76.595 rounds 22 drafts/round 2.05 accepted/round 1.91
+round 0 base         L=4096/D0 61.433  L=4096/D3 119.539  L=16384/D0 53.525  L=16384/D3 91.490  L=32000/D0 45.418  L=32000/D3 76.595
+  cur L=4096 RES 3 123.205 rounds 20 drafts/round 2.90 accepted/round 2.20
+  base L=32000 RES 3 53.555 rounds 22 drafts/round 2.41 accepted/round 1.91
+round 0 base         L=4096/D0 36.759  L=4096/D3 77.972  L=16384/D0 33.068  L=16384/D3 63.674  L=32000/D0 28.762  L=32000/D3 53.555
+  cur L=16384 RES 3 97.771 rounds 20 drafts/round 2.65 accepted/round 2.20
+  cur L=4096 RES 3 81.829 rounds 20 drafts/round 2.90 accepted/round 2.20
+  cur L=16384 RES 3 70.057 rounds 20 drafts/round 2.75 accepted/round 2.20
+  cur L=32000 RES 3 75.498 rounds 21 drafts/round 2.38 accepted/round 2.05
+round 0 cur          L=4096/D0 60.083  L=4096/D3 123.205  L=16384/D0 52.642  L=16384/D3 97.771  L=32000/D0 44.774  L=32000/D3 75.498
+  fx2 L=4096 RES 2 121.640 rounds 22 drafts/round 2.00 accepted/round 1.91
+  base L=32000 RES 3 39.703 rounds 22 drafts/round 2.23 accepted/round 1.91
+round 0 base         L=4096/D0 33.166  L=4096/D3 63.471  L=16384/D0 28.084  L=16384/D3 48.411  L=32000/D0 22.320  L=32000/D3 39.703
+  fx2 L=16384 RES 2 95.856 rounds 22 drafts/round 2.00 accepted/round 1.91
+  cur L=32000 RES 3 56.750 rounds 21 drafts/round 2.43 accepted/round 2.05
+round 0 cur          L=4096/D0 36.881  L=4096/D3 81.829  L=16384/D0 33.375  L=16384/D3 70.057  L=32000/D0 28.809  L=32000/D3 56.750
+  cur L=4096 RES 3 63.491 rounds 20 drafts/round 2.90 accepted/round 2.20
+  fx2 L=4096 RES 2 81.442 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx2 L=16384 RES 2 70.123 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx2 L=32000 RES 2 76.379 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 0 fx2          L=4096/D0 59.735  L=4096/D3 121.640  L=16384/D0 52.284  L=16384/D3 95.856  L=32000/D0 44.568  L=32000/D3 76.379
+  fx3 L=4096 RES 3 126.421 rounds 19 drafts/round 3.00 accepted/round 2.37
+  cur L=16384 RES 3 51.809 rounds 20 drafts/round 2.75 accepted/round 2.20
+  fx3 L=16384 RES 3 91.688 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx2 L=32000 RES 2 57.609 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 0 fx2          L=4096/D0 36.861  L=4096/D3 81.442  L=16384/D0 33.378  L=16384/D3 70.123  L=32000/D0 28.825  L=32000/D3 57.609
+  fx3 L=4096 RES 3 85.329 rounds 19 drafts/round 3.00 accepted/round 2.37
+  fx3 L=32000 RES 3 71.352 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 0 fx3          L=4096/D0 59.455  L=4096/D3 126.421  L=16384/D0 52.086  L=16384/D3 91.688  L=32000/D0 44.585  L=32000/D3 71.352
+  fx5 L=4096 RES 5 117.383 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx3 L=16384 RES 3 67.846 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx5 L=16384 RES 5 83.988 rounds 16 drafts/round 5.00 accepted/round 3.00
+  cur L=32000 RES 3 39.819 rounds 21 drafts/round 2.48 accepted/round 2.05
+round 0 cur          L=4096/D0 32.627  L=4096/D3 63.491  L=16384/D0 27.878  L=16384/D3 51.809  L=32000/D0 22.624  L=32000/D3 39.819
+  fx3 L=32000 RES 3 54.932 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 0 fx3          L=4096/D0 36.874  L=4096/D3 85.329  L=16384/D0 33.395  L=16384/D3 67.846  L=32000/D0 28.813  L=32000/D3 54.932
+  fx2 L=4096 RES 2 62.882 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx5 L=4096 RES 5 83.048 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx5 L=32000 RES 5 54.973 rounds 18 drafts/round 5.00 accepted/round 2.56
+round 0 fx5          L=4096/D0 59.701  L=4096/D3 117.383  L=16384/D0 52.182  L=16384/D3 83.988  L=32000/D0 44.596  L=32000/D3 54.973
+  fx5 L=4096 RES 5 117.717 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx5 L=16384 RES 5 66.232 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx5 L=16384 RES 5 83.841 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx2 L=16384 RES 2 51.469 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx5 L=32000 RES 5 54.954 rounds 18 drafts/round 5.00 accepted/round 2.56
+round 1 fx5          L=4096/D0 59.588  L=4096/D3 117.717  L=16384/D0 52.233  L=16384/D3 83.841  L=32000/D0 44.606  L=32000/D3 54.954
+  fx5 L=32000 RES 5 45.168 rounds 18 drafts/round 5.00 accepted/round 2.56
+round 0 fx5          L=4096/D0 36.754  L=4096/D3 83.048  L=16384/D0 33.393  L=16384/D3 66.232  L=32000/D0 28.834  L=32000/D3 45.168
+  fx3 L=4096 RES 3 127.067 rounds 19 drafts/round 3.00 accepted/round 2.37
+  fx5 L=4096 RES 5 83.054 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx3 L=16384 RES 3 91.744 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx5 L=16384 RES 5 66.162 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx3 L=32000 RES 3 71.460 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 1 fx3          L=4096/D0 59.680  L=4096/D3 127.067  L=16384/D0 52.209  L=16384/D3 91.744  L=32000/D0 44.782  L=32000/D3 71.460
+  fx2 L=32000 RES 2 40.722 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 0 fx2          L=4096/D0 32.723  L=4096/D3 62.882  L=16384/D0 27.856  L=16384/D3 51.469  L=32000/D0 22.488  L=32000/D3 40.722
+  fx2 L=4096 RES 2 121.398 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx5 L=32000 RES 5 45.200 rounds 18 drafts/round 5.00 accepted/round 2.56
+round 1 fx5          L=4096/D0 36.827  L=4096/D3 83.054  L=16384/D0 33.406  L=16384/D3 66.162  L=32000/D0 28.845  L=32000/D3 45.200
+  fx3 L=4096 RES 3 65.851 rounds 19 drafts/round 3.00 accepted/round 2.37
+  fx3 L=4096 RES 3 85.041 rounds 19 drafts/round 3.00 accepted/round 2.37
+  fx2 L=16384 RES 2 96.184 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx3 L=16384 RES 3 67.881 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx3 L=16384 RES 3 49.927 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx2 L=32000 RES 2 76.578 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 1 fx2          L=4096/D0 59.792  L=4096/D3 121.398  L=16384/D0 52.227  L=16384/D3 96.184  L=32000/D0 44.735  L=32000/D3 76.578
+  cur L=4096 RES 3 121.857 rounds 20 drafts/round 2.90 accepted/round 2.20
+  fx3 L=32000 RES 3 54.878 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 1 fx3          L=4096/D0 36.877  L=4096/D3 85.041  L=16384/D0 33.377  L=16384/D3 67.881  L=32000/D0 28.851  L=32000/D3 54.878
+  cur L=16384 RES 3 97.201 rounds 20 drafts/round 2.65 accepted/round 2.20
+  fx2 L=4096 RES 2 81.488 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx2 L=16384 RES 2 70.053 rounds 22 drafts/round 2.00 accepted/round 1.91
+  cur L=32000 RES 3 74.638 rounds 21 drafts/round 2.43 accepted/round 2.05
+round 1 cur          L=4096/D0 59.769  L=4096/D3 121.857  L=16384/D0 52.385  L=16384/D3 97.201  L=32000/D0 44.756  L=32000/D3 74.638
+  base L=4096 RES 3 118.663 rounds 21 drafts/round 2.62 accepted/round 2.05
+  fx3 L=32000 RES 3 38.981 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 0 fx3          L=4096/D0 32.429  L=4096/D3 65.851  L=16384/D0 27.878  L=16384/D3 49.927  L=32000/D0 22.634  L=32000/D3 38.981
+  base L=16384 RES 3 89.380 rounds 22 drafts/round 2.50 accepted/round 1.91
+  fx5 L=4096 RES 5 54.200 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx2 L=32000 RES 2 57.619 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 1 fx2          L=4096/D0 36.763  L=4096/D3 81.488  L=16384/D0 33.415  L=16384/D3 70.053  L=32000/D0 28.786  L=32000/D3 57.619
+  cur L=4096 RES 3 81.796 rounds 20 drafts/round 2.90 accepted/round 2.20
+  base L=32000 RES 3 76.323 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 1 base         L=4096/D0 59.821  L=4096/D3 118.663  L=16384/D0 52.313  L=16384/D3 89.380  L=32000/D0 44.715  L=32000/D3 76.323
+median long-context decode tok/s [NVIDIA A10]:
+  base         L=16384/D0 53.525  L=16384/D3 91.490  L=32000/D0 45.418  L=32000/D3 76.595  L=4096/D0 61.433  L=4096/D3 119.539
+  cur          L=16384/D0 52.642  L=16384/D3 97.771  L=32000/D0 44.774  L=32000/D3 75.498  L=4096/D0 60.083  L=4096/D3 123.205
+  fx2          L=16384/D0 52.284  L=16384/D3 96.184  L=32000/D0 44.735  L=32000/D3 76.578  L=4096/D0 59.792  L=4096/D3 121.640
+  fx3          L=16384/D0 52.209  L=16384/D3 91.744  L=32000/D0 44.782  L=32000/D3 71.460  L=4096/D0 59.680  L=4096/D3 127.067
+  fx5          L=16384/D0 52.233  L=16384/D3 83.988  L=32000/D0 44.606  L=32000/D3 54.973  L=4096/D0 59.701  L=4096/D3 117.717
+  cur L=16384 RES 3 68.205 rounds 20 drafts/round 2.90 accepted/round 2.20
+  fx5 L=16384 RES 5 42.268 rounds 16 drafts/round 5.00 accepted/round 3.00
+  cur L=32000 RES 3 56.669 rounds 21 drafts/round 2.43 accepted/round 2.05
+round 1 cur          L=4096/D0 36.874  L=4096/D3 81.796  L=16384/D0 33.394  L=16384/D3 68.205  L=32000/D0 28.877  L=32000/D3 56.669
+  base L=4096 RES 3 78.460 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 63.698 rounds 22 drafts/round 2.64 accepted/round 1.91
+  fx5 L=32000 RES 5 28.547 rounds 18 drafts/round 5.00 accepted/round 2.56
+round 0 fx5          L=4096/D0 32.479  L=4096/D3 54.200  L=16384/D0 27.891  L=16384/D3 42.268  L=32000/D0 22.630  L=32000/D3 28.547
+  fx5 L=4096 RES 5 54.310 rounds 16 drafts/round 5.00 accepted/round 3.00
+  base L=32000 RES 3 53.486 rounds 22 drafts/round 2.45 accepted/round 1.91
+round 1 base         L=4096/D0 36.836  L=4096/D3 78.460  L=16384/D0 33.421  L=16384/D3 63.698  L=32000/D0 28.600  L=32000/D3 53.486
+median long-context decode tok/s [NVIDIA L4]:
+  base         L=16384/D0 33.421  L=16384/D3 63.698  L=32000/D0 28.762  L=32000/D3 53.555  L=4096/D0 36.836  L=4096/D3 78.460
+  cur          L=16384/D0 33.394  L=16384/D3 70.057  L=32000/D0 28.877  L=32000/D3 56.750  L=4096/D0 36.881  L=4096/D3 81.829
+  fx2          L=16384/D0 33.415  L=16384/D3 70.123  L=32000/D0 28.825  L=32000/D3 57.619  L=4096/D0 36.861  L=4096/D3 81.488
+  fx3          L=16384/D0 33.395  L=16384/D3 67.881  L=32000/D0 28.851  L=32000/D3 54.932  L=4096/D0 36.877  L=4096/D3 85.329
+  fx5          L=16384/D0 33.406  L=16384/D3 66.232  L=32000/D0 28.845  L=32000/D3 45.200  L=4096/D0 36.827  L=4096/D3 83.054
+  fx5 L=16384 RES 5 42.227 rounds 16 drafts/round 5.00 accepted/round 3.00
+  fx5 L=32000 RES 5 28.561 rounds 18 drafts/round 5.00 accepted/round 2.56
+round 1 fx5          L=4096/D0 32.717  L=4096/D3 54.310  L=16384/D0 27.896  L=16384/D3 42.227  L=32000/D0 22.654  L=32000/D3 28.561
+  fx3 L=4096 RES 3 65.791 rounds 19 drafts/round 3.00 accepted/round 2.37
+  fx3 L=16384 RES 3 50.044 rounds 20 drafts/round 3.00 accepted/round 2.20
+  fx3 L=32000 RES 3 38.953 rounds 20 drafts/round 3.00 accepted/round 2.20
+round 1 fx3          L=4096/D0 32.690  L=4096/D3 65.791  L=16384/D0 27.780  L=16384/D3 50.044  L=32000/D0 22.626  L=32000/D3 38.953
+  fx2 L=4096 RES 2 62.784 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx2 L=16384 RES 2 51.284 rounds 22 drafts/round 2.00 accepted/round 1.91
+  fx2 L=32000 RES 2 40.687 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 1 fx2          L=4096/D0 32.664  L=4096/D3 62.784  L=16384/D0 27.590  L=16384/D3 51.284  L=32000/D0 22.521  L=32000/D3 40.687
+  cur L=4096 RES 3 63.012 rounds 20 drafts/round 2.90 accepted/round 2.20
+  cur L=16384 RES 3 51.636 rounds 20 drafts/round 2.75 accepted/round 2.20
+  cur L=32000 RES 3 40.308 rounds 21 drafts/round 2.43 accepted/round 2.05
+round 1 cur          L=4096/D0 32.676  L=4096/D3 63.012  L=16384/D0 27.873  L=16384/D3 51.636  L=32000/D0 22.619  L=32000/D3 40.308
+  base L=4096 RES 3 61.957 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 48.593 rounds 22 drafts/round 2.45 accepted/round 1.91
+  base L=32000 RES 3 39.390 rounds 22 drafts/round 2.27 accepted/round 1.91
+round 1 base         L=4096/D0 32.669  L=4096/D3 61.957  L=16384/D0 27.880  L=16384/D3 48.593  L=32000/D0 22.653  L=32000/D3 39.390
+median long-context decode tok/s [Tesla T4]:
+  base         L=16384/D0 28.084  L=16384/D3 48.593  L=32000/D0 22.653  L=32000/D3 39.703  L=4096/D0 33.166  L=4096/D3 63.471
+  cur          L=16384/D0 27.878  L=16384/D3 51.809  L=32000/D0 22.624  L=32000/D3 40.308  L=4096/D0 32.676  L=4096/D3 63.491
+  fx2          L=16384/D0 27.856  L=16384/D3 51.469  L=32000/D0 22.521  L=32000/D3 40.722  L=4096/D0 32.723  L=4096/D3 62.882
+  fx3          L=16384/D0 27.878  L=16384/D3 50.044  L=32000/D0 22.634  L=32000/D3 38.981  L=4096/D0 32.690  L=4096/D3 65.851
+  fx5          L=16384/D0 27.896  L=16384/D3 42.268  L=32000/D0 22.654  L=32000/D3 28.561  L=4096/D0 32.717  L=4096/D3 54.310
+
+# ================= A10: spec_test (final source) =================
+NVIDIA A10 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3, 5] variants [('cur', {}), ('fx', {'TR_SPEC_FIXED': '1'}), ('base', {})]
+rep 0 cur done
+rep 0 fx done
+rep 0 base done
+rep 1 cur done
+rep 1 fx done
+rep 1 base done
+===== NVIDIA A10 variant cur
+[orig] D=0: decode-only 69.49 tok/s (runs 69.49, 68.39); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 132.29 tok/s (runs 131.87, 132.29); tokens 600; rounds 218, drafts/round 2.71, accept rate 0.643, tokens/round 2.743; P(>=k accepted) 0.794 0.564 0.385; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 129.89 tok/s (runs 129.89, 127.72); tokens 600; rounds 197, drafts/round 3.74, accept rate 0.548, tokens/round 3.051; P(>=k accepted) 0.807 0.599 0.406 0.203 0.036; all outputs identical to plain greedy
+[broad] D=0: decode-only 69.25 tok/s (runs 69.25, 68.38); tokens 1963; ids below 8K/16K/32K/64K: 0.762/0.844/0.909/0.968; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 78 of 78
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 127.68 tok/s (runs 127.68, 124.51); tokens 1963; rounds 738, drafts/round 2.66, accept rate 0.625, tokens/round 2.663; P(>=k accepted) 0.793 0.538 0.332; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 78 of 78
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 127.13 tok/s (runs 127.13, 125.08); tokens 1963; rounds 690, drafts/round 3.27, accept rate 0.567, tokens/round 2.852; P(>=k accepted) 0.777 0.506 0.316 0.159 0.094; all outputs identical to plain greedy
+===== NVIDIA A10 variant fx
+[orig] D=0: decode-only 68.99 tok/s (runs 68.99, 68.34); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 134.83 tok/s (runs 134.83, 133.73); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; P(>=k accepted) 0.816 0.617 0.471; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 128.31 tok/s (runs 128.31, 127.07); tokens 600; rounds 179, drafts/round 5.00, accept rate 0.469, tokens/round 3.346; P(>=k accepted) 0.793 0.592 0.447 0.302 0.212; all outputs identical to plain greedy
+[broad] D=0: decode-only 68.88 tok/s (runs 68.88, 68.32); tokens 1963; ids below 8K/16K/32K/64K: 0.762/0.844/0.909/0.968; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 78 of 78
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 127.02 tok/s (runs 127.02, 126.14); tokens 1963; rounds 712, drafts/round 3.00, accept rate 0.587, tokens/round 2.760; P(>=k accepted) 0.796 0.572 0.392; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 78 of 78
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 119.18 tok/s (runs 119.18, 118.18); tokens 1963; rounds 629, drafts/round 5.00, accept rate 0.425, tokens/round 3.127; P(>=k accepted) 0.777 0.534 0.369 0.262 0.184; all outputs identical to plain greedy
+===== NVIDIA A10 variant base
+[orig] D=0: decode-only 68.60 tok/s (runs 68.60, 68.30); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 131.74 tok/s (runs 131.74, 131.19); tokens 600; rounds 212, drafts/round 2.88, accept rate 0.633, tokens/round 2.821; P(>=k accepted) 0.816 0.571 0.434; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 131.99 tok/s (runs 131.99, 131.84); tokens 600; rounds 198, drafts/round 3.46, accept rate 0.588, tokens/round 3.035; P(>=k accepted) 0.813 0.571 0.434 0.217 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 68.50 tok/s (runs 68.50, 68.31); tokens 1963; ids below 8K/16K/32K/64K: 0.762/0.844/0.909/0.968; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 78 of 78
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 124.93 tok/s (runs 124.93, 124.50); tokens 1963; rounds 744, drafts/round 2.66, accept rate 0.617, tokens/round 2.641; P(>=k accepted) 0.792 0.528 0.321; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 78 of 78
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 127.11 tok/s (runs 127.11, 126.45); tokens 1963; rounds 695, drafts/round 3.13, accept rate 0.585, tokens/round 2.833; P(>=k accepted) 0.794 0.518 0.329 0.147 0.045; all outputs identical to plain greedy
+
+# ================= L4: spec_test (final source) =================
+NVIDIA L4 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3, 5] variants [('cur', {}), ('fx', {'TR_SPEC_FIXED': '1'}), ('base', {})]
+rep 0 cur done
+rep 0 fx done
+rep 0 base done
+rep 1 cur done
+rep 1 fx done
+rep 1 base done
+===== NVIDIA L4 variant cur
+[orig] D=0: decode-only 39.56 tok/s (runs 39.56, 39.30); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.888/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 82.53 tok/s (runs 82.53, 81.29); tokens 600; rounds 208, drafts/round 2.91, accept rate 0.645, tokens/round 2.875; P(>=k accepted) 0.817 0.620 0.438; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 83.19 tok/s (runs 83.19, 82.44); tokens 600; rounds 191, drafts/round 3.84, accept rate 0.559, tokens/round 3.147; P(>=k accepted) 0.812 0.618 0.424 0.225 0.068; all outputs identical to plain greedy
+[broad] D=0: decode-only 39.43 tok/s (runs 39.43, 39.22); tokens 1964; ids below 8K/16K/32K/64K: 0.762/0.846/0.909/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 79 of 79
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 77.34 tok/s (runs 77.09, 77.34); tokens 1964; rounds 736, drafts/round 2.73, accept rate 0.611, tokens/round 2.667; P(>=k accepted) 0.791 0.557 0.319; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 79 of 79
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 79.02 tok/s (runs 78.95, 79.02); tokens 1964; rounds 678, drafts/round 3.49, accept rate 0.543, tokens/round 2.898; P(>=k accepted) 0.760 0.525 0.316 0.195 0.103; all outputs identical to plain greedy
+===== NVIDIA L4 variant fx
+[orig] D=0: decode-only 39.35 tok/s (runs 39.35, 39.26); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.888/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 83.70 tok/s (runs 83.55, 83.70); tokens 600; rounds 204, drafts/round 3.00, accept rate 0.644, tokens/round 2.931; P(>=k accepted) 0.828 0.627 0.475; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 82.68 tok/s (runs 82.68, 82.64); tokens 600; rounds 178, drafts/round 5.00, accept rate 0.473, tokens/round 3.365; P(>=k accepted) 0.775 0.601 0.449 0.309 0.230; all outputs identical to plain greedy
+[broad] D=0: decode-only 39.27 tok/s (runs 39.27, 39.27); tokens 1964; ids below 8K/16K/32K/64K: 0.762/0.846/0.909/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 79 of 79
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 77.85 tok/s (runs 77.82, 77.85); tokens 1964; rounds 715, drafts/round 3.00, accept rate 0.581, tokens/round 2.744; P(>=k accepted) 0.787 0.569 0.387; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 79 of 79
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 76.03 tok/s (runs 76.03, 76.02); tokens 1964; rounds 632, drafts/round 5.00, accept rate 0.423, tokens/round 3.117; P(>=k accepted) 0.771 0.538 0.364 0.263 0.182; all outputs identical to plain greedy
+===== NVIDIA L4 variant base
+[orig] D=0: decode-only 39.31 tok/s (runs 39.30, 39.31); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.888/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 82.40 tok/s (runs 82.40, 82.31); tokens 600; rounds 209, drafts/round 2.89, accept rate 0.645, tokens/round 2.861; P(>=k accepted) 0.833 0.584 0.445; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 82.50 tok/s (runs 82.43, 82.50); tokens 600; rounds 195, drafts/round 3.71, accept rate 0.562, tokens/round 3.082; P(>=k accepted) 0.821 0.564 0.415 0.272 0.010; all outputs identical to plain greedy
+[broad] D=0: decode-only 39.29 tok/s (runs 39.28, 39.29); tokens 1964; ids below 8K/16K/32K/64K: 0.762/0.846/0.909/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 79 of 79
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 77.19 tok/s (runs 77.19, 77.18); tokens 1964; rounds 735, drafts/round 2.78, accept rate 0.599, tokens/round 2.668; P(>=k accepted) 0.789 0.535 0.344; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 79 of 79
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 79.35 tok/s (runs 79.32, 79.35); tokens 1964; rounds 674, drafts/round 3.51, accept rate 0.546, tokens/round 2.917; P(>=k accepted) 0.785 0.518 0.329 0.184 0.101; all outputs identical to plain greedy
+
+# ================= T4: spec_test (final source) =================
+Tesla T4 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3, 5] variants [('cur', {}), ('fx', {'TR_SPEC_FIXED': '1'}), ('base', {})]
+rep 0 cur done
+rep 0 fx done
+rep 0 base done
+rep 1 cur done
+rep 1 fx done
+rep 1 base done
+===== Tesla T4 variant cur
+[orig] D=0: decode-only 37.52 tok/s (runs 37.52, 37.26); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 65.79 tok/s (runs 65.79, 65.07); tokens 600; rounds 221, drafts/round 2.63, accept rate 0.649, tokens/round 2.706; P(>=k accepted) 0.787 0.552 0.367; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 64.37 tok/s (runs 64.37, 64.37); tokens 600; rounds 227, drafts/round 2.56, accept rate 0.640, tokens/round 2.634; P(>=k accepted) 0.806 0.515 0.313 0.000 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.43 tok/s (runs 37.43, 37.27); tokens 1966; ids below 8K/16K/32K/64K: 0.761/0.842/0.908/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 62.75 tok/s (runs 62.47, 62.75); tokens 1966; rounds 777, drafts/round 2.43, accept rate 0.630, tokens/round 2.528; P(>=k accepted) 0.775 0.475 0.278; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 63.06 tok/s (runs 63.06, 62.41); tokens 1966; rounds 755, drafts/round 2.58, accept rate 0.621, tokens/round 2.601; P(>=k accepted) 0.781 0.495 0.325 0.000 0.000; all outputs identical to plain greedy
+===== Tesla T4 variant fx
+[orig] D=0: decode-only 37.25 tok/s (runs 37.25, 37.24); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 66.46 tok/s (runs 66.44, 66.46); tokens 600; rounds 208, drafts/round 3.00, accept rate 0.625, tokens/round 2.875; P(>=k accepted) 0.803 0.606 0.466; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 54.44 tok/s (runs 54.44, 54.44); tokens 600; rounds 180, drafts/round 5.00, accept rate 0.466, tokens/round 3.328; P(>=k accepted) 0.783 0.583 0.444 0.300 0.217; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.27 tok/s (runs 37.27, 37.26); tokens 1966; ids below 8K/16K/32K/64K: 0.761/0.842/0.908/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 63.52 tok/s (runs 63.52, 63.34); tokens 1966; rounds 711, drafts/round 3.00, accept rate 0.589, tokens/round 2.768; P(>=k accepted) 0.790 0.574 0.404; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 51.77 tok/s (runs 51.77, 51.62); tokens 1966; rounds 621, drafts/round 5.00, accept rate 0.437, tokens/round 3.185; P(>=k accepted) 0.778 0.552 0.383 0.277 0.195; all outputs identical to plain greedy
+===== Tesla T4 variant base
+[orig] D=0: decode-only 37.25 tok/s (runs 37.25, 37.22); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 65.04 tok/s (runs 65.04, 64.77); tokens 600; rounds 219, drafts/round 2.65, accept rate 0.652, tokens/round 2.731; P(>=k accepted) 0.804 0.557 0.370; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 65.16 tok/s (runs 65.16, 64.93); tokens 600; rounds 219, drafts/round 2.65, accept rate 0.653, tokens/round 2.731; P(>=k accepted) 0.804 0.557 0.370 0.000 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.27 tok/s (runs 37.27, 37.26); tokens 1966; ids below 8K/16K/32K/64K: 0.761/0.842/0.908/0.967; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 62.15 tok/s (runs 62.13, 62.15); tokens 1966; rounds 763, drafts/round 2.48, accept rate 0.636, tokens/round 2.581; P(>=k accepted) 0.785 0.516 0.279; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 62.20 tok/s (runs 62.20, 61.85); tokens 1966; rounds 761, drafts/round 2.50, accept rate 0.635, tokens/round 2.585; P(>=k accepted) 0.784 0.515 0.285 0.000 0.000; all outputs identical to plain greedy
+
+# ================= T4: consistency (final source) =================
+engine env: 
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['3.4e-07', '3.4e-07', '3.5e-07', '3.5e-07', '3.5e-07', '3.3e-07'], 'B': ['3.4e-07', '2.9e-07', '2.9e-07', '1.7e-07', '1.7e-07', '2.1e-07'], 'C': ['4.2e-07', '4.0e-07', '4.0e-07', '4.6e-07', '4.6e-07', '4.4e-07'], 'D': ['3.5e-07', '4.6e-07', '7.1e-07', '5.9e-07', '5.9e-07', '5.6e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['4.0e-07', '3.9e-07', '3.9e-07', '3.9e-07', '3.9e-07', '3.9e-07'], 'B': ['1.8e-07', '1.7e-07', '1.9e-07', '1.9e-07', '1.9e-07', '3.7e-07'], 'C': ['4.9e-07', '5.1e-07', '5.1e-07', '6.0e-07', '6.0e-07', '5.9e-07'], 'D': ['7.4e-07', '5.9e-07', '5.3e-07', '4.8e-07', '4.8e-07', '3.8e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '1.3e-07', 300: '2.3e-07', 511: '2.4e-07', 512: '2.2e-07', 513: '2.6e-07', 1500: '3.0e-07', 3000: '2.7e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.3e-07', 5: '1.4e-07', 300: '2.2e-07', 511: '1.8e-07', 512: '2.1e-07', 513: '2.1e-07', 1500: '3.1e-07', 3000: '2.9e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.4e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.0e-04', 3000: '1.6e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.3e-04', 511: '2.6e-04', 512: '2.6e-04', 513: '2.6e-04', 1500: '2.2e-04', 3000: '1.6e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.3e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.3e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.3e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.3e-04', 1500: '2.4e-04', 3000: '2.4e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.094080 same argmax 15/15
+K=33: positions 4 max|logit diff| 0.057094 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.068577 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.068577 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.085405 same argmax 40/42
+17+then 4s: positions 121 max|logit diff| 0.084355 same argmax 115/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
