@@ -1,0 +1,51 @@
+# perf/prefill: wide-step (prefill) results, baseline = main c4712a9, same container/instance, alternating builds
+# prompt tok/s (TTFT = n / tok/s), MTP off, real text, best of 3; "fork" = PrismML llama.cpp fork prompt_per_second
+# commands: BASE_SRC=<main src> modal run bench/prefill.py --which t4|l4|a10 --ns 64,512,2048,8192 --mtps 0
+#           RTX 5090 (vast, CUDA 12.8): prefill.run(False, True, '64,512,2048,8192', '0') via bench/vast
+
+# RTX 5090 (two alternations)
+ours  64 4404  512 5358  2048 4925  8192 4474   (TTFT 2048: 416 ms, 8192: 1831 ms)  peak VRAM 6732 MiB
+base  64 3475  512 4268  2048 4009  8192 3705   (TTFT 2048: 511 ms, 8192: 2211 ms)  peak VRAM 6734 MiB
+ours  64 4375  512 5322  2048 4919  8192 4485
+base  64 3470  512 4240  2048 3995  8192 3693
+fork  64  535  512 3241  2048 3572  8192 3834
+
+# Tesla T4 (Modal; this container ran at ~600-1000 MHz, compare only within it)
+ours  64 438  512 477  2048 458  8192 402   peak VRAM 6330 MiB
+base  64 301  512 335  2048 328  8192 299   peak VRAM 6330 MiB
+ours  64 405  512 441  2048 424  8192 392
+base  64 294  512 327  2048 313  8192 303
+fork  64 181  512 278  2048 280  8192 275
+
+# NVIDIA L4 (Modal)
+ours  64 934  512 1048  2048 1017  8192 944   peak VRAM 6417 MiB
+base  64 815  512 865   2048 836   8192 781   peak VRAM 6417 MiB
+ours  64 1038 512 996   2048 963   8192 909
+base  64 809  512 851   2048 823   8192 774
+fork  64 369  512 748   2048 792   8192 791
+
+# NVIDIA A10 (Modal)
+ours  64 1153  512 1244  2048 1213  8192 1114   peak VRAM 6460 MiB
+base  64  998  512  985  2048  954  8192  892   peak VRAM 6460 MiB
+ours  64 1262  512 1218  2048 1189  8192 1099
+base  64  986  512  965  2048  938  8192  878
+fork  64  495  512  902  2048  937  8192  931
+
+# wide matmul alone (bench/wide_lab.py, 4 matrices of a layer, 128 tokens, weights streamed from DRAM), us
+5090  ours 258   base 350          L4  ours 1107  base 1386          A10G  ours 1180  base 1547
+
+# gates (final source)
+T4  consistency: K=1 run-to-run 0.0; K=2/4/8 0.000000; K=9 0.090557 14/15; K=33 0.066902; K=64 0.064277; K=128 0.064277;
+    64+36+then 1s 0.094356 40/42; 17+then 4s 0.085292 117/121
+L4  consistency: K=1 0.0; K=2/4/8 0.000000; K=9 0.088057 15/15; K=33 0.060527; K=64 0.066876; K=128 0.061413;
+    64+36+then 1s 0.084685 41/42; 17+then 4s 0.082998 116/121
+5090 consistency: K=1 0.0; K=2/4/8 0.000000; K=9 0.075339 14/15; K=33 0.066731; K=64 0.066990; K=128 0.065756;
+    64+36+then 1s 0.077903 40/42; 17+then 4s 0.086189 117/121; attention vs CPU <= 2.7e-04; wide vs decode matmul <= 6e-07
+spec_test: match first-divergence at 200 of 200 for D=1,2,3 on T4, L4, RTX 5090
+validate: greedy agreement 24/24 on T4, A10, RTX 5090
+validate_long (5090): wide 128-token steps 32/32, mean |dlogprob| 0.0428 / 0.0447 / 0.0270 (1-token steps 0.0383 / 0.0488 / 0.0288;
+    fork ub=512 vs ub=64 0.0435 / 0.0453 / 0.0296)
+quality lm (WikiText-2, 10200 tokens), PPL exact: T4 ours 9.7130, fork 9.7154, fork ub=64 9.7145;
+    RTX 5090 ours 9.7129, fork 9.7107, fork ub=64 9.7167 (top-1 agreement 99.5% / 99.3%)
+quality mmlu (A10, 1000 questions, through 128-token steps): correct ours 776, fork 777, fork ub=64 778, fork ub=16 776;
+    same choice as the fork 998/1000, mean |dlogprob| 0.0235 (fork ub=64 vs fork 0.0174)
