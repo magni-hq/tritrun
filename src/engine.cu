@@ -2132,8 +2132,9 @@ __global__ void argmax_parts_kernel(const float* y, int parts, int yrows, int n,
     }
 }
 // draft d: id -> d_tok[d + 1], embedding row (1120 bytes = 70 x 16) -> rows[d + 1]; the key is cleared for the next draft
-// (a cleared key means the pick was done already: profiling repeats launches)
-__global__ void draft_pick_kernel(ssq_t* key, const uint4* table, uint4* rows, int* d_tok, int d, int nv) {
+// (a cleared key means the pick was done already: profiling repeats launches).  Rows of ids below ndev come from the device table,
+// the rarer ones from the mapped host table (one PCIe read of 1120 bytes)
+__global__ void draft_pick_kernel(ssq_t* key, const uint4* table, const uint4* htable, int ndev, uint4* rows, int* d_tok, int d, int nv) {
     __shared__ int tok;
     if (threadIdx.x == 0) {
         const ssq_t k = key[0];
@@ -2144,7 +2145,7 @@ __global__ void draft_pick_kernel(ssq_t* key, const uint4* table, uint4* rows, i
     }
     __syncthreads();
     if (tok < 0) return;
-    if (threadIdx.x < 70) rows[(size_t) (d + 1) * 70 + threadIdx.x] = table[(size_t) tok * 70 + threadIdx.x];
+    if (threadIdx.x < 70) rows[(size_t) (d + 1) * 70 + threadIdx.x] = tok < ndev ? table[(size_t) tok * 70 + threadIdx.x] : htable[(size_t) (tok - ndev) * 70 + threadIdx.x];
     __syncthreads();
     if (threadIdx.x == 0) key[0] = 0;
 }
@@ -2471,24 +2472,33 @@ struct Engine {
         m.Q = dalloc(24 * 256); m.gateb = dalloc(D_INNER); m.attn_out = dalloc(D_INNER); m.wo_out = dalloc(D_MODEL); CK(cudaMalloc(&m.slots, 16 * sizeof(ssq_t)));
         m.y_logits = dalloc(out.yrows);
         m.ok = true;
-        // draft head over the first nv_draft tokens (TR_DRAFT_VOCAB, 0 = the whole vocabulary and host-driven drafts), with their embedding rows
-        nv_draft = getenv("TR_DRAFT_VOCAB") ? atoi(getenv("TR_DRAFT_VOCAB")) : 65536;
+        // draft head over the first nv_draft tokens (TR_DRAFT_VOCAB, default the whole vocabulary; 0 = host-driven drafts), with their
+        // embedding rows: the first 64K (the frequent ids) in VRAM, the rest in mapped pinned host memory.  A head over only the first
+        // 64K ids is ~5% faster on short chat prompts but loses most drafts on long contexts, where many tokens lie above 64K
+        nv_draft = getenv("TR_DRAFT_VOCAB") ? atoi(getenv("TR_DRAFT_VOCAB")) : n_vocab;
         if (nv_draft > n_vocab) nv_draft = n_vocab;
         if (nv_draft > 0) {
             draft_yrows = (nv_draft + 255) / 256 * 256;
             draft_parts = std::max(1, std::min(8, (2 * n_sm + draft_yrows / 256 - 1) / (draft_yrows / 256)));
             if ((size_t) draft_parts * draft_yrows > (size_t) out.yrows) draft_parts = std::max(1, out.yrows / draft_yrows);
             const gguf::Tensor& t = f.get("token_embd.weight");
-            CK(cudaMalloc(&tok_table, (size_t) nv_draft * 1120)); dev_bytes += (size_t) nv_draft * 1120;
-            CK(cudaMemcpy(tok_table, t.data, (size_t) nv_draft * 1120, cudaMemcpyHostToDevice));
+            draft_ndev = std::min(nv_draft, 65536);
+            CK(cudaMalloc(&tok_table, (size_t) draft_ndev * 1120)); dev_bytes += (size_t) draft_ndev * 1120;
+            CK(cudaMemcpy(tok_table, t.data, (size_t) draft_ndev * 1120, cudaMemcpyHostToDevice));
+            if (nv_draft > draft_ndev) {
+                const size_t hb = (size_t) (nv_draft - draft_ndev) * 1120;
+                CK(cudaHostAlloc(&tok_htable, hb, cudaHostAllocMapped)); memcpy(tok_htable, t.data + (size_t) draft_ndev * 1120, hb);
+                CK(cudaHostGetDevicePointer((void**) &tok_htable_d, tok_htable, 0));
+            }
         }
         CK(cudaMalloc(&d_tok, 64 * sizeof(int))); CK(cudaMalloc(&am_d, 8 * sizeof(ssq_t))); CK(cudaMemset(am_d, 0, 8 * sizeof(ssq_t)));
         CK(cudaMalloc(&d_mpos, 64 * sizeof(int))); CK(cudaHostAlloc(&h_tok, 128 * sizeof(int), cudaHostAllocDefault));
         CK(cudaMalloc(&h_last, D_MODEL * 4));
     }
     // ---- MTP drafts driven by the GPU (nv_draft > 0)
-    int nv_draft = 0, draft_yrows = 0, draft_parts = 1;
-    unsigned char* tok_table = nullptr;              // PTQ1_0 embedding rows of the draft vocabulary
+    int nv_draft = 0, draft_yrows = 0, draft_parts = 1, draft_ndev = 0;
+    unsigned char* tok_table = nullptr;              // PTQ1_0 embedding rows of the draft vocabulary below draft_ndev (device)
+    unsigned char* tok_htable = nullptr; unsigned char* tok_htable_d = nullptr;   // the rest (pinned host, and its device address)
     int* d_tok = nullptr; int* d_mpos = nullptr; int* h_tok = nullptr; ssq_t* am_d = nullptr; float* h_last = nullptr;
     std::map<int, cudaGraphExec_t> dgraphs, rgraphs;
 
@@ -2862,7 +2872,7 @@ struct Engine {
         P("d_prep", prep(0, m.y2, D_MODEL, D_MODEL, 0, 0, signs[0], m.head_norm, 0, nullptr, 1));
         P("d_head", launch_mvm(out.w, m.y_logits, 1, 40, draft_parts, draft_yrows, m.slots + 4));
         P("d_argmax", (argmax_parts_kernel<<<std::min(64, draft_yrows / 256), 256, 0, st>>>(m.y_logits, draft_parts, draft_yrows, nv_draft, am_d)));
-        P("d_pick", (draft_pick_kernel<<<1, 96, 0, st>>>(am_d, (const uint4*) tok_table, (uint4*) tok_rows, d_tok, d, nv_draft)));
+        P("d_pick", (draft_pick_kernel<<<1, 96, 0, st>>>(am_d, (const uint4*) tok_table, (const uint4*) tok_htable_d, draft_ndev, (uint4*) tok_rows, d_tok, d, nv_draft)));
     }
     // D draft rows from (tok_rows[0], h_last); the draft ids end in h_tok[0 .. D - 1] (after a sync).  One CUDA graph per D.
     void draft_chain(int D) {
@@ -3086,23 +3096,34 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     // which the linear model below does not see; wider steps do not pay there, so adaptive drafting stays below the switch.  From
     // sm_80 the step time keeps growing by about the same amount per token across the switch, and wider drafts pay.
     if (adapt && e->cc < 80 && g_mma_min > 2 && D > g_mma_min - 2) D = g_mma_min - 2;
+    // A plain round (no drafts, its MTP row written by a catch-up) is a candidate too: where verification is expensive (long contexts
+    // on fast cards) or drafts are rarely accepted, it wins.  Its cost is the verification cost extrapolated to width 1 (no extra
+    // calibration rounds: a one-token step is not dearer than that); while plain, every 8th round drafts one token to keep alpha
+    // current (TR_SPEC_NOPLAIN=1: never plain)
+    static const bool plain_ok = getenv("TR_SPEC_NOPLAIN") == nullptr;
     double alpha[KREC] = { 0.8, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7 }, t_row = 1e9, t_hi = 1e9, t_lo = 1e9;
     int calib = adapt && D > 1 ? 7 : 0;                         // calibration rounds 7, 6, 5: D drafts; 4 .. 1: one draft
+    int plain_run = 0;
     while (D > 0 && e->nv_draft > 0 && !done && out_n < max_new) {
         int dr = calib && calib <= 4 ? 1 : D;
         if (adapt && D > 1 && !calib) {
-            double best = 0, ex = 1, pr = 1;
+            const double t_one = std::max(t_lo - (t_hi - t_lo) / (D - 1), 0.5 * t_lo);
+            double best = plain_ok ? 1 / t_one : 0, ex = 1, pr = 1;
+            if (plain_ok) dr = 0;
             for (int d = 1; d <= D; ++d) {
                 pr *= alpha[d - 1]; ex += pr;
                 const double r = ex / (t_lo + (t_hi - t_lo) * (d - 1) / (D - 1) + d * t_row);
                 if (r > best) { best = r; dr = d; }
             }
+            if (dr == 0 && ++plain_run >= 8) dr = 1;
+            if (dr > 0) plain_run = 0;
         }
         const bool timed = sprof || calib > 0;
         auto t0 = tnow();
         if (timed) e->sync();
         e->round_upload(cur_tok, pos, dr);
-        e->draft_chain(dr);
+        if (dr > 0) e->draft_chain(dr);
+        else e->mtp_catchup(h_last, nullptr, 1, pos, e->tok_rows);   // the MTP row (cur_tok, h_last) at pos
         double td = 0, tv = 0;
         if (timed) { e->sync(); const auto t1 = tnow(); td = tsec(t0, t1); e->spec_hist[11] += td; t0 = t1; }
         const int K = 1 + dr;

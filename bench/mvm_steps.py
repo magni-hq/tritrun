@@ -14,6 +14,7 @@ from modal_common import VOL, GGUF, image, ARCHS
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 _img = image.add_local_python_source("modal_common").add_local_dir(os.path.join(ROOT, "src"), "/src")
 if os.environ.get("BASE_SRC"): _img = _img.add_local_dir(os.environ["BASE_SRC"], "/src_base")
+if os.environ.get("OLD_SRC"): _img = _img.add_local_dir(os.environ["OLD_SRC"], "/src_old")   # a third build: "old=old:"
 app = modal.App("bonsai25-mvm-steps", image=_img)
 W = f"/w/{GGUF}"
 CHILD = r'''
@@ -46,7 +47,9 @@ n = 0; dec = 0.0
 for t in toks:
     arr = (ctypes.c_int * len(t))(*t); out = (ctypes.c_int * 208)(); st = (ctypes.c_double * 5)()
     m = lib.tr_generate(e, arr, len(t), 200, None, 0, D, out, st); n += m - 1; dec += st[4]
-print("RES", D, "%.3f" % (n / dec), flush=True)
+import subprocess
+vram = subprocess.check_output("nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits", shell=True, text=True).split()[0]
+print("RES", D, "%.3f" % (n / dec), "vram_mib", vram, flush=True)
 '''
 LONG = r'''
 import ctypes, json, sys
@@ -97,6 +100,7 @@ def child(n, decode, steps, ks, longs=""):
             line = [l for l in p.stdout.splitlines() if l.startswith("RES")]
             if not line: print(n, "FAILED", p.stdout[-500:], p.stderr[-1500:], flush=True); return {}
             r[D] = float(line[0].split()[2])
+            if "vram_mib" in line[0]: r[f"vram{D}"] = float(line[0].split()[4])
         return r
     p = subprocess.run([sys.executable, "/tmp/steps_child.py", SO[n], W, str(steps), ks], capture_output=True, text=True, env=env)
     line = [l for l in p.stdout.splitlines() if l.startswith("RES")]
@@ -112,7 +116,7 @@ def run(variants, rounds=3, steps=40, ks="1,2,4,8", decode=False, longs=""):
         name, rest = a.split("=", 1); src, flags = rest.split(":", 1)
         nv = " ".join(f for f in flags.split() if f.startswith("-"))
         VENV[name] = dict(f.split("=", 1) for f in flags.split() if not f.startswith("-") and "=" in f)
-        vs.append((name, {"src": "/src", "base": "/src_base"}.get(src, src) + "/engine.cu", nv))
+        vs.append((name, {"src": "/src", "base": "/src_base", "old": "/src_old"}.get(src, src) + "/engine.cu", nv))
     open("/tmp/steps_child.py", "w").write(CHILD); open("/tmp/decode_child.py", "w").write(DECODE); open("/tmp/long_child.py", "w").write(LONG)
     if decode or longs: tokenize()
     builds = {}                                    # one build per (source, nvcc flags)
@@ -132,7 +136,7 @@ def run(variants, rounds=3, steps=40, ks="1,2,4,8", decode=False, longs=""):
             print(f"round {r} {n:12s} " + "  ".join(f"{tag}={k} {v:.3f}" for k, v in m.items()), flush=True)
     print(f"median {unit} [{gname}]:", flush=True)
     for n, _, _ in vs:
-        print(f"  {n:12s} " + "  ".join(f"{tag}={k} {sorted(v)[len(v) // 2]:.3f}" for k, v in sorted(res[n].items())), flush=True)
+        print(f"  {n:12s} " + "  ".join(f"{tag}={k} {sorted(v)[len(v) // 2]:.3f}" for k, v in sorted(res[n].items(), key=lambda kv: str(kv[0]))), flush=True)
 
 OPT = dict(volumes={"/w": VOL}, timeout=3600, cpu=8, memory=32768)
 @app.function(gpu="T4", **OPT)

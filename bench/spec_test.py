@@ -15,6 +15,7 @@ import modal
 from modal_common import VOL, GGUF, image, ARCHS
 _img = image.add_local_python_source("modal_common").add_local_dir(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"), "/src")
 if os.environ.get("BASE_SRC"): _img = _img.add_local_dir(os.environ["BASE_SRC"], "/src_base")
+if os.environ.get("OLD_SRC"): _img = _img.add_local_dir(os.environ["OLD_SRC"], "/src_old")    # a third build: "old=old"
 app = modal.App("bonsai25-engine-spec", image=_img)
 W = f"/w/{GGUF}"
 PROMPTS = ["Implement quicksort in Python and explain its complexity.",
@@ -103,7 +104,7 @@ def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=Non
         spec = spec or label
         src, _, envs = spec.partition(":")
         if src not in built:
-            built[src] = f"/tmp/l_{src}.so"; build("/src_base" if src == "base" else "/src", built[src], arch)
+            built[src] = f"/tmp/l_{src}.so"; build({"base": "/src_base", "old": "/src_old"}.get(src, "/src"), built[src], arch)
         vs.append((label, built[src], dict(x.split("=", 1) for x in envs.split(",") if x)))
     toks = tokenize_all()
     toks = {s: toks[s] for s in sets}
