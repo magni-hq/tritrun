@@ -1,0 +1,241 @@
+# perf/prefill2: wide-step (prompt) speed, attention excluded.  Base = main 12014a1, same instance, alternating builds (best of 3 per
+# length, two alternations); "fork" = PrismML llama.cpp fork prompt_per_second on the same instance.  MTP off, real text.
+# Commands: BASE_SRC=<main src> modal run bench/prefill.py --which t4,l4 | a10 --ns 64,512,2048,8192 --mtps 0
+#           RTX 5090 (rented, CUDA 12.8, 400 W limit): prefill.run(False, True, '64,512,2048,8192', '0') via bench/vast
+#           modal run bench/wide_lab.py --which t4,l4,a10 --k 128 [--variants ...]; python bench/wide_lab.py local k=128 (5090)
+#           GPU=<card> modal run bench/consistency.py; modal run bench/quality.py --jobs lm:t4,mmlu:a10; bench/vast/run.py consistency |
+#           validate_long | spec | quality:lm; validate.validate(); modal run bench/spec_test.py --which t4 --drafts 0,3
+#
+# What changed (all wide steps, K > 8; narrow kernels untouched):
+#  1. activations of wide steps quantised with one int8 scale per 128-element group (narrow: per 32), so the four sub-blocks of a group
+#     accumulate in the mma's int32 accumulator: two FMAs per accumulator and group instead of eight.  The accumulator starts at
+#     1.5 * 2^23 - (sum of the token's group values) from prep, so the trit digits stay unsigned (no sign conversion in the decode).
+#  2. each weight byte decoded once per row across the 4 lanes of a fragment (bytes 16..25 were decoded twice or four times).
+#  3. beta/alpha gate projections on tensor cores (fp16 weights, input split hi + lo fp16, fp32 accumulation; 1e-6 vs the fp32 kernel).
+#  4. gated delta net: 4 columns per thread share their keys and queries (smem reads / 4), next chunk prefetched into registers.
+#  5. gate/up matrix forms silu(gate) * up in its epilogue (one partition: sm_80+; bit-identical to the separate prep, TR_NOGLU=1 off).
+#  6. RTX 5090 (128+ SMs): 4-warp blocks for the small matrices (B, D) fill the SMs better (slower on T4/L4/A10, so not used there).
+#
+# ================= summary =================
+# prefill tok/s at 64 / 512 / 2048 / 8192 tokens (best alternation), main -> ours (fork); peak VRAM unchanged on every card
+#   RTX 5090  4376/5130/4485/4085 -> 5401/6415/5799/5130   (+23/+25/+29/+26%)   fork 770/3014/3334/3337   VRAM 6734 -> 6734 MiB
+#   A10       1298/1235/1198/1097 -> 1581/1608/1556/1392   (+22/+30/+30/+27%)   fork 486/885/915/908      VRAM 6460 -> 6460 MiB
+#   L4        1028/1009/978/909   -> 1287/1335/1301/1182   (+25/+32/+33/+30%)   fork 366/742/779/779      VRAM 6417 -> 6417 MiB
+#   T4        489/518/505/460     -> 600/641/618/550       (+23/+24/+22/+20%)   fork 199/317/326/319      VRAM 6330 -> 6330 MiB
+#   A10G (Modal's "A10" is sometimes an A10G; tensor rate half the A10's, so the matmul gains less), one commit before item 5:
+#             1207/1286/1264/1173 -> 1347/1450/1423/1308   (+12/+13/+13/+12%)
+# TTFT at 2048 / 8192 tokens, main -> ours: 5090 457 -> 353 ms / 2005 -> 1597 ms; A10 1710 -> 1317 / 7468 -> 5886; L4 2095 -> 1574 /
+#   9017 -> 6932; T4 4056 -> 3312 / 17802 -> 14892
+# wide matmul alone (4 matrices of a layer, 128 tokens, weights from DRAM), us, main -> ours (% of the measured int8 mma.sync peak):
+#   RTX 5090 280.5 -> 205.3 (practical peak 514 TMAC/s measured with independent IMMA chains; 239 TMAC/s = 46%)
+#   A10 995 -> 759, L4 1157 -> 876 (before items 2 and 6; 64.5 / 55.9 TMAC/s = 52% / 47% of the measured 124 / 119)   T4: clock throttled to 600-800 MHz
+#   C matrix alone: A10 54.8%, 5090 57.6% of the 1024 MAC/clk/SM nominal.  Not at the 60% target: on L4/5090 IMMA issue is not overlapped
+#   with other instructions (microbenchmark: 2 FFMA + 0.5 LDS + 2 int per IMMA -> 60% of peak), and 2 FFMA per IMMA are the floor of
+#   the per-group scale scheme.
+#
+# gates (final source)
+#  consistency (narrow K<=8 0.000000, run-to-run 0.0 on all cards; wide K=9/33/64/128, 64+36+then 1s, 17+then 4s; wide vs decode matmul)
+#   RTX 5090 K=9 0.077327 12/15; K=33 0.060413; K=64 0.075010; K=128 0.075010; 64+36+1s 0.112032 39/42; 17+4s 0.116786 117/121;
+#            wide vs decode matmul <= 3.6e-07 (decode kernel on the same group-scaled activations); attention vs CPU <= 2.7e-04
+#            (with main's gdn configuration the same build gives 0.100281 15/15, 0.097489 41/42, 0.094305 117/121: fp32 rounding noise)
+#   T4 K=9 0.090108 12/15; K=33 0.066632; K=64/128 0.068011; 64+36+1s 0.079642 40/42; 17+4s 0.104305 117/121
+#   L4 K=9 0.082104 12/15; K=33 0.064704; K=64/128 0.070082; 64+36+1s 0.074342 39/42; 17+4s 0.098798 117/121
+#   A10 K=9 0.069192 14/15; K=33 0.073779; K=64/128 0.068882; 64+36+1s 0.070283 41/42; 17+4s 0.098702 120/121
+#  spec_test: match first-divergence at 200 of 200 (D=3, 3 prompts) on RTX 5090 and T4; all outputs identical to plain greedy
+#  validate (5090): greedy agreement 24 / 24
+#  validate_long (5090): wide 128-token steps 31/32, 32/32, 32/32 (1-token steps 31/32 too), mean |dlogprob| 0.0456 / 0.0486 / 0.0314
+#    (1-token steps 0.0409 / 0.0482 / 0.0274; fork ub=512 vs ub=64 0.0435 / 0.0453 / 0.0296)
+#  quality lm (WikiText-2, 10200 tokens) PPL exact: RTX 5090 ours 9.7108, fork 9.7107, fork ub=64 9.7167 (top-1 agreement 99.29%,
+#    KL mean 2.35e-4 vs fork ub=64 2.39e-4); T4 ours 9.7156, fork 9.7154, fork ub=64 9.7145
+#  quality mmlu (1000, A10G): correct ours 777, fork 778, fork ub=64 775, fork ub=16 777; same choice as the fork 999/1000,
+#    mean |dlogprob| 0.0263 (fork ub=64 0.0169, ub=16 0.0184)
+#
+# tried and dropped: B fragments of two sub-blocks per 128-bit load (more NOPs, 2.6% slower); 16 warps with 16 rows each; mma
+#   chains of 2/4 token fragments interleaved (no change); 4-warp blocks on T4/L4/A10 (12-80% slower); gdn with 16/32 lanes per
+#   column (slower); chunked (WY) gated delta net in fp32 (correct to 4e-7 but 33% slower than 4 columns per thread on the 5090).
+
+
+## prefill, RTX 5090 (final source; ours / main 12014a1 alternating, then the fork)
+GPU NVIDIA GeForce RTX 5090 tokens 8192
+[NVIDIA GeForce RTX 5090] ours mtp=0 ctx=8256 peak_vram_mib=6734: {"64": {"tps": 5400.5, "ttft_ms": 11.9, "first": 11}, "512": {"tps": 6414.7, "ttft_ms": 79.8, "first": 406}, "2048": {"tps": 5798.9, "ttft_ms": 353.2, "first": 466}, "8192": {"tps": 5130.0, "ttft_ms": 1596.9, "first": 866}}
+[NVIDIA GeForce RTX 5090] base mtp=0 ctx=8256 peak_vram_mib=6734: {"64": {"tps": 4376.5, "ttft_ms": 14.6, "first": 11}, "512": {"tps": 5130.0, "ttft_ms": 99.8, "first": 406}, "2048": {"tps": 4484.7, "ttft_ms": 456.7, "first": 466}, "8192": {"tps": 4085.3, "ttft_ms": 2005.3, "first": 866}}
+[NVIDIA GeForce RTX 5090] ours mtp=0 ctx=8256 peak_vram_mib=6734: {"64": {"tps": 5362.8, "ttft_ms": 11.9, "first": 11}, "512": {"tps": 6390.9, "ttft_ms": 80.1, "first": 406}, "2048": {"tps": 5756.1, "ttft_ms": 355.8, "first": 466}, "8192": {"tps": 5097.6, "ttft_ms": 1607.0, "first": 866}}
+[NVIDIA GeForce RTX 5090] base mtp=0 ctx=8256 peak_vram_mib=6734: {"64": {"tps": 4360.2, "ttft_ms": 14.7, "first": 11}, "512": {"tps": 5108.2, "ttft_ms": 100.2, "first": 406}, "2048": {"tps": 4456.8, "ttft_ms": 459.5, "first": 466}, "8192": {"tps": 4060.4, "ttft_ms": 2017.5, "first": 866}}
+[NVIDIA GeForce RTX 5090] fork mtp=0: {"64": {"tps": 770.2491274521602, "first": 11}, "512": {"tps": 3014.158302181144, "first": 406}, "2048": {"tps": 3334.293896516412, "first": 466}, "8192": {"tps": 3337.329818381957, "first": 866}}
+
+## prefill, T4 + L4 (Modal, final source)
+GPU Tesla T4 tokens 8192
+GPU NVIDIA L4 tokens 8192
+[NVIDIA L4] ours mtp=0 ctx=8256 peak_vram_mib=6417: {"64": {"tps": 1118.8, "ttft_ms": 57.2, "first": 11}, "512": {"tps": 1335.3, "ttft_ms": 383.4, "first": 406}, "2048": {"tps": 1301.2, "ttft_ms": 1573.9, "first": 466}, "8192": {"tps": 1181.8, "ttft_ms": 6931.6, "first": 866}}
+[Tesla T4] ours mtp=0 ctx=8256 peak_vram_mib=6330: {"64": {"tps": 600.2, "ttft_ms": 106.6, "first": 11}, "512": {"tps": 640.9, "ttft_ms": 798.8, "first": 406}, "2048": {"tps": 618.4, "ttft_ms": 3312.0, "first": 466}, "8192": {"tps": 550.1, "ttft_ms": 14892.4, "first": 866}}
+[NVIDIA L4] base mtp=0 ctx=8256 peak_vram_mib=6417: {"64": {"tps": 1028.1, "ttft_ms": 62.3, "first": 11}, "512": {"tps": 1009.0, "ttft_ms": 507.4, "first": 406}, "2048": {"tps": 977.7, "ttft_ms": 2094.6, "first": 466}, "8192": {"tps": 908.6, "ttft_ms": 9016.5, "first": 866}}
+[NVIDIA L4] ours mtp=0 ctx=8256 peak_vram_mib=6417: {"64": {"tps": 1287.2, "ttft_ms": 49.7, "first": 11}, "512": {"tps": 1285.0, "ttft_ms": 398.4, "first": 406}, "2048": {"tps": 1238.3, "ttft_ms": 1653.8, "first": 466}, "8192": {"tps": 1128.1, "ttft_ms": 7261.7, "first": 866}}
+[Tesla T4] base mtp=0 ctx=8256 peak_vram_mib=6330: {"64": {"tps": 488.6, "ttft_ms": 131.0, "first": 11}, "512": {"tps": 518.0, "ttft_ms": 988.4, "first": 406}, "2048": {"tps": 505.0, "ttft_ms": 4055.8, "first": 466}, "8192": {"tps": 460.2, "ttft_ms": 17801.8, "first": 866}}
+[NVIDIA L4] base mtp=0 ctx=8256 peak_vram_mib=6417: {"64": {"tps": 963.1, "ttft_ms": 66.5, "first": 11}, "512": {"tps": 984.9, "ttft_ms": 519.8, "first": 406}, "2048": {"tps": 953.3, "ttft_ms": 2148.3, "first": 466}, "8192": {"tps": 899.0, "ttft_ms": 9112.2, "first": 866}}
+[Tesla T4] ours mtp=0 ctx=8256 peak_vram_mib=6330: {"64": {"tps": 570.7, "ttft_ms": 112.1, "first": 11}, "512": {"tps": 619.7, "ttft_ms": 826.2, "first": 406}, "2048": {"tps": 602.0, "ttft_ms": 3401.7, "first": 466}, "8192": {"tps": 539.9, "ttft_ms": 15174.3, "first": 866}}
+[NVIDIA L4] fork mtp=0: {"64": {"tps": 365.81671439431614, "first": 11}, "512": {"tps": 741.5528870594676, "first": 406}, "2048": {"tps": 779.107739035428, "first": 466}, "8192": {"tps": 778.8142742814268, "first": 866}}
+[Tesla T4] base mtp=0 ctx=8256 peak_vram_mib=6330: {"64": {"tps": 471.3, "ttft_ms": 135.8, "first": 11}, "512": {"tps": 513.0, "ttft_ms": 998.0, "first": 406}, "2048": {"tps": 500.4, "ttft_ms": 4092.7, "first": 466}, "8192": {"tps": 456.2, "ttft_ms": 17957.0, "first": 866}}
+[Tesla T4] fork mtp=0: {"64": {"tps": 199.07120839333982, "first": 11}, "512": {"tps": 316.5954120872666, "first": 406}, "2048": {"tps": 325.7847148429298, "first": 466}, "8192": {"tps": 318.87551538955825, "first": 866}}
+
+## prefill, A10 (Modal, final source)
+GPU NVIDIA A10 tokens 8192
+[NVIDIA A10] ours mtp=0 ctx=8256 peak_vram_mib=6460: {"64": {"tps": 1415.3, "ttft_ms": 45.2, "first": 11}, "512": {"tps": 1608.0, "ttft_ms": 318.4, "first": 406}, "2048": {"tps": 1555.5, "ttft_ms": 1316.6, "first": 466}, "8192": {"tps": 1391.7, "ttft_ms": 5886.2, "first": 866}}
+[NVIDIA A10] base mtp=0 ctx=8256 peak_vram_mib=6460: {"64": {"tps": 1298.3, "ttft_ms": 49.3, "first": 11}, "512": {"tps": 1234.9, "ttft_ms": 414.6, "first": 406}, "2048": {"tps": 1197.8, "ttft_ms": 1709.8, "first": 466}, "8192": {"tps": 1097.0, "ttft_ms": 7467.7, "first": 866}}
+[NVIDIA A10] ours mtp=0 ctx=8256 peak_vram_mib=6460: {"64": {"tps": 1581.3, "ttft_ms": 40.5, "first": 11}, "512": {"tps": 1572.7, "ttft_ms": 325.5, "first": 406}, "2048": {"tps": 1523.5, "ttft_ms": 1344.2, "first": 466}, "8192": {"tps": 1373.7, "ttft_ms": 5963.4, "first": 866}}
+[NVIDIA A10] base mtp=0 ctx=8256 peak_vram_mib=6460: {"64": {"tps": 1274.6, "ttft_ms": 50.2, "first": 11}, "512": {"tps": 1211.3, "ttft_ms": 422.7, "first": 406}, "2048": {"tps": 1175.0, "ttft_ms": 1742.9, "first": 466}, "8192": {"tps": 1080.3, "ttft_ms": 7583.3, "first": 866}}
+[NVIDIA A10] fork mtp=0: {"64": {"tps": 485.9234063230783, "first": 11}, "512": {"tps": 885.0261186418998, "first": 406}, "2048": {"tps": 914.5543646303244, "first": 466}, "8192": {"tps": 908.0902281643209, "first": 866}}
+
+## prefill, A10G / L4 / T4 (Modal, one commit before the fused SwiGLU epilogue; no fork)
+GPU NVIDIA A10G tokens 8192
+GPU NVIDIA L4 tokens 8192
+GPU Tesla T4 tokens 8192
+[NVIDIA A10G] ours mtp=0 ctx=8256 peak_vram_mib=6481: {"64": {"tps": 1343.3, "ttft_ms": 47.6, "first": 11}, "512": {"tps": 1449.7, "ttft_ms": 353.2, "first": 406}, "2048": {"tps": 1423.1, "ttft_ms": 1439.1, "first": 466}, "8192": {"tps": 1307.8, "ttft_ms": 6264.0, "first": 866}}
+[NVIDIA L4] ours mtp=0 ctx=8256 peak_vram_mib=6417: {"64": {"tps": 1194.9, "ttft_ms": 53.6, "first": 11}, "512": {"tps": 1308.7, "ttft_ms": 391.2, "first": 406}, "2048": {"tps": 1274.2, "ttft_ms": 1607.3, "first": 466}, "8192": {"tps": 1153.7, "ttft_ms": 7100.5, "first": 866}}
+[NVIDIA A10G] base mtp=0 ctx=8256 peak_vram_mib=6481: {"64": {"tps": 1206.7, "ttft_ms": 53.0, "first": 11}, "512": {"tps": 1285.8, "ttft_ms": 398.2, "first": 406}, "2048": {"tps": 1264.1, "ttft_ms": 1620.2, "first": 466}, "8192": {"tps": 1172.6, "ttft_ms": 6986.2, "first": 866}}
+[Tesla T4] ours mtp=0 ctx=8256 peak_vram_mib=6330: {"64": {"tps": 612.3, "ttft_ms": 104.5, "first": 11}, "512": {"tps": 658.3, "ttft_ms": 777.8, "first": 406}, "2048": {"tps": 639.6, "ttft_ms": 3202.1, "first": 466}, "8192": {"tps": 566.1, "ttft_ms": 14471.3, "first": 866}}
+[NVIDIA L4] base mtp=0 ctx=8256 peak_vram_mib=6417: {"64": {"tps": 1028.2, "ttft_ms": 62.2, "first": 11}, "512": {"tps": 998.2, "ttft_ms": 512.9, "first": 406}, "2048": {"tps": 966.5, "ttft_ms": 2119.0, "first": 466}, "8192": {"tps": 915.2, "ttft_ms": 8950.7, "first": 866}}
+[NVIDIA A10G] ours mtp=0 ctx=8256 peak_vram_mib=6481: {"64": {"tps": 1346.6, "ttft_ms": 47.5, "first": 11}, "512": {"tps": 1450.4, "ttft_ms": 353.0, "first": 406}, "2048": {"tps": 1423.2, "ttft_ms": 1439.0, "first": 466}, "8192": {"tps": 1307.7, "ttft_ms": 6264.4, "first": 866}}
+[NVIDIA L4] ours mtp=0 ctx=8256 peak_vram_mib=6417: {"64": {"tps": 1333.4, "ttft_ms": 48.0, "first": 11}, "512": {"tps": 1321.0, "ttft_ms": 387.6, "first": 406}, "2048": {"tps": 1270.3, "ttft_ms": 1612.2, "first": 466}, "8192": {"tps": 1165.4, "ttft_ms": 7029.2, "first": 866}}
+[NVIDIA A10G] base mtp=0 ctx=8256 peak_vram_mib=6481: {"64": {"tps": 1205.7, "ttft_ms": 53.1, "first": 11}, "512": {"tps": 1285.7, "ttft_ms": 398.2, "first": 406}, "2048": {"tps": 1264.2, "ttft_ms": 1620.1, "first": 466}, "8192": {"tps": 1172.5, "ttft_ms": 6986.7, "first": 866}}
+[Tesla T4] base mtp=0 ctx=8256 peak_vram_mib=6330: {"64": {"tps": 475.6, "ttft_ms": 134.6, "first": 11}, "512": {"tps": 515.6, "ttft_ms": 993.1, "first": 406}, "2048": {"tps": 501.0, "ttft_ms": 4087.5, "first": 466}, "8192": {"tps": 455.7, "ttft_ms": 17977.3, "first": 866}}
+[NVIDIA L4] base mtp=0 ctx=8256 peak_vram_mib=6417: {"64": {"tps": 1045.2, "ttft_ms": 61.2, "first": 11}, "512": {"tps": 1020.7, "ttft_ms": 501.6, "first": 406}, "2048": {"tps": 988.0, "ttft_ms": 2072.9, "first": 466}, "8192": {"tps": 916.3, "ttft_ms": 8940.4, "first": 866}}
+[Tesla T4] ours mtp=0 ctx=8256 peak_vram_mib=6330: {"64": {"tps": 599.7, "ttft_ms": 106.7, "first": 11}, "512": {"tps": 636.6, "ttft_ms": 804.3, "first": 406}, "2048": {"tps": 620.4, "ttft_ms": 3301.3, "first": 466}, "8192": {"tps": 553.8, "ttft_ms": 14791.2, "first": 866}}
+[Tesla T4] base mtp=0 ctx=8256 peak_vram_mib=6330: {"64": {"tps": 469.8, "ttft_ms": 136.2, "first": 11}, "512": {"tps": 507.4, "ttft_ms": 1009.1, "first": 406}, "2048": {"tps": 498.4, "ttft_ms": 4109.2, "first": 466}, "8192": {"tps": 452.8, "ttft_ms": 18093.5, "first": 866}}
+
+## wide matmul lab, 4 matrices of a layer, 128 tokens (Modal; base = main's kernel on the same instance)
+[NVIDIA A10] ours: LAB C 34816x5120   K=128 nw=8 parts=1     337.5 us   67.61 TMAC/s   54.1% of int8 peak  err 1.9e-07
+[NVIDIA A10] ours: LAB layer total 759.8 us  64.47 TMAC/s
+[NVIDIA A10] base: LAB C 34816x5120   K=128 nw=8 parts=1     441.3 us   51.70 TMAC/s   41.4% of int8 peak  err 6.6e-07
+[NVIDIA A10] base: LAB layer total 995.6 us  49.20 TMAC/s
+[NVIDIA A10] ours: LAB C 34816x5120   K=128 nw=8 parts=1     337.4 us   67.62 TMAC/s   54.1% of int8 peak  err -1.0e+00
+[NVIDIA A10] ours: LAB layer total 759.4 us  64.51 TMAC/s
+[NVIDIA A10] base: LAB C 34816x5120   K=128 nw=8 parts=1     441.3 us   51.70 TMAC/s   41.4% of int8 peak  err -1.0e+00
+[NVIDIA A10] base: LAB layer total 994.3 us  49.27 TMAC/s
+[Tesla T4] ours: LAB C 34816x5120   K=128 nw=7 parts=1    1709.7 us   13.35 TMAC/s   20.5% of int8 peak  err 1.9e-07
+[Tesla T4] ours: LAB layer total 3798.9 us  12.90 TMAC/s
+[Tesla T4] base: LAB C 34816x5120   K=128 nw=7 parts=1    1977.9 us   11.54 TMAC/s   17.7% of int8 peak  err 6.6e-07
+[Tesla T4] base: LAB layer total 4020.4 us  12.19 TMAC/s
+[Tesla T4] ours: LAB C 34816x5120   K=128 nw=7 parts=1    1652.8 us   13.81 TMAC/s   21.2% of int8 peak  err -1.0e+00
+[Tesla T4] ours: LAB layer total 3602.1 us  13.60 TMAC/s
+[Tesla T4] base: LAB C 34816x5120   K=128 nw=7 parts=1    2593.4 us    8.80 TMAC/s   13.5% of int8 peak  err -1.0e+00
+[Tesla T4] base: LAB layer total 5311.4 us  9.22 TMAC/s
+[NVIDIA L4] ours: LAB C 34816x5120   K=128 nw=7 parts=1     408.4 us   55.87 TMAC/s   46.1% of int8 peak  err 1.9e-07
+[NVIDIA L4] ours: LAB layer total 875.5 us  55.96 TMAC/s
+[NVIDIA L4] base: LAB C 34816x5120   K=128 nw=7 parts=1     541.2 us   42.16 TMAC/s   34.8% of int8 peak  err 6.6e-07
+[NVIDIA L4] base: LAB layer total 1155.9 us  42.38 TMAC/s
+[NVIDIA L4] ours: LAB C 34816x5120   K=128 nw=7 parts=1     410.0 us   55.66 TMAC/s   45.9% of int8 peak  err -1.0e+00
+[NVIDIA L4] ours: LAB layer total 877.4 us  55.84 TMAC/s
+[NVIDIA L4] base: LAB C 34816x5120   K=128 nw=7 parts=1     543.0 us   42.02 TMAC/s   34.7% of int8 peak  err -1.0e+00
+[NVIDIA L4] base: LAB layer total 1159.8 us  42.24 TMAC/s
+
+## wide matmul lab, final kernel vs forced 8-warp blocks (Modal)
+[NVIDIA A10] ours: LAB layer total 868.2 us  56.42 TMAC/s
+[NVIDIA A10] nw8: LAB layer total 772.8 us  63.39 TMAC/s
+[NVIDIA A10] ours: LAB layer total 868.1 us  56.43 TMAC/s
+[NVIDIA A10] nw8: LAB layer total 772.5 us  63.42 TMAC/s
+[Tesla T4] ours: LAB layer total 5455.2 us  8.98 TMAC/s
+[Tesla T4] nw8: LAB layer total 3087.8 us  15.87 TMAC/s
+[Tesla T4] ours: LAB layer total 4838.2 us  10.13 TMAC/s
+[Tesla T4] nw8: LAB layer total 4232.8 us  11.57 TMAC/s
+[NVIDIA L4] ours: LAB layer total 1008.0 us  48.60 TMAC/s
+[NVIDIA L4] nw8: LAB layer total 865.8 us  56.58 TMAC/s
+[NVIDIA L4] ours: LAB layer total 1009.5 us  48.53 TMAC/s
+[NVIDIA L4] nw8: LAB layer total 865.4 us  56.61 TMAC/s
+
+## gdn / gate kernels alone, 128 tokens (Modal; CPT = columns per thread)
+[NVIDIA A10] [-DGDN_CPT=1] GDN K=128: 145.3 us  checksum 6.922861e+01 | GATE K=128: 49.7 us  checksum 8.403753e+03 | GATE_MMA K=128: 25.1 us  max diff / max 1.36e-06 |
+[Tesla T4] [-DGDN_CPT=1] GDN K=128: 1074.2 us  checksum 6.922861e+01 | GATE K=128: 181.6 us  checksum 8.403753e+03 | GATE_MMA K=128: 179.9 us  max diff / max 1.36e-06 |
+[NVIDIA L4] [-DGDN_CPT=1] GDN K=128: 141.3 us  checksum 6.922861e+01 | GATE K=128: 42.9 us  checksum 8.403753e+03 | GATE_MMA K=128: 28.5 us  max diff / max 1.36e-06 |
+[NVIDIA A10] [-DGDN_CPT=2 -DGDN_NTH=128] GDN K=128: 172.2 us  checksum 6.922861e+01 | GATE K=128: 49.8 us  checksum 8.403753e+03 | GATE_MMA K=128: 25.1 us  max diff / max 1.36e-06 |
+[Tesla T4] [-DGDN_CPT=2 -DGDN_NTH=128] GDN K=128: 888.3 us  checksum 6.922861e+01 | GATE K=128: 170.1 us  checksum 8.403753e+03 | GATE_MMA K=128: 165.7 us  max diff / max 1.36e-06 |
+[NVIDIA A10] [-DGDN_CPT=4 -DGDN_NTH=128] GDN K=128: 135.0 us  checksum 6.922861e+01 | GATE K=128: 49.9 us  checksum 8.403753e+03 | GATE_MMA K=128: 25.0 us  max diff / max 1.36e-06 |
+[NVIDIA L4] [-DGDN_CPT=2 -DGDN_NTH=128] GDN K=128: 124.9 us  checksum 6.922861e+01 | GATE K=128: 42.8 us  checksum 8.403753e+03 | GATE_MMA K=128: 28.4 us  max diff / max 1.36e-06 |
+[NVIDIA A10] [-DGDN_CPT=1] GDN K=128: 145.6 us  checksum 6.922861e+01 | GATE K=128: 49.8 us  checksum 8.403753e+03 | GATE_MMA K=128: 25.4 us  max diff / max 1.36e-06 |
+[Tesla T4] [-DGDN_CPT=4 -DGDN_NTH=128] GDN K=128: 765.6 us  checksum 6.922861e+01 | GATE K=128: 157.8 us  checksum 8.403753e+03 | GATE_MMA K=128: 151.0 us  max diff / max 1.36e-06 |
+[NVIDIA L4] [-DGDN_CPT=4 -DGDN_NTH=128] GDN K=128: 103.6 us  checksum 6.922861e+01 | GATE K=128: 42.7 us  checksum 8.403753e+03 | GATE_MMA K=128: 28.4 us  max diff / max 1.36e-06 |
+[NVIDIA A10] [-DGDN_CPT=2 -DGDN_NTH=128] GDN K=128: 171.4 us  checksum 6.922861e+01 | GATE K=128: 49.7 us  checksum 8.403753e+03 | GATE_MMA K=128: 25.2 us  max diff / max 1.36e-06 |
+[Tesla T4] [-DGDN_CPT=1] GDN K=128: 879.8 us  checksum 6.922861e+01 | GATE K=128: 158.0 us  checksum 8.403753e+03 | GATE_MMA K=128: 153.0 us  max diff / max 1.36e-06 |
+[NVIDIA A10] [-DGDN_CPT=4 -DGDN_NTH=128] GDN K=128: 134.0 us  checksum 6.922861e+01 | GATE K=128: 49.6 us  checksum 8.403753e+03 | GATE_MMA K=128: 25.4 us  max diff / max 1.36e-06 |
+[NVIDIA L4] [-DGDN_CPT=1] GDN K=128: 141.2 us  checksum 6.922861e+01 | GATE K=128: 42.8 us  checksum 8.403753e+03 | GATE_MMA K=128: 28.5 us  max diff / max 1.36e-06 |
+[Tesla T4] [-DGDN_CPT=2 -DGDN_NTH=128] GDN K=128: 932.0 us  checksum 6.922861e+01 | GATE K=128: 181.6 us  checksum 8.403753e+03 | GATE_MMA K=128: 180.3 us  max diff / max 1.36e-06 |
+[NVIDIA L4] [-DGDN_CPT=2 -DGDN_NTH=128] GDN K=128: 123.6 us  checksum 6.922861e+01 | GATE K=128: 42.5 us  checksum 8.403753e+03 | GATE_MMA K=128: 28.3 us  max diff / max 1.36e-06 |
+[Tesla T4] [-DGDN_CPT=4 -DGDN_NTH=128] GDN K=128: 735.8 us  checksum 6.922861e+01 | GATE K=128: 152.8 us  checksum 8.403753e+03 | GATE_MMA K=128: 146.6 us  max diff / max 1.36e-06 |
+[NVIDIA L4] [-DGDN_CPT=4 -DGDN_NTH=128] GDN K=128: 103.5 us  checksum 6.922861e+01 | GATE K=128: 42.7 us  checksum 8.403753e+03 | GATE_MMA K=128: 28.4 us  max diff / max 1.36e-06 |
+[modal-client] 2026-12-02T15:48:43-0500 Timed out waiting for final app logs.
+
+## consistency T4
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.7e-07', '1.7e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.4e-07'], 'B': ['8.5e-08', '1.1e-07', '1.1e-07', '1.1e-07', '1.1e-07', '1.1e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['2.3e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.0e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.8e-07', '1.7e-07', '1.7e-07', '1.9e-07', '1.9e-07', '1.9e-07'], 'B': ['8.9e-08', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '1.4e-07'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['3.2e-07', '3.4e-07', '3.0e-07', '2.8e-07', '2.8e-07', '2.8e-07']}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.090108 same argmax 12/15
+K=33: positions 4 max|logit diff| 0.066632 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.068011 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.068011 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.079642 same argmax 40/42
+17+then 4s: positions 121 max|logit diff| 0.104305 same argmax 117/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+## consistency L4
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.4e-07', '1.4e-07', '1.5e-07', '1.5e-07', '1.5e-07', '1.9e-07'], 'B': ['1.7e-07', '1.4e-07', '1.4e-07', '8.4e-08', '1.3e-07', '1.3e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['1.2e-07', '1.3e-07', '1.3e-07', '1.7e-07', '1.7e-07', '2.4e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['2.3e-07', '2.4e-07', '2.4e-07', '2.9e-07', '2.9e-07', '2.9e-07'], 'B': ['6.5e-08', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '9.3e-08'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['1.6e-07', '2.5e-07', '2.3e-07', '2.1e-07', '2.1e-07', '1.7e-07']}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.082104 same argmax 12/15
+K=33: positions 4 max|logit diff| 0.064704 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.070082 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.070082 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.074342 same argmax 39/42
+17+then 4s: positions 121 max|logit diff| 0.098798 same argmax 117/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+## consistency A10
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.7e-07', '1.7e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.4e-07'], 'B': ['1.3e-07', '1.4e-07', '1.4e-07', '1.7e-07', '1.7e-07', '1.7e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['1.5e-07', '1.5e-07', '1.5e-07', '1.7e-07', '1.7e-07', '1.6e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['2.5e-07', '2.4e-07', '2.4e-07', '2.9e-07', '2.9e-07', '2.9e-07'], 'B': ['1.2e-07', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '9.3e-08'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['2.1e-07', '1.7e-07', '1.5e-07', '1.4e-07', '1.4e-07', '1.7e-07']}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.069192 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.073779 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.068882 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.068882 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.070283 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.098702 same argmax 120/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+## spec_test T4
+[orig] D=0: decode-only 37.67 tok/s (runs 37.67); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 68.17 tok/s (runs 68.17); tokens 600; rounds 214, drafts/round 2.82, accept rate 0.641, tokens/round 2.808; P(>=k accepted) 0.808 0.570 0.430; all outputs identical to plain greedy
+
+## quality (T4 lm, A10 mmlu)
+LM {"gpu": "Tesla T4", "tokens": 10200, "ppl_exact": {"fork": 9.7154, "fork64": 9.7145, "ours": 9.715560940167803}, "ppl_clamped": {"fork": 9.71143801223593, "fork64": 9.710589367274675, "ours": 9.71162192836482}, "ours_vs_fork": {"nll_diff": 1.8937914979224147e-05, "nll_diff_se": 0.0002943397694888494, "kl_mean": 0.0002561028367196831, "kl_median": 9.122789145681178e-05, "kl_p99": 0.0019165349137670747, "kl_max": 0.1805970631694932, "top1_agree": 0.9941176470588236, "kl_mean_without_max": 0.00023842061686158195}, "fork64_vs_fork": {"nll_diff": -8.738994598388674e-05, "nll_diff_se": 0.0003417343664037066, "kl_mean": 0.00022726184440375477, "kl_median": 9.232912828898114e-05, "kl_p99": 0.0018058502146544085, "kl_max": 0.04760589008891209, "top1_agree": 0.9948039215686274, "kl_mean_without_max": 0.00022261642541713758}}
+MMLU {"gpu": "NVIDIA A10G", "n": 1000, "prompt_tokens_mean": 126.545, "prompt_tokens_max": 977, "correct": {"fork": 778, "fork64": 775, "fork16": 777, "ours": 777}, "ours_vs_fork": {"same_choice": 999, "fork_only_correct": 1, "arm_only_correct": 0, "mean_abs_dlogprob": 0.026325447173939098, "by_prompt_len_n_mean_median": {"1-64": [158, 0.027415208007485124, 0.018389951611415434], "65-128": [565, 0.02582950545948784, 0.018568068179801056], "129-9999": [277, 0.02671542860702462, 0.018426803352810384]}}, "fork64_vs_fork": {"same_choice": 997, "fork_only_correct": 3, "arm_only_correct": 0, "mean_abs_dlogprob": 0.016949601100597646, "by_prompt_len_n_mean_median": {"1-64": [158, 0.0, 0.0], "65-128": [565, 0.019229810048730228, 0.011595010757446289], "129-9999": [277, 0.021966636906372086, 0.015276670455932617]}}, "fork16_vs_fork": {"same_choice": 999, "fork_only_correct": 1, "arm_only_correct": 0, "mean_abs_dlogprob": 0.01841227061781683, "by_prompt_len_n_mean_median": {"1-64": [158, 0.011276084725885753, 0.0020127296447753906], "65-128": [565, 0.018360095818561042, 0.011557221412658691], "129-9999": [277, 0.022589151962598895, 0.01583576202392578]}}}
+
+## quality lm RTX 5090
+LM {"gpu": "NVIDIA GeForce RTX 5090", "tokens": 10200, "ppl_exact": {"fork": 9.7107, "fork64": 9.7167, "ours": 9.710818689061306}, "ppl_clamped": {"fork": 9.706757452020947, "fork64": 9.712780642838634, "ours": 9.706872791904749}, "ours_vs_fork": {"nll_diff": 1.1882361243752917e-05, "nll_diff_se": 0.0003353548560284716, "kl_mean": 0.00023451569594873966, "kl_median": 9.3886753423728e-05, "kl_p99": 0.001953365943467937, "kl_max": 0.07769999984999186, "top1_agree": 0.9929411764705882, "kl_mean_without_max": 0.00022692029599246524}, "fork64_vs_fork": {"nll_diff": 0.0006203227884629193, "nll_diff_se": 0.0003571636576950296, "kl_mean": 0.0002387957548378798, "kl_median": 9.03842523979143e-05, "kl_p99": 0.0019615005957751654, "kl_max": 0.09510668470505121, "top1_agree": 0.9940196078431373, "kl_mean_without_max": 0.0002294940694814514}}
