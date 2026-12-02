@@ -2223,8 +2223,8 @@ struct Mtp {
 };
 
 static bool g_prof = getenv("TR_PROF") != nullptr;
-// narrow steps of TR_MMA..8 tokens use the tensor-core kernel (TR_MMA=0: the dp4a kernels only).  Default 2, but 5 on sm_75: there the
-// mma is emulated by four m8n8k16 and shared memory is slower, so dp4a is faster up to 4 tokens.  TR_MMA_RT: rows per thread
+// narrow steps of TR_MMA..8 tokens use the tensor-core kernel (TR_MMA=0: the dp4a kernels only).  Default chosen at load from whole-step
+// times against matvec's vector-load dp4a kernel (see load()).  TR_MMA_RT: rows per thread
 static int g_mma_min = getenv("TR_MMA") ? atoi(getenv("TR_MMA")) : -1;                // -1: chosen by the engine for the device
 static const int g_mma_rt = getenv("TR_MMA_RT") ? atoi(getenv("TR_MMA_RT")) : 1;
 static bool mma_ok(int K) { return g_mma_min > 0 && K >= g_mma_min && K <= 8; }
@@ -2342,7 +2342,9 @@ struct Engine {
         f.open(path);
         ctx = ctx_;
         { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc = pr.major * 10 + pr.minor; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); pf_cap = (size_t) pr.l2CacheSize / 3; pf_on = pr.l2CacheSize >= (64 << 20);
-          if (g_mma_min < 0) g_mma_min = pr.major * 10 + pr.minor < 80 ? 5 : 2;
+          // narrow steps of 2..4 tokens: the vector-load dp4a kernel is faster than the tensor-core one up to sm_89 (whole steps,
+          // T4 / A10 / L4); 5..8 tokens use the tensor-core kernel (its K = 1 partitions also give every row's logits)
+          if (g_mma_min < 0) g_mma_min = pr.major < 9 ? 5 : 2;
           // tensor-core narrow steps: activation window (groups) that leaves room for 2 blocks per SM (the register limit)
           mma_wg = std::max(4, std::min(24, (int) ((pr.sharedMemPerMultiprocessor / 2 - 8192 * (g_mma_rt == 2 ? 2 : 1) - 1024) / (MMA_GB * 16)))); }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
@@ -3079,9 +3081,10 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     // expected tokens per time, with the acceptance probability of each draft position (given the previous ones were accepted) tracked
     // as a running average
     static const bool adapt = getenv("TR_SPEC_FIXED") == nullptr;
-    // where small steps use dp4a and wider ones the tensor-core kernel (sm_75), the cost jumps at the switch, which the linear model
-    // below does not see; wider steps do not pay there, so adaptive drafting stays below the switch
-    if (adapt && g_mma_min > 2 && D > g_mma_min - 2) D = g_mma_min - 2;
+    // sm_75 (emulated tensor cores): where small steps use dp4a and wider ones the tensor-core kernel, the cost jumps at the switch,
+    // which the linear model below does not see; wider steps do not pay there, so adaptive drafting stays below the switch.  From
+    // sm_80 the step time keeps growing by about the same amount per token across the switch, and wider drafts pay.
+    if (adapt && e->cc < 80 && g_mma_min > 2 && D > g_mma_min - 2) D = g_mma_min - 2;
     double alpha[KREC] = { 0.8, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7 }, t_row = 1e9, t_hi = 1e9, t_lo = 1e9;
     int calib = adapt && D > 1 ? 7 : 0;                         // calibration rounds 7, 6, 5: D drafts; 4 .. 1: one draft
     while (D > 0 && e->nv_draft > 0 && !done && out_n < max_new) {
