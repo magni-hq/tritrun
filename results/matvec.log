@@ -1,0 +1,49 @@
+# perf/matvec: narrow matmul (steps of 1..8 tokens), main c4712a9 vs this branch; every comparison on one machine/container per card.
+# RTX 5090 (rented machine, 400 W cap, CUDA 12.8); T4 / A10 / L4 (Modal, CUDA 12.4).
+
+## decode-only tok/s: greedy generation, paired.py's 4 prompts x 200 new tokens, builds alternated, median of 3 rounds
+## (rented machine: PYTHONPATH=bench/vast:bench python bench/mvm_steps.py --decode base=base: cur=src:   with /src_base = main's src
+##  Modal: BASE_SRC=<main's src dir> modal run bench/mvm_steps.py --which t4 --variants "base=base:;cur=src:" --decode)
+card       plain main   plain branch        MTP D=3 main   MTP D=3 branch      plain, % of read ceiling (BW / 5.96 GB per token)
+RTX 5090   183.63       193.52  (+5.4%)     334.03         350.03  (+4.8%)     68.1% of 284 tok/s at 1694 GB/s (main 64.6%)
+A10        66.08        68.24   (+3.3%)     111.81         122.54  (+9.6%)     78% of 88 tok/s at 525 GB/s (main 75%)
+T4         34.82        36.80   (+5.7%)     57.31          61.38   (+7.1%)     80% of 46.1 tok/s at 275 GB/s, 83% at 264 GB/s (main 76% / 79%)
+L4         38.65        39.38   (+1.9%)     73.72          75.17   (+2.0%)     90% of 43.6 tok/s at 260 GB/s (main 89%)
+RTX 5090, second run of the committed tool: plain 183.46 -> 193.44, D=3 333.27 -> 349.51.
+
+## decode step time, ms (tr_step_split, CUDA graphs, median of 40 steps x 3 rounds; bench/mvm_steps.py without --decode)
+card       K=1 main -> branch        K=2 main -> branch        K=4 main -> branch        K=8 main -> branch
+RTX 5090   5.569 -> 5.345 (-4.0%)    5.80 -> 5.54 (-4.5%)      7.02 -> 6.55 (-6.7%)
+A10        15.09 -> 14.73 (-2.4%)    16.58 -> 15.41 (-7.1%)    20.09 -> 18.09 (-10%)     34.02 -> 25.79 (-24%)
+T4         27.92 -> 26.97 (-3.4%)    31.42 -> 28.59 (-9.0%)    37.42 -> 34.54 (-7.7%)    60.65 -> 51.37 (-15%)
+L4         25.89 -> 25.70 (-0.7%)    27.47 -> 26.35 (-4.1%)    30.34 -> 28.96 (-4.6%)    44.52 -> 35.18 (-21%)
+(T4 row before the last change; 8 blocks per SM for K=1 on sm_75 gave a further 27.08 -> 26.73 ms in another container)
+
+## where the K=1 step goes, in situ (whole steps; builds with -DMVM_ABL=1: matmuls skipped, -DMVM_ABL=2: loads-only kernel of the same
+## structure; same container per row), ms
+card       step     no matmul   matmul = step - no matmul   loads-only matmul   ideal = 5.65 GB / read BW   matmul vs ideal
+RTX 5090   5.345    1.612       3.73                        3.73 (*)            3.31                        89%
+A10        14.74    2.40        12.34                       11.77               10.84                       88%
+T4         26.84    4.71        22.13                       20.87               20.6                        93%
+L4         25.64    2.59        23.05                       22.46               21.7                        94%
+(*) loads-only measured at the previous partition count.  What separates the loads-only kernel from the ideal is per-launch ramp and
+tail (one kernel per matrix, ~1.6 us per matmul launch on the 5090): only overlap across launches (PDL on sm_90+) or fusion removes it.
+Kernel labs cycling copies of one matrix (bench/mvm_lab.cu) overstate gains on large-L2 cards: decide on whole steps.
+
+## gates
+consistency (RTX 5090, T4, A10, L4): K=1 run-to-run max diff 0.0; K=2 / K=4 / K=8 max|logit diff| 0.000000, same argmax 140/140, 140/140, 17/17
+  wide steps, max|logit diff| K=9 / 33 / 64 / 128:  5090 0.085 / 0.058 / 0.077 / 0.070   T4 0.074 / 0.056 / 0.076 / 0.060
+                                                    A10  0.079 / 0.059 / 0.060 / 0.074   L4 0.074 / 0.066 / 0.078 / 0.069
+spec_test (RTX 5090, T4, A10, L4): match first-divergence at 200 of 200 for every prompt and D = 1, 2, 3
+  decode-only D=0 / D=3 tok/s: 5090 191.27 / 364.13, T4 37.04 / 67.47, A10 68.31 / 128.84, L4 39.03 / 79.58
+validate (fork agreement): RTX 5090 greedy 24/24, mean |dlogprob| 0.029; T4 greedy 24/24, mean |dlogprob| 0.031
+quality lm (WikiText-2, 10,200 tokens), perplexity ours / fork / fork at -ub 64:
+  RTX 5090  9.7149 / 9.7107 / 9.7167   (main 9.7173)   mean KL vs fork 0.00021 (fork64 0.00024), top-1 agreement 99.47% (fork64 99.40%)
+  A10       9.7146 / 9.7161 / 9.7170   (main 9.7146)   mean KL vs fork 0.00033 (fork64 0.00038), top-1 agreement 99.37%
+  T4        9.7130 / 9.7154 / 9.7145   (main 9.7131)   mean KL vs fork 0.00031 without its single outlier (fork64 0.00022), top-1 99.39% (fork64 99.48%)
+            (the outlier, KL 2.19, is a wide-step position: the same position evaluated in 1-token steps has KL 0.0017)
+
+## fp16 group scales (bench/scale_stats.py on the -mtp GGUF): not redundant
+no row shares one scale (0.0% of rows); ~95% of a row's groups have distinct scales (37.8 of 40); 1.0-3.7 K distinct values per tensor;
+empirical entropy 9.35 bit per group -> an ideal entropy coder would save 2.97% of the weight bytes (174 MB of 5.88 GB), a fixed 12-bit
+per-tensor codebook ~1.8%, at the cost of an unaligned 27.5-byte block and a table lookup per group.  Not worth a layout change.
