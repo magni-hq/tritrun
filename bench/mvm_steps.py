@@ -1,6 +1,7 @@
 """Real-step A/B of engine builds in one container: median K=1/2/4/8 step time (tr_step_split, CUDA graphs) per build, in interleaved
 rounds.  Kernel labs on cycled copies of one matrix mislead on large-L2 cards, so build-time variants are judged on whole decode steps.
 --decode: decode-only tok/s of greedy generation instead (paired.py's prompts, 200 new tokens, plain and with 3 MTP drafts).
+BENCH_D=<n> in a variant's environment: n drafts (the adaptive maximum) instead of 3.
 --longs 4096,16384: long context instead: a prompt of L tokens (paired.py's prompts repeated), then 64 decoded tokens, decode-only tok/s
           plain and with 3 MTP drafts (context L + 256, one process per L).
 
@@ -36,7 +37,7 @@ print("RES", " ".join(res), flush=True)
 '''
 DECODE = r'''
 import ctypes, json, sys
-toks = json.load(open("/tmp/toks.json")); D = int(sys.argv[3])
+import os; toks = json.load(open("/tmp/toks.json")); D = int(sys.argv[3]); D = int(os.environ.get("BENCH_D", D)) if D else 0
 lib = ctypes.CDLL(sys.argv[1])
 lib.tr_load.restype = ctypes.c_void_p; lib.tr_load.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
 lib.tr_generate.restype = ctypes.c_int
@@ -53,7 +54,7 @@ print("RES", D, "%.3f" % (n / dec), "vram_mib", vram, flush=True)
 '''
 LONG = r'''
 import ctypes, json, sys
-src = sum(json.load(open("/tmp/toks.json")), []); L = int(sys.argv[3]); D = int(sys.argv[4])
+import os; src = sum(json.load(open("/tmp/toks.json")), []); L = int(sys.argv[3]); D = int(sys.argv[4]); D = int(os.environ.get("BENCH_D", D)) if D else 0
 toks = (src * (L // len(src) + 1))[:L]
 lib = ctypes.CDLL(sys.argv[1])
 lib.tr_load.restype = ctypes.c_void_p; lib.tr_load.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]

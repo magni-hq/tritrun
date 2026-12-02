@@ -2278,6 +2278,12 @@ struct Engine {
     int cur = 0;                                     // active recurrent-state copy
     size_t dev_bytes = 0;
     double spec_hist[16] = {0};                      // rounds of the last tr_generate call by accepted drafts
+    // adaptive draft length (tr_generate), kept across calls: measured round time by (context bucket, drafts) with sample counts, and
+    // decayed acceptance counts (successes, trials) by draft position; host seconds spent capturing CUDA graphs (out of round times)
+    double sp_t[8][KREC] = {}; int sp_n[8][KREC] = {};
+    double sp_s[KREC] = {}, sp_c[KREC] = {};
+    double sp_kk[KREC] = {}, sp_tt[KREC] = {}, sp_nn[KREC] = {};     // by drafts: decayed tokens kept, seconds, rounds
+    double cap_sec = 0; int cap_n = 0;
 
     float* dalloc(size_t n) { float* d; CK(cudaMalloc(&d, n * 4)); dev_bytes += n * 4; return d; }
 
@@ -2731,12 +2737,14 @@ struct Engine {
         const int key = (K * 2 + cur) * 4 + want_logits;
         auto it = graphs.find(key);
         if (it == graphs.end()) {
+            const auto c0 = std::chrono::steady_clock::now();
             cudaGraph_t g; cudaGraphExec_t ex;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
             step_body(K, pos, want_logits);
             CK(cudaStreamEndCapture(st, &g));
             CK(cudaGraphInstantiate(&ex, g, 0)); CK(cudaGraphDestroy(g));
             it = graphs.emplace(key, ex).first;
+            cap_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count(); ++cap_n;
         }
         CK(cudaGraphLaunch(it->second, st));
     }
@@ -2780,10 +2788,12 @@ struct Engine {
                 const int key = kept * 2 + cur;
                 auto it = rgraphs.find(key);
                 if (it == rgraphs.end()) {
+                    const auto c0 = std::chrono::steady_clock::now();
                     cudaGraph_t g; cudaGraphExec_t ex;
                     CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal)); body(); CK(cudaStreamEndCapture(st, &g));
                     CK(cudaGraphInstantiate(&ex, g, 0)); CK(cudaGraphDestroy(g));
                     it = rgraphs.emplace(key, ex).first;
+                    cap_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count(); ++cap_n;
                 }
                 CK(cudaGraphLaunch(it->second, st));
             }
@@ -2883,10 +2893,12 @@ struct Engine {
         if (g_prof || !use_graphs) { body(); return; }
         auto it = dgraphs.find(D);
         if (it == dgraphs.end()) {
+            const auto c0 = std::chrono::steady_clock::now();
             cudaGraph_t g; cudaGraphExec_t ex;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal)); body(); CK(cudaStreamEndCapture(st, &g));
             CK(cudaGraphInstantiate(&ex, g, 0)); CK(cudaGraphDestroy(g));
             it = dgraphs.emplace(D, ex).first;
+            cap_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count(); ++cap_n;
         }
         CK(cudaGraphLaunch(it->second, st));
     }
@@ -3087,49 +3099,117 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     static const bool sprof = getenv("TR_SPEC_PROF") != nullptr;       // time the phases of a round (synchronised): spec_hist[9..11], rounds timed [12]
     auto tnow = [] { return std::chrono::steady_clock::now(); };
     auto tsec = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) { return std::chrono::duration<double>(b - a).count(); };
-    // adaptive draft length (TR_SPEC_FIXED=1: always D): the first rounds measure the cost of a draft row, and of verification plus
-    // rollback with D and with 1 draft (verification grows with its width); afterwards each round drafts the d <= D that maximises
-    // expected tokens per time, with the acceptance probability of each draft position (given the previous ones were accepted) tracked
-    // as a running average
+    // adaptive draft length (TR_SPEC_FIXED=1: always D): each round drafts the d <= D (or none, a plain round) that maximises expected
+    // tokens per second, E(d) / T(d).
+    //   T(d): the measured time of rounds with d drafts, from one synchronisation to the next (drafts, verification, the previous round's
+    //   rollback and catch-up, host work; graph captures taken out), per context bucket (powers of two from 1K) as a running average,
+    //   kept across calls.  Widths not yet measured in a bucket are interpolated (extrapolated) from the measured ones (the slope of
+    //   the nearest bucket with two widths measured, else 12% of the time per draft) and taken 3% cheaper, so a width that may win gets
+    //   measured.  A bucket without measurements first runs one round with min(D, 3) drafts and one with 1.  A width whose graphs are not captured yet
+    //   also pays the mean capture time per missing graph, spread over the rounds left in the call.
+    //   E(d) = 1 + sum over k <= d of alpha_1 .. alpha_k, alpha_k the acceptance probability of draft position k given 1 .. k-1 were
+    //   accepted: decayed counts per position (window ~25 trials); positions from 2 on are shrunk (2 trials) to their pooled rate (similar for all
+    //   of them), which is shrunk to 0.9 alpha_1.  Every 8th round drafts one more than the choice (a probe), so the rates of positions
+    //   beyond it stay current; a plain round needs no rates, and every 8th one in a row drafts one token instead.
+    //   The rate E(d) / T(d) is then moved toward the rate measured in rounds with d drafts (tokens kept per second, decayed counts,
+    //   window ~10 rounds, weight n / (n + 3)): which positions fail depends on the text and on where rounds start, which the per-position
+    //   rates do not capture (on repetitive text one width can keep a hard token out of the drafts).
+    // TR_SPEC_NOPLAIN=1: never plain.  TR_SPEC_TRACE=1: one line per round on stderr.
     static const bool adapt = getenv("TR_SPEC_FIXED") == nullptr;
-    // sm_75 (emulated tensor cores): where small steps use dp4a and wider ones the tensor-core kernel, the cost jumps at the switch,
-    // which the linear model below does not see; wider steps do not pay there, so adaptive drafting stays below the switch.  From
-    // sm_80 the step time keeps growing by about the same amount per token across the switch, and wider drafts pay.
-    if (adapt && e->cc < 80 && g_mma_min > 2 && D > g_mma_min - 2) D = g_mma_min - 2;
-    // A plain round (no drafts, its MTP row written by a catch-up) is a candidate too: where verification is expensive (long contexts
-    // on fast cards) or drafts are rarely accepted, it wins.  Its cost is the verification cost extrapolated to width 1 (no extra
-    // calibration rounds: a one-token step is not dearer than that); while plain, every 8th round drafts one token to keep alpha
-    // current (TR_SPEC_NOPLAIN=1: never plain)
     static const bool plain_ok = getenv("TR_SPEC_NOPLAIN") == nullptr;
-    double alpha[KREC] = { 0.8, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7, 0.7 }, t_row = 1e9, t_hi = 1e9, t_lo = 1e9;
-    int calib = adapt && D > 1 ? 7 : 0;                         // calibration rounds 7, 6, 5: D drafts; 4 .. 1: one draft
-    int plain_run = 0;
-    while (D > 0 && e->nv_draft > 0 && !done && out_n < max_new) {
-        int dr = calib && calib <= 4 ? 1 : D;
-        if (adapt && D > 1 && !calib) {
-            const double t_one = std::max(t_lo - (t_hi - t_lo) / (D - 1), 0.5 * t_lo);
-            double best = plain_ok ? 1 / t_one : 0, ex = 1, pr = 1;
-            if (plain_ok) dr = 0;
-            for (int d = 1; d <= D; ++d) {
-                pr *= alpha[d - 1]; ex += pr;
-                const double r = ex / (t_lo + (t_hi - t_lo) * (d - 1) / (D - 1) + d * t_row);
-                if (r > best) { best = r; dr = d; }
+    static const bool trace = getenv("TR_SPEC_TRACE") != nullptr;
+    // sm_75 (emulated tensor cores): where small steps use dp4a and wider ones the tensor-core kernel, the cost jumps at the switch and
+    // wider steps do not pay; adaptive drafting stays below the switch
+    if (adapt && e->cc < 80 && g_mma_min > 2 && D > g_mma_min - 2) D = g_mma_min - 2;
+    for (int k = 0; k < KREC; ++k) { e->sp_s[k] *= 0.25; e->sp_c[k] *= 0.25; e->sp_kk[k] *= 0.25; e->sp_tt[k] *= 0.25; e->sp_nn[k] *= 0.25; }   // earlier calls (other text) count less
+    auto bucket = [](int p) { int b = 0; while (b < 7 && (1024 << b) <= p) ++b; return b; };
+    // T(d) in bucket b; < 0 when nothing is measured there
+    auto cost = [&](int b, int d) -> double {
+        const double* T = e->sp_t[b]; const int* N = e->sp_n[b];
+        if (N[d]) return T[d];
+        int lo = -1, hi = -1;
+        for (int j = d - 1; j >= 0 && lo < 0; --j) if (N[j]) lo = j;
+        for (int j = d + 1; j <= D && hi < 0; ++j) if (N[j]) hi = j;
+        double v;
+        if (lo >= 0 && hi >= 0) v = T[lo] + (T[hi] - T[lo]) * (d - lo) / (hi - lo);
+        else if (lo >= 0 || hi >= 0) {
+            const int p = lo >= 0 ? lo : hi; int q = -1;                    // second point on the same side
+            if (lo >= 0) { for (int j = p - 1; j >= 0 && q < 0; --j) if (N[j]) q = j; }
+            else { for (int j = p + 1; j <= D && q < 0; ++j) if (N[j]) q = j; }
+            double slope = 0.12 * T[p];
+            if (q >= 0) slope = (T[p] - T[q]) / (p - q);
+            else for (int o = 1, found = 0; o < 8 && !found; ++o) for (int bb : { b - o, b + o }) {   // the nearest bucket with p and one more
+                if (found || bb < 0 || bb > 7 || !e->sp_n[bb][p]) continue;
+                int j = -1; for (int u = 1; u < KREC && j < 0; ++u) { if (p - u >= 0 && e->sp_n[bb][p - u]) j = p - u; else if (p + u < KREC && e->sp_n[bb][p + u]) j = p + u; }
+                if (j >= 0) { slope = (e->sp_t[bb][p] - e->sp_t[bb][j]) / (p - j) * T[p] / e->sp_t[bb][p]; found = 1; }
             }
-            if (dr == 0 && ++plain_run >= 8) dr = 1;
-            if (dr > 0) plain_run = 0;
+            v = std::max(T[p] + slope * (d - p), 0.5 * T[p]);
+        } else return -1;
+        return 0.97 * v;
+    };
+    double alpha[KREC + 1];
+    auto rates = [&] {
+        alpha[1] = (e->sp_s[0] + 2 * 0.75) / (e->sp_c[0] + 2);
+        double s = 0, c = 0; for (int k = 1; k < KREC; ++k) { s += e->sp_s[k]; c += e->sp_c[k]; }
+        const double pool = (s + 2 * 0.9 * alpha[1]) / (c + 2);
+        for (int k = 2; k <= KREC; ++k) alpha[k] = (e->sp_s[k - 1] + 2 * pool) / (e->sp_c[k - 1] + 2);
+    };
+    int plain_run = 0, ri = 0;
+    const int da = std::min(D, 3);                              // the wider measured width of a new bucket (each width captures graphs)
+    if (D > 0) e->sync();                                       // the prefill's last catch-up is not part of the first round
+    auto t_prev = tnow(); double cap_prev = e->cap_sec;
+    while (D > 0 && e->nv_draft > 0 && !done && out_n < max_new) {
+        int dr = D;
+        const int b = bucket(pos);
+        if (adapt) {
+            if (!e->sp_n[b][da]) dr = da;
+            else if (!e->sp_n[b][1]) dr = 1;
+            else {
+                rates();
+                const double cap = e->cap_n ? e->cap_sec / e->cap_n : 0;
+                auto missing = [&](int d) {                     // graphs a round of d drafts would capture: its step (both state copies), its drafts
+                    if (!e->use_graphs || g_prof) return 0;
+                    int m = 0; for (int c = 0; c < 2; ++c) m += !e->graphs.count(((1 + d) * 2 + c) * 4 + 2);
+                    return m + (d > 0 && !e->dgraphs.count(d));
+                };
+                auto rate = [&](int d, double ex) {         // the model's rate, moved toward the rate measured with d drafts
+                    const double c = cost(b, d), r = ex / (c + missing(d) * cap * ex / std::max(1, max_new - out_n)), n = e->sp_nn[d];
+                    return n > 0 ? (n * e->sp_kk[d] / e->sp_tt[d] + 3 * r) / (n + 3) : r;
+                };
+                double best = 0, ex = 1, pr = 1, ex_at[KREC + 1] = { 1 };
+                if (plain_ok) { best = rate(0, 1); dr = 0; }
+                for (int d = 1; d <= D; ++d) {
+                    pr *= alpha[d]; ex += pr; ex_at[d] = ex;
+                    const double r = rate(d, ex);
+                    if (r > best) { best = r; dr = d; }
+                }
+                if (dr == 0) { if (++plain_run >= 8) dr = 1; }
+                else if (++ri % 8 == 0 && dr < D && rate(dr + 1, ex_at[dr + 1]) > 0.9 * best) ++dr;   // probe, unless far worse (a new graph)
+                if (dr > 0) plain_run = 0;
+            }
         }
-        const bool timed = sprof || calib > 0;
+        const bool timed = sprof;
         auto t0 = tnow();
         if (timed) e->sync();
         e->round_upload(cur_tok, pos, dr);
         if (dr > 0) e->draft_chain(dr);
         else e->mtp_catchup(h_last, nullptr, 1, pos, e->tok_rows);   // the MTP row (cur_tok, h_last) at pos
-        double td = 0, tv = 0;
-        if (timed) { e->sync(); const auto t1 = tnow(); td = tsec(t0, t1); e->spec_hist[11] += td; t0 = t1; }
+        if (timed) { e->sync(); const auto t1 = tnow(); e->spec_hist[11] += tsec(t0, t1); t0 = t1; }
         const int K = 1 + dr;
         e->step(nullptr, K, pos, 2);
         e->sync();
-        if (timed) { const auto t1 = tnow(); tv = tsec(t0, t1); e->spec_hist[9] += tv; t0 = t1; }
+        const auto t_end = tnow(); double t_round;
+        if (timed) { e->spec_hist[9] += tsec(t0, t_end); t0 = t_end; }
+        {                                                       // the round's time
+            const double t = t_round = std::max(tsec(t_prev, t_end) - (e->cap_sec - cap_prev), 1e-6);
+            double& T = e->sp_t[b][dr]; int& N = e->sp_n[b][dr];
+            if (N == 0) T = t;
+            else if (N == 1) T = std::min(T, t);                // the first launch of a new graph uploads it
+            else T = 0.8 * T + 0.2 * std::min(t, 1.5 * T);
+            if (N < 1000) ++N;
+            if (trace) fprintf(stderr, "spec pos %d b %d dr %d t %.3f ms T %.3f ms capture %.3f ms", pos, b, dr, t * 1e3, T * 1e3, (e->cap_sec - cap_prev) * 1e3);
+        }
+        t_prev = t_end; cap_prev = e->cap_sec;
         drafts += dr;
         int drafted[KREC]; for (int d = 0; d < dr; ++d) drafted[d] = e->h_tok[d];
         int a = 0, next = 0;
@@ -3137,20 +3217,16 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
             next = Engine::argmax_tok(e->am_host[k]);
             if (k < dr) { if (next == drafted[k]) a++; else break; }
         }
+        if (trace) fprintf(stderr, " a %d\n", a);
         const int kept = 1 + a;
+        e->sp_kk[dr] = 0.9 * e->sp_kk[dr] + kept; e->sp_tt[dr] = 0.9 * e->sp_tt[dr] + t_round; e->sp_nn[dr] = 0.9 * e->sp_nn[dr] + 1;
         e->commit(K, kept);
         rounds++; accepted += a; kept_total += kept;
         e->spec_hist[a] += 1;
-        for (int k = 1; k <= std::min(a + 1, dr); ++k) alpha[k - 1] = 0.96 * alpha[k - 1] + 0.04 * (k <= a ? 1.0 : 0.0);
+        for (int k = 1; k <= std::min(a + 1, dr); ++k) { e->sp_s[k - 1] = 0.96 * e->sp_s[k - 1] + (k <= a ? 1.0 : 0.0); e->sp_c[k - 1] = 0.96 * e->sp_c[k - 1] + 1; }
         e->mtp_catchup(e->hlast, nullptr, a, pos + 1, e->tok_rows + 1120);
         CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) a * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
-        if (timed) {
-            e->sync(); const double tt = tsec(t0, tnow()); e->spec_hist[10] += tt; e->spec_hist[12] += 1;
-            if (calib > 0) {                                    // the first rounds capture graphs: keep the smallest measurement
-                if (dr == D) { t_row = std::min(t_row, td / dr); t_hi = std::min(t_hi, tv + tt); } else t_lo = std::min(t_lo, tv + tt);
-                --calib;
-            }
-        }
+        if (timed) { e->sync(); t_prev = tnow(); e->spec_hist[10] += tsec(t0, t_prev); e->spec_hist[12] += 1; }
         pos += kept;
         for (int i = 0; i < a && out_n < max_new; ++i) { out[out_n++] = drafted[i]; if (is_eos(drafted[i])) { done = true; break; } }
         if (!done) { cur_tok = next; if (out_n < max_new) out[out_n++] = cur_tok; done = is_eos(cur_tok); }
