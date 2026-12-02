@@ -1113,8 +1113,7 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
     half* sK0 = (half*) (sC + AS_TT * AS_HB);                   // NB x [AS_CP][AS_KS] keys, then NB x [AS_CP][256] values
     half* sV0 = sK0 + NB * AS_CP * AS_KS;
     pdl_launch();
-    pdl_wait();
-    if (posd) pos = *posd;
+    if (posd) pos = *posd;                                      // uploaded before the step: no kernel of the step writes it
     constexpr int AS_NH = 6 / AS_HB;
     const int g = blockIdx.x / AS_NH, hb = g * 6 + (blockIdx.x % AS_NH) * AS_HB, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int Lmax = pos + K, p0 = s * SP;                      // positions 0..Lmax-1 hold keys and values
@@ -1122,18 +1121,24 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
     const int pend = min(p0 + SP, Lmax), nch = (pend - p0 + AS_CP - 1) / AS_CP;
     const half* Kp = kc + (size_t) g * ctx * 256;
     const half* Vp = vc + (size_t) g * ctx * 256;
-    // chunk c into buffer b: 16-byte pieces; values past the step are zeroed (their exponentials are 0, and 0 * 0 adds nothing)
-#define AS_LOAD(c, b) for (int i = tid; i < AS_CP * 32; i += AS_NT) { const int r = i >> 5, q = i & 31, p = p0 + (c) * AS_CP + r; \
+    // chunk c into buffer b, positions lo <= p < hi: 16-byte pieces; values past the step are zeroed (their exponentials are 0, and
+    // 0 * 0 adds nothing).  Positions before the step's are final, so the first chunks request them before waiting for attn_prep.
+#define AS_LOADR(c, b, lo, hi) for (int i = tid; i < AS_CP * 32; i += AS_NT) { const int r = i >> 5, q = i & 31, p = p0 + (c) * AS_CP + r; \
         half* sk = sK0 + (b) * AS_CP * AS_KS + r * AS_KS + q * 8; half* sv = sV0 + (b) * AS_CP * 256 + r * 256 + q * 8; \
-        if (p < pend) { as_copy16(sk, Kp + (size_t) p * 256 + q * 8); as_copy16(sv, Vp + (size_t) p * 256 + q * 8); } \
-        else *(uint4*) sv = make_uint4(0, 0, 0, 0); }
+        if (p >= (lo) && p < (hi)) { if (p < pend) { as_copy16(sk, Kp + (size_t) p * 256 + q * 8); as_copy16(sv, Vp + (size_t) p * 256 + q * 8); } \
+        else *(uint4*) sv = make_uint4(0, 0, 0, 0); } }
+#define AS_LOAD(c, b) AS_LOADR(c, b, 0, 1 << 30)
+    AS_LOADR(0, 0, 0, pos)
+    if (NB == 2 && nch > 1) AS_LOADR(1, 1, 0, pos)
+    pdl_wait();
     const int pg = lane & 7, dq = lane >> 3;                    // scores: positions pg + 8 i, dimensions 64 dq ..
     const int vd = 2 * (tid & 127), vh = tid >> 7;              // values: dimensions vd, vd + 1; positions 16 vh .. 16 vh + 15
     for (int t0 = 0; t0 < K; t0 += AS_TT) {
         const int nt = min(AS_TT, K - t0), np = nt * AS_HB;
         __syncthreads();                                        // the previous pass is done with shared memory
-        AS_LOAD(0, 0) as_commit();
-        if (NB == 2) { if (nch > 1) AS_LOAD(1, 1) as_commit(); }
+        const int lo = t0 ? 0 : pos;                            // the first pass requested the earlier positions already
+        AS_LOADR(0, 0, lo, 1 << 30) as_commit();
+        if (NB == 2) { if (nch > 1) AS_LOADR(1, 1, lo, 1 << 30) as_commit(); }
         for (int i = tid; i < np * 64; i += AS_NT) ((float4*) sQ)[i] = ((const float4*) Q)[((size_t) (t0 + i / (AS_HB * 64)) * 24 + hb) * 64 + i % (AS_HB * 64)];
         float mrun[NU], lrun[NU], acc[AS_TT * AS_HB][2];
 #pragma unroll
@@ -1244,6 +1249,7 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
         }
     }
 #undef AS_LOAD
+#undef AS_LOADR
 }
 
 // L2 prefetch of the start of the next matrix of a narrow step, launched on a side branch of the step's graph as soon as the
