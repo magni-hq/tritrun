@@ -175,6 +175,9 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
             acc = warp_sum(acc);
             if ((tid & 31) == 0) atomicAdd(a.ssq + k, (ssq_t) llrint((double) acc * 65536.0));
         }
+    } else if (mode == 1 && a.upoff < 0) {                     // wide steps: silu(gate) * up already formed by mvm_wide_kernel ([k][n])
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = a.yp[(size_t) k * a.n + base + tid + 256 * i];
     } else if (mode == 1) {
         const float* yk = a.yp + (size_t) k * a.parts * a.yrows + base + tid, *yu = yk + a.upoff;
         const float* const ys[8] = { yk, yk + 256, yk + 512, yk + 768, yu, yu + 256, yu + 512, yu + 768 };
@@ -894,8 +897,11 @@ __device__ __forceinline__ void wide_decode(const u32 wt, const u32 w45, const u
 
 // TF token fragments per warp, NW warps: a block owns WIDE_ROWS(NW) rows (which may straddle weight chunks) and TF * 8 tokens
 template <int TF, int NW>
+// glu > 0 (one partition): the block's first half of rows are gate rows, the second half the up rows glu rows further, and the block
+// writes silu(gate) * up to Y [token][glu] (the input of the down projection) instead of both
 __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel(const u32* W, const uint4* A, float* Y,
-                                                                     const int G, const int yrows, const int K, const ssq_t* ss, const int parts) {
+                                                                     const int G, const int yrows, const int K, const ssq_t* ss, const int parts,
+                                                                     const int glu = 0) {
     constexpr int RF = WIDE_RF, NT = NW * WIDE_NWX * 32, R = WIDE_ROWS(NW), TOK = TF * 8, ACT = TOK * 8, PA = ACT + TOK / 2 + TOK / 4;
     constexpr int RP = WIDE_RP(R), PW = 7 * R / 4;
 #if __CUDA_ARCH__ >= 800
@@ -913,7 +919,8 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
     // [7 words][RP]
     extern __shared__ __align__(16) uint4 wsm[];
     const int tid = threadIdx.x, lane = tid & 31, gid = lane >> 2, tig = lane & 3;
-    const int row0 = blockIdx.x * R, part = blockIdx.y;
+    const int row0 = glu ? blockIdx.x * (R / 2) : blockIdx.x * R, part = blockIdx.y;
+    auto prow = [&](const int lr) -> int { return glu ? (lr < R / 2 ? row0 + lr : glu + row0 + lr - R / 2) : row0 + lr; };   // block row -> row
     const int gper = (G + parts - 1) / parts, g0 = part * gper, g1 = min(G, g0 + gper);
     const int tok0 = 0, rl = (tid >> 5) * RF * 16 + gid;         // the lane's rows: row0 + rl + 16 f + 8 u
     // word 0 of group 0 of a row (rows past yrows read row 0; their outputs are not stored)
@@ -928,7 +935,7 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
 #define WIDE_STAGE(g_, s_) { uint4* d_ = wsm + (s_) * STG; _Pragma("unroll") for (int c = 0; c < NC; ++c) { const int i = tid + c * NT; \
         if (i < PA) { if (!(WIDE_ABL & 16)) cp_async16(d_ + i, A + (size_t) (g_) * WIDE_GB + aoff(i)); } \
         else if (i < PA + PW) { const int q_ = (i - PA) / (R / 4), r_ = (i - PA) % (R / 4); \
-            if (!(WIDE_ABL & 32)) cp_async16(d_ + PA + q_ * (RP / 4) + r_, wrow(row0 + 4 * r_) + ((size_t) (g_) * 7 + q_) * CH); } } cp_async_commit(); }
+            if (!(WIDE_ABL & 32)) cp_async16(d_ + PA + q_ * (RP / 4) + r_, wrow(prow(4 * r_)) + ((size_t) (g_) * 7 + q_) * CH); } } cp_async_commit(); }
 #define WIDE_RAW(s_) { const u32* sw_ = (const u32*) (wsm + (s_) * STG + PA) + rl; _Pragma("unroll") for (int f = 0; f < RF; ++f) _Pragma("unroll") for (int u = 0; u < 2; ++u) { \
         rw[f][u][0] = sw_[tig * RP + 16 * f + 8 * u]; rw[f][u][1] = sw_[w45 * RP + 16 * f + 8 * u]; rw[f][u][2] = sw_[6 * RP + 16 * f + 8 * u]; } }
 #else
@@ -937,7 +944,7 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
 #pragma unroll
     for (int f = 0; f < RF; ++f)
 #pragma unroll
-        for (int u = 0; u < 2; ++u) wr[f][u] = wrow(row0 + rl + 16 * f + 8 * u);
+        for (int u = 0; u < 2; ++u) wr[f][u] = wrow(prow(rl + 16 * f + 8 * u));
 #define WIDE_LOADW(g_) { _Pragma("unroll") for (int f = 0; f < RF; ++f) _Pragma("unroll") for (int u = 0; u < 2; ++u) { const u32* b_ = wr[f][u] + (size_t) (g_) * 7 * CH; \
         rw[f][u][0] = b_[tig * CH]; rw[f][u][1] = b_[w45 * CH]; rw[f][u][2] = b_[6 * CH]; } }
 #define WIDE_FETCH(g_) { _Pragma("unroll") for (int c = 0; c < NC; ++c) { const int i = tid + c * NT; if (i < PA) stg[c] = A[(size_t) (g_) * WIDE_GB + aoff(i)]; } }
@@ -1040,6 +1047,41 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
             }
         }
         s = s + 1 == NS ? 0 : s + 1;
+    }
+    if (glu) {                                                  // the up rows' sums go through shared memory to the gate rows' lanes
+        float* xs = (float*) wsm;                                // [R / 2 rows][TOK] (the launch checks that it fits)
+#if __CUDA_ARCH__ >= 800
+        cp_async_wait<0>();
+#endif
+        __syncthreads();
+        if (rl >= R / 2) {
+#pragma unroll
+            for (int t = 0; t < TF; ++t)
+#pragma unroll
+                for (int f = 0; f < RF; ++f)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) xs[(rl - R / 2 + 16 * f + 8 * (e >> 1)) * TOK + t * 8 + 2 * tig + (e & 1)] = acc[f][t][e];
+        }
+        __syncthreads();
+        if (rl < R / 2) {
+#pragma unroll
+            for (int t = 0; t < TF; ++t)
+#pragma unroll
+                for (int v = 0; v < 2; ++v) {
+                    const int tok = tok0 + t * 8 + 2 * tig + v;
+                    if (tok < K) {
+                        const float ir = ss ? ssq_rms_inv(ss[tok], D_MODEL) : 1.0f;
+#pragma unroll
+                        for (int f = 0; f < RF; ++f)
+#pragma unroll
+                            for (int u = 0; u < 2; ++u) {
+                                const int lr = rl + 16 * f + 8 * u;
+                                Y[(size_t) tok * glu + row0 + lr] = silu_f(acc[f][t][u * 2 + v] * ir) * (xs[lr * TOK + t * 8 + 2 * tig + v] * ir);
+                            }
+                    }
+                }
+        }
+        return;
     }
 #pragma unroll
     for (int t = 0; t < TF; ++t)
@@ -2762,7 +2804,7 @@ struct Engine {
     }
     // logit rows evaluated for a step of K tokens (the last ones)
     static int logit_rows(int K) { return K <= (mma_ok(K) ? KLOG : 4) ? K : 1; }
-    void launch_mvm(const u32* w, float* y, int K, int G, int parts, int yrows, const ssq_t* ss, GateArgs ga = GateArgs{}) {
+    void launch_mvm(const u32* w, float* y, int K, int G, int parts, int yrows, const ssq_t* ss, GateArgs ga = GateArgs{}, int glu = 0) {
         if (mma_ok(K)) {                                    // tensor-core kernel for steps of g_mma_min..8 tokens
             const int nb = yrows / (256 * (g_mma_rt == 2 ? 2 : 1)), wg = std::min(mma_wg, (G + parts - 1) / parts);
             const size_t sm = (size_t) wg * MMA_GB * 16;
@@ -2802,7 +2844,7 @@ struct Engine {
         else if (K <= 8) MVM_GO(8, MVM_K8_NT, MVM_K8_RPT, MVM_K8_PFD)
 #define WIDE_GO(TF, NW) { const size_t sm_ = wide_smem((TF) * 8, WIDE_ROWS(NW), cc_major); static bool set_ = false; \
         if (!set_) { CK(cudaFuncSetAttribute(mvm_wide_kernel<TF, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_)); set_ = true; } \
-        mvm_wide_kernel<TF, NW><<<dim3((yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts), NW * WIDE_NWX * 32, sm_, st>>>(w, (const uint4*) A, y, G, yrows, K, ss, parts); }
+        mvm_wide_kernel<TF, NW><<<dim3(glu ? glu / (WIDE_ROWS(NW) / 2) : (yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts), NW * WIDE_NWX * 32, sm_, st>>>(w, (const uint4*) A, y, G, yrows, K, ss, parts, glu); }
         else {
             int nw = 8; wide_cfg(yrows, G, &nw);
             if (nw == 4) { if (K <= 32) WIDE_GO(4, 4) else if (K <= 64) WIDE_GO(8, 4) else WIDE_GO(16, 4) }
@@ -2811,6 +2853,14 @@ struct Engine {
 #undef WIDE_GO
     }
     void mvm(Mvm& m, int K, const ssq_t* ss = nullptr, GateArgs ga = GateArgs{}) { launch_mvm(m.w, ybuf, K, m.cols / 128, eff_parts(m, K), m.yrows, ss, ga); }
+    // wide steps: the gate / up matrix C forms silu(gate) * up itself ([K][D_FF] in ybuf) when it runs as one partition and the
+    // exchange of the up rows' sums fits in its shared memory
+    bool glu_ok(int K) {
+        static const bool off = getenv("TR_NOGLU") != nullptr;
+        int nw = 8; const int p = K > 8 ? wide_cfg(L[0].C.yrows, L[0].C.cols / 128, &nw) : 0;
+        const int TF = K <= 32 ? 4 : (K <= 64 ? 8 : 16);
+        return !off && K > 8 && p == 1 && cc_major >= 8 && D_FF % (WIDE_ROWS(nw) / 2) == 0 && (size_t) WIDE_ROWS(nw) / 2 * TF * 8 * 4 <= wide_smem(TF * 8, WIDE_ROWS(nw), cc_major);
+    }
     // narrow steps: once the matrix just launched is done, a kernel on a side branch prefetches the first `frac` of matrix m into
     // L2 (the groups that its first wave of blocks reads first), while the small kernels between the two matrices run
     void prefetch_next(const Mvm& m, int K, double frac) {
@@ -2893,9 +2943,10 @@ struct Engine {
         P("mvmB", mvm(y.B, K));
         prefetch_next(y.C, K, pf_frac[2]);
         P("prep_norm", prep_norm(&y.B, y.post_norm, K, sP));
-        P("mvmC", mvm(y.C, K, sP));
+        const bool glu = glu_ok(K);
+        P("mvmC", glu ? launch_mvm(y.C.w, ybuf, K, y.C.cols / 128, 1, y.C.yrows, sP, GateArgs{}, D_FF) : mvm(y.C, K, sP));
         prefetch_next(y.D, K, pf_frac[3]);
-        P("prep_swiglu", prep(1, nullptr, D_FF, D_FF, eff_parts(y.C, K), y.C.yrows, signs[2], nullptr, D_FF, ybuf, K));
+        P("prep_swiglu", prep(1, nullptr, D_FF, D_FF, eff_parts(y.C, K), y.C.yrows, signs[2], nullptr, glu ? -1 : D_FF, ybuf, K));
         P("mvmD", mvm(y.D, K));
         if (il + 1 < 64) prefetch_next(L[il + 1].A, K, pf_frac[0]);
     }
