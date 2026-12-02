@@ -27,8 +27,13 @@ static int lab_nw = 8;
 #ifdef WIDE_RF
 static int lab_cfg(int yrows, int G, int nsm) {                          // Engine::wide_cfg with wide_cap = 34816 (LAB_NW forces the block size)
     int best = 1, bnw = 8; double be = 0;
-    for (int nw : { 8, 7 }) {
-        if (getenv("LAB_NW") && atoi(getenv("LAB_NW")) && atoi(getenv("LAB_NW")) != nw) continue;
+#ifndef LAB_NW_FORCE
+#define LAB_NW_FORCE 0                                                    // a variant's forced block size (-DLAB_NW_FORCE=8)
+#endif
+    const int fnw = getenv("LAB_NW") ? atoi(getenv("LAB_NW")) : LAB_NW_FORCE;
+    for (int nw : { 8, 4, 7 }) {                                          // the engine's choice among 8 and 4 (7 only when forced)
+        if (nw == 7 && fnw != 7) continue;
+        if (fnw ? fnw != nw : (nw == 4 && nsm < 128)) continue;
         const int nb = (yrows + WIDE_ROWS(nw) - 1) / WIDE_ROWS(nw);
         for (int p = 1; p * yrows <= 34816 && G / p >= 8; ++p) {
             const double e = (double) yrows / WIDE_ROWS(nw) * p / ((double) nsm * ((nb * p + nsm - 1) / nsm));
@@ -81,7 +86,7 @@ int main(int argc, char** argv) {
             double scale = 0; for (double v : wide) scale = std::max(scale, std::fabs(v));
             err = 0;
             for (int k = 0; k < K; k += check) {
-                PrepArgs b{}; b.src = x + (size_t) k * cols; b.signs = sg; b.n = cols; b.G = G; b.wide = 0; b.A = A; b.d8 = d8; b.sa = sa;
+                PrepArgs b{}; b.src = x + (size_t) k * cols; b.signs = sg; b.n = cols; b.G = G; b.wide = LAB_REF_WIDE; b.A = A; b.d8 = d8; b.sa = sa;
                 prep_kernel<<<dim3(cols / 1024, 1), 256, 0, st>>>(b, 3);
                 GateArgs ga{};
                 mvm_kernel<1, 512, 2, true, false><<<dim3(chunks, 1), 512, MVM_SMEM(1, G, 1), st>>>(W, A, d8, sa, Yn, G, 1, yrows, nullptr, ga);
@@ -104,21 +109,22 @@ int main(int argc, char** argv) {
     printf("LAB layer total %.1f us  %.2f TMAC/s\n", tot_us, tot_mac / tot_us / 1e6);
 }
 '''
-OURS = dict(LAB_ALLOC_WS="", LAB_SET_WS="", LAB_PARTS="lab_cfg(rows, G, nsm)",
+OURS = dict(LAB_REF_WIDE="2", LAB_ALLOC_WS="", LAB_SET_WS="", LAB_PARTS="lab_cfg(rows, G, nsm)",
             LAB_LAUNCH="float* y = Y; const ssq_t* ss = nullptr; const int cc = pr.major; "
-                       "if (K <= 32) { if (lab_nw == 8) LAB_GO(4, 8) else LAB_GO(4, 7) } else if (K <= 64) { if (lab_nw == 8) LAB_GO(8, 8) else LAB_GO(8, 7) } "
-                       "else { if (lab_nw == 8) LAB_GO(16, 8) else LAB_GO(16, 7) }")
-LAB_GO = ("#define LAB_GO(TF, NW) { const size_t sm_ = wide_smem((TF) * 8, WIDE_ROWS(NW), cc); "
+                       "if (K <= 32) { if (lab_nw == 8) LAB_GO(4, 8) else if (lab_nw == 7) LAB_GO(4, 7) else LAB_GO(4, 4) } "
+                       "else if (K <= 64) { if (lab_nw == 8) LAB_GO(8, 8) else if (lab_nw == 7) LAB_GO(8, 7) else LAB_GO(8, 4) } "
+                       "else { if (lab_nw == 8) LAB_GO(16, 8) else if (lab_nw == 7) LAB_GO(16, 7) else LAB_GO(16, 4) }")
+LAB_GO = ("#ifndef WIDE_NWX\n#define WIDE_NWX 1\n#endif\n#define LAB_GO(TF, NW) { const size_t sm_ = wide_smem((TF) * 8, WIDE_ROWS(NW), cc); "
           "CK(cudaFuncSetAttribute(mvm_wide_kernel<TF, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_)); "
-          "mvm_wide_kernel<TF, NW><<<dim3((yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts), NW * 32, sm_, st>>>(W, (const uint4*) A, y, G, yrows, K, ss, parts); }\n")
-BASE = dict(LAB_ALLOC_WS="", LAB_SET_WS="", LAB_PARTS="lab_parts(rows, G, K, nsm, (K <= 32 ? tile_rows(32) : (K <= 64 ? tile_rows(64) : tile_rows(128))))",
+          "mvm_wide_kernel<TF, NW><<<dim3((yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts), NW * WIDE_NWX * 32, sm_, st>>>(W, (const uint4*) A, y, G, yrows, K, ss, parts); }\n")
+BASE = dict(LAB_REF_WIDE="0", LAB_ALLOC_WS="", LAB_SET_WS="", LAB_PARTS="lab_parts(rows, G, K, nsm, (K <= 32 ? tile_rows(32) : (K <= 64 ? tile_rows(64) : tile_rows(128))))",
             LAB_LAUNCH="if (K <= 32) mvm_tile_kernel<32><<<dim3(yrows / tile_rows(32), parts), TILE_NT, 0, st>>>(W, A, d8, sa, Y, G, yrows, K, nullptr, parts); "
                        "else if (K <= 64) mvm_tile_kernel<64><<<dim3(yrows / tile_rows(64), parts), TILE_NT, 0, st>>>(W, A, d8, sa, Y, G, yrows, K, nullptr, parts); "
                        "else mvm_tile_kernel<128><<<dim3(yrows / tile_rows(128), parts), TILE_NT, 0, st>>>(W, A, d8, sa, Y, G, yrows, K, nullptr, parts)")
 
 def build(src_dir, out, macros, flags, arch):
     os.makedirs(out, exist_ok=True)
-    m = MAIN.replace('#include "engine.cu"\n', '#include "engine.cu"\n' + (LAB_GO if macros is OURS else ""))
+    m = MAIN.replace('#include "engine.cu"\n', '#include "engine.cu"\n' + (LAB_GO if "LAB_GO" in macros["LAB_LAUNCH"] else ""))
     for k, v in macros.items(): m = m.replace(k, v)
     for f in ("engine.cu", "gguf.hpp"): open(f"{out}/{f}", "w").write(open(f"{src_dir}/{f}").read())
     open(f"{out}/main.cu", "w").write(m)
@@ -157,13 +163,14 @@ def run(k="128", variants="", check="1", reps="20", sass=""):
     todo = [("ours", "/src", OURS, "")]
     for v in [v for v in variants.split(";") if v]:
         n, fl = v.split(":", 1); todo.append((n, "/src", OURS, fl))
-    if os.path.exists("/src_base/engine.cu"): todo.append(("base", "/src_base", BASE, ""))
+    if os.path.exists("/src_base/engine.cu"):                   # a base with mvm_wide_kernel (per-32 activation scales): our launch, its reference
+        todo.append(("base", "/src_base", dict(OURS, LAB_REF_WIDE="0") if "mvm_wide_kernel" in open("/src_base/engine.cu").read() else BASE, ""))
     bins = [(n, build(src, f"/tmp/lab_{n}", mac, fl, arch)) for n, src, mac, fl in todo]
     for K in [int(x) for x in k.split(",")]:
         for rnd in range(2 if len(bins) > 1 else 1):            # alternate the builds, twice
             for n, b in bins:
                 if not b: continue
-                p = subprocess.Popen(f"{b} {K} {check if (rnd == 0 and n != 'base') else 0} {reps}", shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                p = subprocess.Popen(f"{b} {K} {check if rnd == 0 else 0} {reps}", shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 smp = []                                        # SM clock (MHz) and power (W) while it runs
                 while p.poll() is None:
                     try: smp.append([float(x) for x in subprocess.check_output("nvidia-smi --query-gpu=clocks.sm,power.draw --format=csv,noheader,nounits", shell=True, text=True).split(",")])
