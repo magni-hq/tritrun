@@ -209,20 +209,23 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
         __syncthreads();
     } else if (mode == 4) {                                     // attention output: the splits of attn_split_kernel combined in order, times the gate
         const int S = (*a.aposd + a.ak + a.asp - 1) / a.asp;    // splits that hold positions of the step
+        const size_t r0 = ((size_t) k * 24 + seg * 4) * a.asmax;  // 4 heads of 256 per segment, handled together
+        float M[4] = { -1e30f, -1e30f, -1e30f, -1e30f }, l[4] = { 0, 0, 0, 0 }, o[4] = { 0, 0, 0, 0 };
+#pragma unroll 4
+        for (int q = 0; q < S; ++q)
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int h = seg * 4 + i;                          // 4 heads of 256 per segment
-            const size_t r = ((size_t) k * 24 + h) * a.asmax;
-            float M = -1e30f;
-            for (int q = 0; q < S; ++q) M = fmaxf(M, a.aml[r + q].x);
-            float l = 0.0f, o = 0.0f;
-            for (int q = 0; q < S; ++q) {
-                const float2 st = a.aml[r + q];
-                const float wq = expf(st.x - M);
-                l += st.y * wq; o += a.apart[(r + q) * 256 + tid] * wq;
+            for (int i = 0; i < 4; ++i) M[i] = fmaxf(M[i], a.aml[r0 + i * a.asmax + q].x);
+#pragma unroll 4
+        for (int q = 0; q < S; ++q)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const size_t r = r0 + i * a.asmax + q;
+                const float2 st = a.aml[r];
+                const float wq = expf(st.x - M[i]);
+                l[i] += st.y * wq; o[i] += a.apart[r * 256 + tid] * wq;
             }
-            v[i] = o / l * a.agate[(size_t) k * D_INNER + h * 256 + tid];
-        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = o[i] / l[i] * a.agate[(size_t) k * D_INNER + (seg * 4 + i) * 256 + tid];
     } else {
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = a.src[(size_t) k * a.n + base + tid + 256 * i];
@@ -1599,7 +1602,7 @@ struct Engine {
     cudaStream_t st2 = nullptr; cudaEvent_t ev_main = nullptr, ev_side = nullptr;   // side branch of narrow steps: L2 prefetch of the next matrix
     int pf_on = 1, mvm_res[4] = { 0, 0, 0, 0 };     // resident narrow-matmul blocks per SM for K = 1, 2, 4, 8
     double pf_frac[4] = { 0.2, 1.0, 0.2, 0.2 };      // bytes prefetched before matrix A, B, C, D of a layer, as a fraction of it
-    size_t pf_cap = 0;                               // and at most this many (a third of L2); off below 32 MB of L2 (T4, A10: it lost there)
+    size_t pf_cap = 0;                               // and at most this many (a third of L2); off below 64 MB of L2 (T4, A10, L4: lost or even)
     ssq_t* ssq = nullptr;                            // [2*64+2][KMAX] sums of squares, one slot per norm input
     ssq_t* slot(int s) { return ssq + (size_t) s * KMAX; }
     float rope_base = 1e7f;
@@ -1667,7 +1670,7 @@ struct Engine {
     void load(const char* path, int ctx_, bool with_mtp) {
         f.open(path);
         ctx = ctx_;
-        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); pf_cap = (size_t) pr.l2CacheSize / 3; pf_on = pr.l2CacheSize >= (32 << 20); }
+        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); pf_cap = (size_t) pr.l2CacheSize / 3; pf_on = pr.l2CacheSize >= (64 << 20); }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
         const auto& vw = f.kv.at("prism.hadamard.sign_widths").nums; const auto& sv = f.kv.at("prism.hadamard.sign_values").nums;
         size_t o = 0;
