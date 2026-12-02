@@ -3105,15 +3105,17 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     //   rollback and catch-up, host work; graph captures taken out), per context bucket (powers of two from 1K) as a running average,
     //   kept across calls.  Widths not yet measured in a bucket are interpolated (extrapolated) from the measured ones (the slope of
     //   the nearest bucket with two widths measured, else 12% of the time per draft) and taken 3% cheaper, so a width that may win gets
-    //   measured.  A bucket without measurements first runs one round with min(D, 3) drafts and one with 1.  A width whose graphs are not captured yet
-    //   also pays the mean capture time per missing graph, spread over the rounds left in the call.
+    //   measured.  A bucket without measurements first runs one round with min(D, 3) drafts and one with 1.  A width whose graphs are
+    //   not captured yet also pays the mean capture time per missing graph, spread over the rounds left in the call.
     //   E(d) = 1 + sum over k <= d of alpha_1 .. alpha_k, alpha_k the acceptance probability of draft position k given 1 .. k-1 were
-    //   accepted: decayed counts per position (window ~25 trials); positions from 2 on are shrunk (2 trials) to their pooled rate (similar for all
-    //   of them), which is shrunk to 0.9 alpha_1.  Every 8th round drafts one more than the choice (a probe), so the rates of positions
-    //   beyond it stay current; a plain round needs no rates, and every 8th one in a row drafts one token instead.
-    //   The rate E(d) / T(d) is then moved toward the rate measured in rounds with d drafts (tokens kept per second, decayed counts,
-    //   window ~20 rounds, weight n / (n + 8)): which positions fail depends on the text and on where rounds start, which the per-position
-    //   rates do not capture (on repetitive text one width can keep a hard token out of the drafts).
+    //   accepted: counts per position, decayed every round (window ~33 rounds, so a position not drafted lately falls back to its
+    //   prior); positions from 2 on are shrunk (2 trials) to their pooled rate (similar for all of them), which is shrunk to 0.9 alpha_1.
+    //   Every 8th round drafts one more than the choice (a probe, unless far worse), so the rates beyond it stay current; a plain round
+    //   needs no rates, and every 8th one in a row drafts one token instead.
+    //   The rate E(d) / T(d) is then moved toward the rate measured in rounds with d drafts (tokens kept per second; counts decayed
+    //   every round, window ~20 rounds, weight n / (n + 8), so a width not chosen lately falls back to the model): which positions fail
+    //   depends on the text and on where rounds start, which the per-position rates do not capture (on repetitive text one width can
+    //   keep a hard token out of the drafts).
     // TR_SPEC_NOPLAIN=1: never plain.  TR_SPEC_TRACE=1: one line per round on stderr.
     static const bool adapt = getenv("TR_SPEC_FIXED") == nullptr;
     static const bool plain_ok = getenv("TR_SPEC_NOPLAIN") == nullptr;
@@ -3121,7 +3123,9 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     // sm_75 (emulated tensor cores): where small steps use dp4a and wider ones the tensor-core kernel, the cost jumps at the switch and
     // wider steps do not pay; adaptive drafting stays below the switch
     if (adapt && e->cc < 80 && g_mma_min > 2 && D > g_mma_min - 2) D = g_mma_min - 2;
-    for (int k = 0; k < KREC; ++k) { e->sp_s[k] *= 0.25; e->sp_c[k] *= 0.25; e->sp_kk[k] *= 0.25; e->sp_tt[k] *= 0.25; e->sp_nn[k] *= 0.25; }   // earlier calls (other text) count less
+    for (int k = 0; k < KREC; ++k) {                            // earlier calls (other text) count less
+        e->sp_s[k] *= 0.25; e->sp_c[k] *= 0.25; e->sp_kk[k] *= 0.25; e->sp_tt[k] *= 0.25; e->sp_nn[k] *= 0.25;
+    }
     auto bucket = [](int p) { int b = 0; while (b < 7 && (1024 << b) <= p) ++b; return b; };
     // T(d) in bucket b; < 0 when nothing is measured there
     auto cost = [&](int b, int d) -> double {
@@ -3219,11 +3223,12 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         }
         if (trace) fprintf(stderr, " a %d\n", a);
         const int kept = 1 + a;
-        e->sp_kk[dr] = 0.95 * e->sp_kk[dr] + kept; e->sp_tt[dr] = 0.95 * e->sp_tt[dr] + t_round; e->sp_nn[dr] = 0.95 * e->sp_nn[dr] + 1;
+        for (int d = 0; d < KREC; ++d) { e->sp_kk[d] *= 0.95; e->sp_tt[d] *= 0.95; e->sp_nn[d] *= 0.95; e->sp_s[d] *= 0.97; e->sp_c[d] *= 0.97; }
+        e->sp_kk[dr] += kept; e->sp_tt[dr] += t_round; e->sp_nn[dr] += 1;
         e->commit(K, kept);
         rounds++; accepted += a; kept_total += kept;
         e->spec_hist[a] += 1;
-        for (int k = 1; k <= std::min(a + 1, dr); ++k) { e->sp_s[k - 1] = 0.96 * e->sp_s[k - 1] + (k <= a ? 1.0 : 0.0); e->sp_c[k - 1] = 0.96 * e->sp_c[k - 1] + 1; }
+        for (int k = 1; k <= std::min(a + 1, dr); ++k) { e->sp_s[k - 1] += k <= a ? 1.0 : 0.0; e->sp_c[k - 1] += 1; }
         e->mtp_catchup(e->hlast, nullptr, a, pos + 1, e->tok_rows + 1120);
         CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) a * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
         if (timed) { e->sync(); t_prev = tnow(); e->spec_hist[10] += tsec(t0, t_prev); e->spec_hist[12] += 1; }
