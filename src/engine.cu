@@ -272,8 +272,17 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
     const u32 word = (q[0] & 255) | ((q1 & 255) << 8) | ((q2 & 255) << 16) | ((u32) q[3] << 24);
     if (a.wide == 1) {                                          // the group's block of mvm_wide_kernel: copied verbatim into shared memory
         u32* gb = (u32*) a.A + (size_t) gg * KMAX * 35;
-        wd = (wd >> 3) * 8 + (wd & 3) * 2 + ((wd >> 2) & 1);    // records [sub-block][token][k & 3][k >> 2]
-        gb[((wd >> 3) * KMAX + k) * 8 + (wd & 7)] = word;
+        if (el < 80) {                                          // records [sub-block][token][k & 3][k >> 2]
+            wd = (wd >> 3) * 8 + (wd & 3) * 2 + ((wd >> 2) & 1);
+            gb[((wd >> 3) * KMAX + k) * 8 + (wd & 7)] = word;
+        } else {                                                // elements 80.. in the order of wide_decode: two pairs of two
+            int tg, j, hf, ls;                                  // (lane tig, sub-block, first / second word, byte pair)
+            if (el < 120) { const int n = (el - 80) >> 3; tg = ((el - 80) & 7) >> 1; j = n < 2 ? 2 : 3; hf = n < 2 || n == 4; ls = n < 4 ? n & 1 : 0; }
+            else { tg = (el - 120) >> 1; j = 3; hf = 1; ls = 1; }
+            unsigned short* gh = (unsigned short*) gb;
+#pragma unroll
+            for (int p = 0; p < 2; ++p) gh[(((j * KMAX + k) * 8 + (tg + p) * 2 + hf) << 1) + ls] = (unsigned short) ((q[2 * p] & 255) | ((q[2 * p + 1] & 255) << 8));
+        }
         const int gsum = sum + __shfl_xor_sync(0xFFFFFFFFu, sum, 8), gs = gsum + __shfl_xor_sync(0xFFFFFFFFu, gsum, 16);
         if ((tid & 31) == 0) {                                  // token pairs: accumulator starts 1.5 * 2^23 - (sum of the group's
             u32* pr = gb + 32 * KMAX + (k >> 1) * 4 + (k & 1);  // values) as bits { c(t0), c(t1), c(t0), c(t1) }, then scales { d(t0), d(t1) }
@@ -786,11 +795,11 @@ __global__ __launch_bounds__(NT) void abl_kernel(const u32* W, const signed char
 // the A fragments of INT8 mma (m16n8k32), so a decoded weight serves all of the warp's tokens without a round trip through shared memory.
 // Per 128-column group, the activation records and scales and (sm_80+) the raw weights of the block's rows are staged in shared memory
 // by cp.async, WIDE_NSTAGE groups ahead; sm_75 stages the activations through registers and loads the weights into registers.
-// Per row, lane (gid, tig) of a fragment (rows gid and gid + 8) decodes raw word tig (bytes 4 tig .. 4 tig + 3), word 4 + (tig & 1)
-// (bytes 16..23) and word 6 (bytes 24, 25 and the scale); its k-slots of the four 32-element sub-blocks are
+// Per row, lane (gid, tig) of a fragment (rows gid and gid + 8) decodes raw word tig (bytes 4 tig .. 4 tig + 3), bytes 16 + 2 tig,
+// 17 + 2 tig and step tig of bytes 24, 25 (each byte once per row); its k-slots of the four 32-element sub-blocks are
 //   sub-block 0: steps 0, 1 of word tig                 sub-block 1: steps 2, 3 of word tig
-//   sub-block 2: step 4 of word tig, step tig >> 1 of word 4 + (tig & 1)
-//   sub-block 3: step 2 + (tig >> 1) of word 4 + (tig & 1), then step 4 of it (tig < 2) or the digits of bytes 24, 25 (tig >= 2),
+//   sub-block 2: step 4 of word tig, steps 0, 1 of its two bytes
+//   sub-block 3: steps 2, 3 of its two bytes, then step 4 of them and step tig of bytes 24, 25,
 // which is the order of prep's wide records ([sub-block][tig]{first, second word}).  The digits stay unsigned (0, 1, 2).  Wide steps
 // quantise the activations with one scale per token and 128-element group (narrow steps: per 32), so the four sub-blocks of a group
 // accumulate in the mma's int32 accumulator, which starts at 1.5 * 2^23 - (the sum of the token's values in the group, from prep):
@@ -871,13 +880,15 @@ __device__ __forceinline__ void wide_decode(const u32 wt, const u32 w45, const u
     u32 lo = wt & 0x00FF00FFu, hi = (wt >> 8) & 0x00FF00FFu;
     DIGIT_STEP(lo, hi, X[0]) DIGIT_STEP(lo, hi, Y[0]) DIGIT_STEP(lo, hi, X[1]) DIGIT_STEP(lo, hi, Y[1])
     X[2] = __byte_perm(lo * 3u, hi * 3u, 0x7531);
-    u32 l2 = w45 & 0x00FF00FFu, h2 = (w45 >> 8) & 0x00FF00FFu, e0, e1, e2, e3;
-    DIGIT_STEP(l2, h2, e0) DIGIT_STEP(l2, h2, e1) DIGIT_STEP(l2, h2, e2) DIGIT_STEP(l2, h2, e3)
-    const u32 e4 = __byte_perm(l2 * 3u, h2 * 3u, 0x7531);
-    u32 v = __byte_perm(w6, 0u, 0x4140);                        // bytes 24, 25 in 16-bit lanes
-    const u32 t0 = v * 3u; v = t0 & 0x00FF00FFu; const u32 t1 = v * 3u; v = t1 & 0x00FF00FFu; const u32 t2 = v * 3u; v = t2 & 0x00FF00FFu; const u32 t3 = v * 3u;
-    const u32 wl = __byte_perm(odd ? t2 : t0, odd ? t3 : t1, 0x7531);   // elements 120 + 4 (tig & 1) .. + 3
-    Y[2] = up ? e1 : e0; X[3] = up ? e3 : e2; Y[3] = up ? wl : e4;
+    // bytes 16 + 2 tig, 17 + 2 tig (elements 80 + 2 tig + 8 n, + 1) in 16-bit lanes: five steps
+    u32 v = __byte_perm(w45, 0u, odd ? 0x4342 : 0x4140);
+    const u32 p0 = v * 3u; v = p0 & 0x00FF00FFu; const u32 p1 = v * 3u; v = p1 & 0x00FF00FFu; const u32 p2 = v * 3u; v = p2 & 0x00FF00FFu;
+    const u32 p3 = v * 3u; v = p3 & 0x00FF00FFu; const u32 p4 = v * 3u;
+    // bytes 24, 25 (elements 120 + 2 s, + 1 at step s): step tig
+    u32 x = __byte_perm(w6, 0u, 0x4140);
+    const u32 s0 = x * 3u; x = s0 & 0x00FF00FFu; const u32 s1 = x * 3u; x = s1 & 0x00FF00FFu; const u32 s2 = x * 3u; x = s2 & 0x00FF00FFu; const u32 s3 = x * 3u;
+    const u32 sw = up ? (odd ? s3 : s2) : (odd ? s1 : s0);
+    Y[2] = __byte_perm(p0, p1, 0x7531); X[3] = __byte_perm(p2, p3, 0x7531); Y[3] = __byte_perm(p4, sw, 0x7531);
     d = __half2float(__ushort_as_half((unsigned short) (w6 >> 16)));
 }
 
@@ -908,7 +919,7 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
     // word 0 of group 0 of a row (rows past yrows read row 0; their outputs are not stored)
     auto wrow = [&](const int r) -> const u32* { const int rr = r < yrows ? r : 0; return W + (size_t) (rr / CH) * G * 7 * CH + (rr % CH); };
     const bool up = (tig >> 1) != 0, odd = (tig & 1) != 0;
-    const int w45 = 4 + (tig & 1);
+    const int w45 = 4 + (tig >> 1);                             // the word that holds bytes 16 + 2 tig, 17 + 2 tig
     // activation piece i (< PA) of a stage: offset in the group's block.  Tokens past K are staged too (whatever the buffer holds):
     // tokens are independent columns of the products, and their results are not stored
     auto aoff = [&](const int i) -> int { return i < ACT ? (i / (2 * TOK)) * 2 * KMAX + i % (2 * TOK) : (i < ACT + TOK / 2 ? 8 * KMAX + (i - ACT) : 8 * KMAX + KMAX / 2 + (i - ACT - TOK / 2)); };
@@ -1311,34 +1322,64 @@ __global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int p
 #define GDN_TT 32                                               // tokens staged at a time
 #endif
 #ifndef GDN_NTH
-#define GDN_NTH 256                                             // threads per block (8 per column)
+#define GDN_NTH 256                                             // threads per block (GDN_L per column)
+#endif
+#ifndef GDN_L
+#define GDN_L 8                                                 // lanes per column (each holds 128 / GDN_L state rows)
+#endif
+#ifndef GDN_CPT
+#define GDN_CPT 1                                               // columns per thread (sharing its keys and queries)
 #endif
 template <int TT, int NTH>
 __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
                                                        const float* S_in, float* S_out, float* out, int K) {
+    // block: NC columns of one head.  L lanes per column group; lane j holds rows 4 j + 4 L i + (0..3), i < NR / 4, of CPT columns
+    // (cl + NTH / L * cc), which share the lane's keys and queries (loaded from shared memory once for all of them)
+    constexpr int L = GDN_L, CPT = GDN_CPT, NR = 128 / L, NG = NTH / L, NC = NG * CPT;
     __shared__ __align__(16) float sk[TT][128];
     __shared__ __align__(16) float sq[TT][128];
-    __shared__ float sv[TT][NTH / 8], sg[TT], sbt[TT], skq[TT];
-    // block: NTH / 8 columns of one head; 8 lanes per column, lane j of a column holds rows 4 j + 32 i + (0..3), i = 0..3
-    constexpr int NC = NTH / 8;
-    const int h = blockIdx.x, cgrp = blockIdx.y, tid = threadIdx.x, sub = tid & 7, cl = tid >> 3;
-    const int col = cgrp * NC + cl, nk = h % 16;
-    const float* Sr = S_in + ((size_t) h * 128 + col) * 128;
-    float s_[16];
+    __shared__ float sv[TT][NC], sg[TT], sbt[TT], skq[TT];
+    const int h = blockIdx.x, cgrp = blockIdx.y, tid = threadIdx.x, sub = tid % L, cl = tid / L;
+    const int nk = h % 16;
+    float s_[CPT][NR];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) { const float4 v = *(const float4*) (Sr + 32 * i + 4 * sub); s_[4 * i] = v.x; s_[4 * i + 1] = v.y; s_[4 * i + 2] = v.z; s_[4 * i + 3] = v.w; }
+    for (int cc = 0; cc < CPT; ++cc) {
+        const float* Sr = S_in + ((size_t) h * 128 + cgrp * NC + cc * NG + cl) * 128;
+#pragma unroll
+        for (int i = 0; i < NR / 4; ++i) { const float4 v = *(const float4*) (Sr + 4 * L * i + 4 * sub); s_[cc][4 * i] = v.x; s_[cc][4 * i + 1] = v.y; s_[cc][4 * i + 2] = v.z; s_[cc][4 * i + 3] = v.w; }
+    }
+    // the next chunk's keys, queries, values and gate inputs are loaded into registers while the current chunk is processed
+    constexpr int NK4 = TT * 32 / NTH, NV = TT * NC / NTH;      // float4 of keys (and of queries), values per thread
+    static_assert(TT * 32 % NTH == 0 && TT * NC % NTH == 0 && TT <= NTH, "gdn staging");
+    float4 pk[NK4], pq[NK4]; float pv[NV], pb = 0.0f, pa = 0.0f;
+    auto fetch = [&](const int k0) {
+#pragma unroll
+        for (int c = 0; c < NK4; ++c) {
+            const int i = tid + c * NTH, t = i >> 5, e = (i & 31) * 4;
+            if (k0 + t < K) { const float* qk = qkv + (size_t) (k0 + t) * QKV; pk[c] = *(const float4*) (qk + 2048 + nk * 128 + e); pq[c] = *(const float4*) (qk + nk * 128 + e); }
+        }
+#pragma unroll
+        for (int c = 0; c < NV; ++c) {
+            const int i = tid + c * NTH, t = i / NC;
+            if (k0 + t < K) pv[c] = qkv[(size_t) (k0 + t) * QKV + 4096 + h * 128 + cgrp * NC + i % NC];
+        }
+        if (tid < TT && k0 + tid < K) { pb = g_raw[(k0 + tid) * GATE96 + h]; pa = g_raw[(k0 + tid) * GATE96 + 48 + h]; }
+    };
+    fetch(0);
     for (int k0 = 0; k0 < K; k0 += TT) {
         const int nt = min(TT, K - k0);
-        for (int i = tid; i < TT * 128; i += NTH) {
-            const int t = i >> 7, e = i & 127;
-            if (t < nt) { const float* qk = qkv + (size_t) (k0 + t) * QKV; sk[t][e] = qk[2048 + nk * 128 + e]; sq[t][e] = qk[nk * 128 + e]; }
+#pragma unroll
+        for (int c = 0; c < NK4; ++c) {
+            const int i = tid + c * NTH, t = i >> 5, e = (i & 31) * 4;
+            if (t < nt) { *(float4*) &sk[t][e] = pk[c]; *(float4*) &sq[t][e] = pq[c]; }
         }
-        for (int i = tid; i < TT * NC; i += NTH) if (i / NC < nt) sv[i / NC][i % NC] = qkv[(size_t) (k0 + i / NC) * QKV + 4096 + h * 128 + cgrp * NC + i % NC];
+#pragma unroll
+        for (int c = 0; c < NV; ++c) { const int i = tid + c * NTH; if (i / NC < nt) sv[i / NC][i % NC] = pv[c]; }
         if (tid < nt) {
-            const int k = k0 + tid;
-            sbt[tid] = 1.0f / (1.0f + expf(-g_raw[k * GATE96 + h]));
-            sg[tid] = expf(ssm_a[h] * softplus_f(g_raw[k * GATE96 + 48 + h] + dt_bias[h]));
+            sbt[tid] = 1.0f / (1.0f + expf(-pb));
+            sg[tid] = expf(ssm_a[h] * softplus_f(pa + dt_bias[h]));
         }
+        if (k0 + TT < K) fetch(k0 + TT);
         __syncthreads();
         for (int t = tid >> 5; t < nt; t += NTH / 32) {
             float p = 0;
@@ -1349,26 +1390,44 @@ __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const f
         }
         __syncthreads();
         for (int t = 0; t < nt; ++t) {
-            float kr[16], a = 0, c = 0;
+            float kr[NR], qr[NR], a[CPT], c[CPT];
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float4 kv = *(const float4*) &sk[t][32 * i + 4 * sub], qv = *(const float4*) &sq[t][32 * i + 4 * sub];
+            for (int i = 0; i < NR / 4; ++i) {
+                const float4 kv = *(const float4*) &sk[t][4 * L * i + 4 * sub], qv = *(const float4*) &sq[t][4 * L * i + 4 * sub];
                 kr[4 * i] = kv.x; kr[4 * i + 1] = kv.y; kr[4 * i + 2] = kv.z; kr[4 * i + 3] = kv.w;
-                a += s_[4 * i] * kv.x + s_[4 * i + 1] * kv.y + s_[4 * i + 2] * kv.z + s_[4 * i + 3] * kv.w;
-                c += s_[4 * i] * qv.x + s_[4 * i + 1] * qv.y + s_[4 * i + 2] * qv.z + s_[4 * i + 3] * qv.w;
+                qr[4 * i] = qv.x; qr[4 * i + 1] = qv.y; qr[4 * i + 2] = qv.z; qr[4 * i + 3] = qv.w;
             }
 #pragma unroll
-            for (int o = 4; o > 0; o >>= 1) { a += __shfl_xor_sync(0xFFFFFFFFu, a, o); c += __shfl_xor_sync(0xFFFFFFFFu, c, o); }
-            const float gv = sg[t], delta = (sv[t][cl] - gv * a) * sbt[t];
+            for (int cc = 0; cc < CPT; ++cc) {
+                a[cc] = 0; c[cc] = 0;
 #pragma unroll
-            for (int r = 0; r < 16; ++r) s_[r] = gv * s_[r] + kr[r] * delta;
-            if (sub == 0 && out) out[(size_t) (k0 + t) * D_INNER + h * 128 + col] = (gv * c + delta * skq[t]) * 0.088388347648318447f;
+                for (int i = 0; i < NR / 4; ++i) {
+                    const float* sr = &s_[cc][4 * i];
+                    a[cc] += sr[0] * kr[4 * i] + sr[1] * kr[4 * i + 1] + sr[2] * kr[4 * i + 2] + sr[3] * kr[4 * i + 3];
+                    c[cc] += sr[0] * qr[4 * i] + sr[1] * qr[4 * i + 1] + sr[2] * qr[4 * i + 2] + sr[3] * qr[4 * i + 3];
+                }
+            }
+#pragma unroll
+            for (int o = L / 2; o > 0; o >>= 1)
+#pragma unroll
+                for (int cc = 0; cc < CPT; ++cc) { a[cc] += __shfl_xor_sync(0xFFFFFFFFu, a[cc], o); c[cc] += __shfl_xor_sync(0xFFFFFFFFu, c[cc], o); }
+            const float gv = sg[t], bt = sbt[t], kq = skq[t];
+#pragma unroll
+            for (int cc = 0; cc < CPT; ++cc) {
+                const float delta = (sv[t][cc * NG + cl] - gv * a[cc]) * bt;
+#pragma unroll
+                for (int r = 0; r < NR; ++r) s_[cc][r] = gv * s_[cc][r] + kr[r] * delta;
+                if (sub == 0 && out) out[(size_t) (k0 + t) * D_INNER + h * 128 + cgrp * NC + cc * NG + cl] = (gv * c[cc] + delta * kq) * 0.088388347648318447f;
+            }
         }
         __syncthreads();
     }
-    float* Sw = S_out + ((size_t) h * 128 + col) * 128;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) *(float4*) (Sw + 32 * i + 4 * sub) = make_float4(s_[4 * i], s_[4 * i + 1], s_[4 * i + 2], s_[4 * i + 3]);
+    for (int cc = 0; cc < CPT; ++cc) {
+        float* Sw = S_out + ((size_t) h * 128 + cgrp * NC + cc * NG + cl) * 128;
+#pragma unroll
+        for (int i = 0; i < NR / 4; ++i) *(float4*) (Sw + 4 * L * i + 4 * sub) = make_float4(s_[cc][4 * i], s_[cc][4 * i + 1], s_[cc][4 * i + 2], s_[cc][4 * i + 3]);
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2744,7 +2803,7 @@ struct Engine {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
                 P("gate", (gate_wide_kernel<<<dim3(12, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
                 P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
-                P("gdn", (gdn_wide_kernel<GDN_TT, GDN_NTH><<<dim3(48, 128 / (GDN_NTH / 8)), GDN_NTH, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
+                P("gdn", (gdn_wide_kernel<GDN_TT, GDN_NTH><<<dim3(48, 128 / (GDN_NTH / GDN_L * GDN_CPT)), GDN_NTH, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
             } else {
                 if (!gfuse) P("gate", klaunch(true, gate_kernel, dim3(96, (K + 7) / 8), dim3(256), 0, st, (const float*) rx, (const ssq_t*) sA, (const float*) y.attn_norm, (const half*) y.wb, (const half*) y.wa, y.g_raw, K));
                 P("conv+gdn", conv_gdn(y, K, nullptr, K > KREC ? nullptr : y.rec_conv, true));
