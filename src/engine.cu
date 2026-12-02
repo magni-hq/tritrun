@@ -419,8 +419,8 @@ template <int RPT> struct VecW;
 template <> struct VecW<1> { typedef u32 T; __device__ static __forceinline__ u32 at(const u32& v, int) { return v; } };
 template <> struct VecW<2> { typedef uint2 T; __device__ static __forceinline__ u32 at(const uint2& v, int j) { return j ? v.y : v.x; } };
 template <> struct VecW<4> { typedef uint4 T; __device__ static __forceinline__ u32 at(const uint4& v, int j) { return j == 0 ? v.x : (j == 1 ? v.y : (j == 2 ? v.z : v.w)); } };
-// weight loads: LP 0 plain, 1 read-only path, 2 streaming (evict first), 3 no L1 allocation, 4 L2 evict-first policy (sm_80+).
-// The weights are read once per step: not allocating them in L1 is worth 5-12% on sm_86 / sm_120 (3 and 4 are plain loads on sm_75).
+// weight loads: LP 0 plain, 3 no L1 allocation (sm_80+; plain on sm_75).  The weights are read once per step; on whole decode
+// steps of an A10 not allocating them in L1 is worth ~1% at K = 1 and 2.5% at K = 4 (no difference on the RTX 5090).
 #ifndef MVM_LP
 #define MVM_LP 3
 #endif
@@ -430,33 +430,21 @@ __device__ __forceinline__ void grid_dep_wait() {
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 }
-#if __CUDA_ARCH__ >= 800
-__device__ __forceinline__ unsigned long long l2_evict_first() { unsigned long long p; asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p)); return p; }
-#endif
 template <int LP> __device__ __forceinline__ u32 ldw(const u32* p) {
-    if (LP == 1) return __ldg(p);
-    if (LP == 2) return __ldcs(p);
 #if __CUDA_ARCH__ >= 800
     if (LP == 3) { u32 r; asm("ld.global.nc.L1::no_allocate.u32 %0, [%1];" : "=r"(r) : "l"(p)); return r; }
-    if (LP == 4) { u32 r; asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(r) : "l"(p), "l"(l2_evict_first())); return r; }
 #endif
     return *p;
 }
 template <int LP> __device__ __forceinline__ uint2 ldw(const uint2* p) {
-    if (LP == 1) return __ldg(p);
-    if (LP == 2) return __ldcs(p);
 #if __CUDA_ARCH__ >= 800
     if (LP == 3) { uint2 r; asm("ld.global.nc.L1::no_allocate.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p)); return r; }
-    if (LP == 4) { uint2 r; asm("ld.global.nc.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;" : "=r"(r.x), "=r"(r.y) : "l"(p), "l"(l2_evict_first())); return r; }
 #endif
     return *p;
 }
 template <int LP> __device__ __forceinline__ uint4 ldw(const uint4* p) {
-    if (LP == 1) return __ldg(p);
-    if (LP == 2) return __ldcs(p);
 #if __CUDA_ARCH__ >= 800
     if (LP == 3) { uint4 r; asm("ld.global.nc.L1::no_allocate.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p)); return r; }
-    if (LP == 4) { uint4 r; asm("ld.global.nc.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;" : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p), "l"(l2_evict_first())); return r; }
 #endif
     return *p;
 }
@@ -588,8 +576,8 @@ __device__ __forceinline__ void group_dot(const V (&w)[7], const u32* sA, const 
 
 // (no minimum block count in the launch bounds: with one, ptxas assumes a single block per SM and spends up to twice the registers)
 template <int K, int NT, int RPT, int PFD, int LP, bool GT>
-__global__ __launch_bounds__(NT) void mvm_vec_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
-                                                     const int G, const int parts, const int yrows, const ssq_t* ss, const GateArgs ga) {
+__device__ __forceinline__ void mvm_vec_body(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
+                                             const int G, const int parts, const int yrows, const ssq_t* ss, const GateArgs& ga) {
     typedef typename VecW<RPT>::T V;
     extern __shared__ __align__(16) u32 sA[];
     const int gmax = (G + parts - 1) / parts;
@@ -645,6 +633,17 @@ __global__ __launch_bounds__(NT) void mvm_vec_kernel(const u32* W, const signed 
         else if (RPT == 2) *(float2*) yk = make_float2(acc[0][k] * ir[k], acc[RPT > 1 ? 1 : 0][k] * ir[k]);
         else yk[0] = acc[0][k] * ir[k];
     }
+}
+template <int K, int NT, int RPT, int PFD, int LP, bool GT>
+__global__ __launch_bounds__(NT) void mvm_vec_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
+                                                     const int G, const int parts, const int yrows, const ssq_t* ss, const GateArgs ga) {
+    mvm_vec_body<K, NT, RPT, PFD, LP, GT>(W, A, d8, sa, Y, G, parts, yrows, ss, ga);
+}
+// the same with a minimum of MB blocks per SM (caps the registers at 64K / (NT MB))
+template <int K, int NT, int RPT, int PFD, int LP, bool GT, int MB>
+__global__ __launch_bounds__(NT, MB) void mvm_vec_kernel_mb(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
+                                                            const int G, const int parts, const int yrows, const ssq_t* ss, const GateArgs ga) {
+    mvm_vec_body<K, NT, RPT, PFD, LP, GT>(W, A, d8, sa, Y, G, parts, yrows, ss, ga);
 }
 
 #ifdef MVM_ABL
@@ -1536,7 +1535,7 @@ static std::vector<float> to_f32(const gguf::Tensor& t) {
 
 struct Engine {
     gguf::File f;
-    int ctx = 4096, n_vocab = 248320, n_sm = 40, wide_cap = 1 << 30;
+    int ctx = 4096, n_vocab = 248320, n_sm = 40, cc = 75, wide_cap = 1 << 30;
     std::vector<Layer> L;
     Mvm out;                                         // lm head
     Mtp mtp;
@@ -1617,7 +1616,7 @@ struct Engine {
     void load(const char* path, int ctx_, bool with_mtp) {
         f.open(path);
         ctx = ctx_;
-        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; }
+        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc = pr.major * 10 + pr.minor; }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
         const auto& vw = f.kv.at("prism.hadamard.sign_widths").nums; const auto& sv = f.kv.at("prism.hadamard.sign_values").nums;
         size_t o = 0;
@@ -1808,7 +1807,11 @@ struct Engine {
 #define MVM_K8_PFD 0
 #endif
 #define MVM_GO_(KK, ...) MVM_GO(KK, __VA_ARGS__)
+#define MVM_GO_MB(KK, NT, RPT, PFD, MB) { const int nb = yrows / ((NT) * (RPT)); ga.gy = ga.out ? (GATE96 + nb - 1) / nb : 0; \
+        if (ga.gy) mvm_vec_kernel_mb<KK, NT, RPT, PFD, MVM_LP, true, MB><<<dim3(nb, parts + ga.gy), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); \
+        else mvm_vec_kernel_mb<KK, NT, RPT, PFD, MVM_LP, false, MB><<<dim3(nb, parts), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); }
         if (K == 1 && n_sm >= 128) MVM_GO_(1, MVM_K1_BIG)
+        else if (K == 1 && cc < 80) MVM_GO_MB(1, MVM_K1_NT, MVM_K1_RPT, MVM_K1_PFD, 8)      // sm_75: 64 registers, 8 blocks per SM (-1.3%)
         else if (K == 1) MVM_GO(1, MVM_K1_NT, MVM_K1_RPT, MVM_K1_PFD)
         else if (K == 2) MVM_GO(2, MVM_K2_NT, MVM_K2_RPT, MVM_K2_PFD)
         else if (K <= 4) MVM_GO(4, MVM_K4_NT, MVM_K4_RPT, MVM_K4_PFD)

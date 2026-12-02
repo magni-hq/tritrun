@@ -3,6 +3,8 @@
 // that every variant's partial sums are bit-identical to the reference kernel's.  Built and run by bench/mvm_lab.py.
 //   lab [shapes=A_dn,A_at,B,C,D,LM] [K=1,2] [variants=base,...] [parts=p1,p2,..] [reps=3] [iso]
 // parts: column partitions to sweep instead of the engine's choice; iso: also time single launches with the L2 flushed before each
+// Caution: cycling copies of one matrix does not reproduce a decode step (on the RTX 5090 the lab showed 12% for the no-L1-allocate
+// loads, the step 0%): decide on whole steps with bench/mvm_steps.py; use the lab for bit-exactness and first screening.
 #include "engine.cu"
 #include <cinttypes>
 
@@ -85,6 +87,7 @@ static std::vector<Variant> variants() {
     std::vector<Variant> v;
 #define VB(K, NT, RPT, PF) v.push_back({ "base", K, go_base<K, NT, RPT, PF>, fn_base<K, NT, RPT, PF>() });
     VB(1, 256, 1, true) VB(2, 256, 1, true) VB(4, 128, 4, false) VB(8, 256, 4, false)
+// LP: weight load policy (0 plain, 3 no L1 allocation on sm_80+)
 #define VV(K, NT, RPT, PFD, LP) v.push_back({ "v" #NT "x" #RPT "p" #PFD "l" #LP, K, go_vec<K, NT, RPT, PFD, LP>, fn_vec<K, NT, RPT, PFD, LP>() });
 #define VA(NT, RPT, PFD, MODE) v.push_back({ "abl" #MODE "_" #NT "x" #RPT "p" #PFD, 1, go_abl<NT, RPT, PFD, MODE>, fn_abl<NT, RPT, PFD, MODE>() });
 #ifndef LAB_SET
@@ -92,17 +95,16 @@ static std::vector<Variant> variants() {
 #endif
 #if LAB_SET == 0
     VV(1, 256, 1, 1, 0) VV(1, 128, 2, 1, 0) VV(1, 64, 4, 1, 0) VV(1, 128, 4, 1, 0) VV(1, 256, 4, 1, 0) VV(1, 64, 4, 2, 0) VV(1, 128, 4, 2, 0) VV(1, 128, 2, 2, 0) VV(1, 64, 4, 3, 0)
-    VV(1, 64, 4, 1, 1) VV(1, 64, 4, 1, 2) VV(1, 64, 4, 1, 3) VV(1, 64, 4, 1, 4)
+    VV(1, 64, 4, 1, 3) VV(1, 128, 2, 1, 3) VV(1, 256, 1, 1, 3)
     VV(2, 256, 1, 1, 0) VV(2, 128, 2, 1, 0) VV(2, 64, 4, 1, 0) VV(2, 128, 4, 1, 0) VV(2, 64, 4, 2, 0)
     VV(4, 128, 4, 0, 0) VV(4, 64, 4, 1, 0) VV(4, 128, 2, 1, 0) VV(4, 128, 4, 1, 0)
     VV(8, 256, 4, 0, 0) VV(8, 128, 4, 0, 0) VV(8, 64, 4, 1, 0)
 #endif
 #if LAB_SET == 2
     VV(1, 256, 1, 1, 0) VV(1, 256, 1, 1, 3) VV(1, 128, 2, 1, 0) VV(1, 128, 2, 1, 3) VV(1, 128, 2, 2, 0) VV(1, 128, 2, 2, 3) VV(1, 128, 1, 1, 3) VV(1, 64, 4, 1, 3)
-    VV(1, 128, 2, 1, 2) VV(1, 128, 2, 2, 2) VV(1, 64, 4, 1, 2)
-    VV(2, 256, 1, 1, 0) VV(2, 256, 1, 1, 3) VV(2, 128, 2, 1, 0) VV(2, 128, 2, 1, 3) VV(2, 128, 4, 1, 3) VV(2, 64, 4, 1, 3) VV(2, 128, 2, 1, 2)
-    VV(4, 128, 4, 0, 0) VV(4, 128, 4, 0, 3) VV(4, 128, 2, 1, 0) VV(4, 128, 2, 1, 3) VV(4, 128, 2, 0, 3) VV(4, 128, 2, 1, 2)
-    VV(8, 128, 4, 0, 0) VV(8, 128, 4, 0, 3) VV(8, 256, 4, 0, 3) VV(8, 128, 4, 0, 2)
+    VV(2, 256, 1, 1, 0) VV(2, 256, 1, 1, 3) VV(2, 128, 2, 1, 0) VV(2, 128, 2, 1, 3) VV(2, 128, 4, 1, 3) VV(2, 64, 4, 1, 3)
+    VV(4, 128, 4, 0, 0) VV(4, 128, 4, 0, 3) VV(4, 128, 2, 1, 0) VV(4, 128, 2, 1, 3) VV(4, 128, 2, 0, 3)
+    VV(8, 128, 4, 0, 0) VV(8, 128, 4, 0, 3) VV(8, 256, 4, 0, 3)
 #endif
 #if LAB_SET == 1
     VV(1, 256, 1, 1, 0) VV(1, 128, 2, 1, 0) VV(1, 256, 1, 2, 0) VV(1, 128, 1, 1, 0) VV(1, 512, 1, 1, 0) VV(1, 256, 2, 1, 0)
