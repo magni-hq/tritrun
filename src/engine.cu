@@ -1073,10 +1073,12 @@ __global__ __launch_bounds__(256, 1) void attn_kernel(const float* Q, const floa
 // applies the gate.  A (token, head) pair is evaluated the same way whatever the other tokens of the step are (masked positions
 // add exact zeros, chunks past a token's position leave its state unchanged), so narrow steps stay bit-identical.  The grid
 // covers the whole context; splits past the step return at once.
-// Roles: pair q (= token * 6 + head) is scored by warp q % 8, whose lanes hold 4 positions x a quarter of the dimensions; the warp
-// keeps the pair's running maximum and sum.  Values: thread owns 2 dimensions for one half of each chunk's positions.
+// The 6 query heads of a kv head are split over 6 / HB blocks (HB = 3 up to 8K of context: twice the blocks at short positions;
+// both read the same keys and values, mostly from L2).  Roles: pair q (= token * HB + head of the block) is scored by warp q % 8,
+// whose lanes hold 4 positions x a quarter of the dimensions; the warp keeps the pair's running maximum and sum.  Values: thread
+// owns 2 dimensions for one half of each chunk's positions.
 static const int AS_NT = 256, AS_TT = 4, AS_CP = 32, AS_KS = 264;  // threads; tokens per pass; positions per chunk; padded key row (halves)
-#define AS_SMEM(NB) ((AS_TT * 6 * 256 + AS_TT * 6 * AS_CP + AS_TT * 6) * 4 + (NB) * AS_CP * (AS_KS + 256) * 2)
+#define AS_SMEM(NB, HB) ((AS_TT * (HB) * 256 + AS_TT * (HB) * AS_CP + AS_TT * (HB)) * 4 + (NB) * AS_CP * (AS_KS + 256) * 2)
 __device__ __forceinline__ void as_copy16(void* s, const void* g) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((u32) __cvta_generic_to_shared(s)), "l"(g) : "memory");
@@ -1100,20 +1102,21 @@ __device__ __forceinline__ void h8_to_f(const uint4 w, float (&f)[8]) {
     t = __half22float2(*(const __half2*) &w.z); f[4] = t.x; f[5] = t.y;
     t = __half22float2(*(const __half2*) &w.w); f[6] = t.x; f[7] = t.y;
 }
-template <int NB>
+template <int NB, int AS_HB>
 __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
                                                            float* part, float2* ml, const int* posd, int pos) {
-    constexpr int NU = AS_TT * 6 / 8;                           // pairs per warp
+    constexpr int NU = (AS_TT * AS_HB + 7) / 8;                 // pairs per warp
     extern __shared__ __align__(16) float as_smem[];
     float* sQ = as_smem;                                        // [pair][256]: queries, pair = token * 6 + head of this kv head
-    float* sS = sQ + AS_TT * 6 * 256;                           // [pair][AS_CP]: exponentials of the chunk
-    float* sC = sS + AS_TT * 6 * AS_CP;                         // [pair]: rescale of the running output for this chunk
-    half* sK0 = (half*) (sC + AS_TT * 6);                       // NB x [AS_CP][AS_KS] keys, then NB x [AS_CP][256] values
+    float* sS = sQ + AS_TT * AS_HB * 256;                       // [pair][AS_CP]: exponentials of the chunk
+    float* sC = sS + AS_TT * AS_HB * AS_CP;                     // [pair]: rescale of the running output for this chunk
+    half* sK0 = (half*) (sC + AS_TT * AS_HB);                   // NB x [AS_CP][AS_KS] keys, then NB x [AS_CP][256] values
     half* sV0 = sK0 + NB * AS_CP * AS_KS;
     pdl_launch();
     pdl_wait();
     if (posd) pos = *posd;
-    const int g = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    constexpr int AS_NH = 6 / AS_HB;
+    const int g = blockIdx.x / AS_NH, hb = g * 6 + (blockIdx.x % AS_NH) * AS_HB, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int Lmax = pos + K, p0 = s * SP;                      // positions 0..Lmax-1 hold keys and values
     if (p0 >= Lmax) return;
     const int pend = min(p0 + SP, Lmax), nch = (pend - p0 + AS_CP - 1) / AS_CP;
@@ -1127,16 +1130,16 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
     const int pg = lane & 7, dq = lane >> 3;                    // scores: positions pg + 8 i, dimensions 64 dq ..
     const int vd = 2 * (tid & 127), vh = tid >> 7;              // values: dimensions vd, vd + 1; positions 16 vh .. 16 vh + 15
     for (int t0 = 0; t0 < K; t0 += AS_TT) {
-        const int nt = min(AS_TT, K - t0), np = nt * 6;
+        const int nt = min(AS_TT, K - t0), np = nt * AS_HB;
         __syncthreads();                                        // the previous pass is done with shared memory
         AS_LOAD(0, 0) as_commit();
         if (NB == 2) { if (nch > 1) AS_LOAD(1, 1) as_commit(); }
-        for (int i = tid; i < np * 64; i += AS_NT) ((float4*) sQ)[i] = ((const float4*) Q)[((size_t) (t0 + i / 384) * 24 + g * 6) * 64 + i % 384];
-        float mrun[NU], lrun[NU], acc[AS_TT * 6][2];
+        for (int i = tid; i < np * 64; i += AS_NT) ((float4*) sQ)[i] = ((const float4*) Q)[((size_t) (t0 + i / (AS_HB * 64)) * 24 + hb) * 64 + i % (AS_HB * 64)];
+        float mrun[NU], lrun[NU], acc[AS_TT * AS_HB][2];
 #pragma unroll
         for (int u = 0; u < NU; ++u) { mrun[u] = -1e30f; lrun[u] = 0.0f; }
 #pragma unroll
-        for (int q = 0; q < AS_TT * 6; ++q) acc[q][0] = acc[q][1] = 0.0f;
+        for (int q = 0; q < AS_TT * AS_HB; ++q) acc[q][0] = acc[q][1] = 0.0f;
         for (int c = 0; c < nch; ++c) {
             const int b = NB == 2 ? (c & 1) : 0, pc = p0 + c * AS_CP;
             const half* sK = sK0 + b * AS_CP * AS_KS;
@@ -1179,7 +1182,7 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
                             y += __shfl_xor_sync(0xFFFFFFFFu, y, 8);
                             y += __shfl_xor_sync(0xFFFFFFFFu, y, 16);
                             const int p = pc + pg + 8 * i;
-                            x[i] = (p < pend && p <= pos + t0 + q / 6) ? y * 0.0625f : -1e30f;
+                            x[i] = (p < pend && p <= pos + t0 + q / AS_HB) ? y * 0.0625f : -1e30f;
                             cm = fmaxf(cm, x[i]);
                         }
 #pragma unroll
@@ -1201,14 +1204,14 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
             }
             __syncthreads();                                    // exponentials and rescales visible
 #pragma unroll
-            for (int q = 0; q < AS_TT * 6; ++q) if (q < np) { const float r = sC[q]; acc[q][0] *= r; acc[q][1] *= r; }
+            for (int q = 0; q < AS_TT * AS_HB; ++q) if (q < np) { const float r = sC[q]; acc[q][0] *= r; acc[q][1] *= r; }
 #pragma unroll 2
             for (int pp = 16 * vh; pp < 16 * vh + 16; pp += 4) {
                 float2 v[4];
 #pragma unroll
                 for (int u = 0; u < 4; ++u) v[u] = __half22float2(*(const __half2*) &sV[(pp + u) * 256 + vd]);
 #pragma unroll
-                for (int q = 0; q < AS_TT * 6; ++q) if (q < np) {
+                for (int q = 0; q < AS_TT * AS_HB; ++q) if (q < np) {
                     const float4 e = *(const float4*) &sS[q * AS_CP + pp];
                     float x0 = acc[q][0], x1 = acc[q][1];
                     x0 = fmaf(e.x, v[0].x, x0); x1 = fmaf(e.x, v[0].y, x1);
@@ -1227,16 +1230,16 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
         float* sH = (float*) sK0;                               // [pair][256]
         if (vh == 1) {
 #pragma unroll
-            for (int q = 0; q < AS_TT * 6; ++q) if (q < np) *(float2*) &sH[q * 256 + vd] = make_float2(acc[q][0], acc[q][1]);
+            for (int q = 0; q < AS_TT * AS_HB; ++q) if (q < np) *(float2*) &sH[q * 256 + vd] = make_float2(acc[q][0], acc[q][1]);
         }
 #pragma unroll
-        for (int u = 0; u < NU; ++u) { const int q = warp + 8 * u; if (q < np && lane == 0) ml[((size_t) (t0 + q / 6) * 24 + g * 6 + q % 6) * smax + s] = make_float2(mrun[u], lrun[u]); }
+        for (int u = 0; u < NU; ++u) { const int q = warp + 8 * u; if (q < np && lane == 0) ml[((size_t) (t0 + q / AS_HB) * 24 + hb + q % AS_HB) * smax + s] = make_float2(mrun[u], lrun[u]); }
         __syncthreads();
         if (vh == 0) {
 #pragma unroll
-            for (int q = 0; q < AS_TT * 6; ++q) if (q < np) {
+            for (int q = 0; q < AS_TT * AS_HB; ++q) if (q < np) {
                 const float2 h = *(const float2*) &sH[q * 256 + vd];
-                *(float2*) &part[(((size_t) (t0 + q / 6) * 24 + g * 6 + q % 6) * smax + s) * 256 + vd] = make_float2(acc[q][0] + h.x, acc[q][1] + h.y);
+                *(float2*) &part[(((size_t) (t0 + q / AS_HB) * 24 + hb + q % AS_HB) * smax + s) * 256 + vd] = make_float2(acc[q][0] + h.x, acc[q][1] + h.y);
             }
         }
     }
@@ -1594,7 +1597,7 @@ struct Engine {
     ssq_t* ssq = nullptr;                            // [2*64+2][KMAX] sums of squares, one slot per norm input
     ssq_t* slot(int s) { return ssq + (size_t) s * KMAX; }
     float rope_base = 1e7f;
-    int asp = 128, asmax = 32, as_nb = 1, cc_major = 0; float2* aml = nullptr;  // narrow-step attention: positions per split, splits for the whole context, (max, sum) per split
+    int asp = 128, asmax = 32, as_nb = 1, as_hb = 3, cc_major = 0; float2* aml = nullptr;  // narrow-step attention: positions per split, splits for the whole context, (max, sum) per split
     int cur = 0;                                     // active recurrent-state copy
     size_t dev_bytes = 0;
 
@@ -1735,8 +1738,14 @@ struct Engine {
         wide_cap = 0; for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) wide_cap = std::max(wide_cap, m->yrows);
         asp = AS_CP * ((ctx + 64 * AS_CP - 1) / (64 * AS_CP)); asmax = (ctx + asp - 1) / asp;     // at most 64 splits
         as_nb = cc_major >= 8 ? 2 : 1;                     // cp.async double buffering from sm_80
-        if (as_nb == 2) CK(cudaFuncSetAttribute(attn_split_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2)));
-        else CK(cudaFuncSetAttribute(attn_split_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1)));
+        as_hb = ctx <= 8192 ? 3 : 6;                       // query heads per block: more blocks at short contexts, less L2 traffic at long ones
+        if (as_nb == 2) {
+            CK(cudaFuncSetAttribute(attn_split_kernel<2, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2, 3)));
+            CK(cudaFuncSetAttribute(attn_split_kernel<2, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2, 6)));
+        } else {
+            CK(cudaFuncSetAttribute(attn_split_kernel<1, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1, 3)));
+            CK(cudaFuncSetAttribute(attn_split_kernel<1, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1, 6)));
+        }
         CK(cudaMalloc(&aml, (size_t) 8 * 24 * asmax * sizeof(float2)));
         { size_t mx = (size_t) 8 * 24 * asmax * 256;        // also holds the split attention's partial outputs
           for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, KMAX }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); }
@@ -1877,8 +1886,10 @@ struct Engine {
 #define P(name, ...) { PROF_BEGIN(st); for (int _i = 0; _i < (g_prof ? g_rep : 1); ++_i) { __VA_ARGS__; } PROF_END(st, name); }
     // narrow-step attention of layer y: split partials into ybuf (free between attn_prep and mvmB), then prep mode 4 combines them
     void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl) {
-        if (as_nb == 2) klaunch(pdl, attn_split_kernel<2>, dim3(4, asmax), dim3(AS_NT), (size_t) AS_SMEM(2), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos);
-        else klaunch(pdl, attn_split_kernel<1>, dim3(4, asmax), dim3(AS_NT), (size_t) AS_SMEM(1), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos);
+#define AS_GO(NB, HB) klaunch(pdl, attn_split_kernel<NB, HB>, dim3(4 * 6 / (HB), asmax), dim3(AS_NT), (size_t) AS_SMEM(NB, HB), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos)
+        if (as_nb == 2) { if (as_hb == 3) AS_GO(2, 3); else AS_GO(2, 6); }
+        else { if (as_hb == 3) AS_GO(1, 3); else AS_GO(1, 6); }
+#undef AS_GO
     }
     void prep_attn(int K, bool pdl) {
         PrepArgs a{}; a.signs = signs[1]; a.n = D_INNER; a.G = D_INNER / 128; a.A = A; a.d8 = d8; a.sa = sa;
