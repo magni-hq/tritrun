@@ -1,0 +1,860 @@
+# perf/longattn: attention at long context, narrow steps (K <= 8, split KV) and wide steps (prefill), plus the MTP head's attention.
+# base = main 12014a1, cur = this branch; every A/B ran on one machine per card, alternating builds.  T4 / L4 / A10: Modal (CUDA 12.4);
+# RTX 5090: one rented instance (CUDA 12.8).
+# Changes (src/engine.cu):
+#  - attn_dec_kernel: narrow-step split attention on FP16 tensor cores at about FP32 accuracy (queries and probabilities split into an
+#    FP16 high part and an FP16 remainder, each multiplied separately, FP32 accumulation; keys/values are FP16 already).  Block = (kv
+#    head, split), 4 warps, all 6 query heads and up to 4 tokens per pass; two teams of 2 warps own the two 16-position halves of each
+#    32-position chunk (own online softmax, merged at the end of the split), the warps of a team split the dimensions.  Same outputs
+#    (partials + (max, sum)) as attn_split_kernel, so prep mode 4 combines them unchanged.  cp.async double buffering from sm_80;
+#    before, every thread issues all its loads before its stores (the old fallback serialised load -> store per 16 bytes).
+#    Narrow steps stay bit-identical across widths (an MMA output element depends only on its row and column).
+#    Splits: the smallest count in 24..64 whose 4 x S blocks fill whole waves of resident blocks (fewer splits = cheaper combine).
+#  - The MTP head (mtp_row, draft rows) attends through the same split kernel plus a float combine (was attn_kernel<1>: 24 blocks
+#    scanning the whole context; ~4 ms per draft row at 32K on the RTX 5090, so adaptive drafting fell to 0.8 drafts per round).
+#  - attn_wide2_kernel: wide-step (prefill) attention with the 6 query heads of a kv head in one block (HPB = 6; 3 on sm_75 for shared
+#    memory), FA2-style per-warp online softmax with the probabilities going from the score accumulators straight into P V, K/V chunks of
+#    16 positions double buffered; split over the positions so the blocks fill whole waves (attn_wide_combine merges in order).  Each
+#    key/value is read by 8 blocks of a 128-token step instead of 48.  Queries/probabilities rounded to FP16 as before.
+#  - TR_ATTN=1 / TR_WATTN=1 select main's narrow / wide kernels; TR_ASPLITS, TR_WSPLITS, TR_WHPB override the split counts / heads.
+#  - bench/attn_lab.{cu,py}: kernel lab (random KV of NL layers cycled so the L2 is cold, vs a streaming read; CPU reference and
+#    narrow-invariance checks).
+# No KV-cache quantisation was attempted (time went to the kernels above); the default numerics stay at fork level (perplexity below).
+#
+# ================= summary =================
+# attention lab, split+combine as % of a streaming read of the same KV (L=32000; K=1 / K=4), main -> this branch:
+#   T4    48% / 31%  ->  91% / 72%        L4    85% / 60%  ->  96% / 90%
+#   A10   62% / 39%  ->  96% / 89%        5090  73% / 47%  ->  95% / 89% (43 splits, as the final policy's 42; split kernel alone 104% / 96%)
+#   (16K: T4 50/31 -> 79/56 before the batched sm_75 loads; A10 62/37 -> 95/85; L4 91/62 -> 96/89; 5090 66/44 -> 87/78 with 75 splits)
+# wide attention for an 8192-token prefill (all 64 steps of 128 tokens, per layer): T4 132 -> 77 ms, L4 46.5 -> 27.9 ms,
+#   A10 48.4 -> 22.0 ms, 5090 15.3 -> 7.3 ms (17 -> 37 TFLOP/s on the A10, 54 -> 114 on the 5090)
+#
+# long-context decode tok/s (mvm_steps --longs: prompt of L tokens, 64 decoded; MTP = default adaptive up to D=3), base -> cur:
+#   card    plain 4K        plain 16K       plain 32K       MTP 4K          MTP 16K         MTP 32K
+#   5090    192.1 -> 200.6  170.2 -> 181.6  149.4 -> 163.1  302.9 -> 372.3  204.7 -> 356.3  155.5 -> 321.0
+#   A10      61.8 ->  66.1   54.3 ->  59.8   46.3 ->  53.4  124.0 -> 135.9   93.6 -> 118.7   78.7 -> 107.9
+#   L4       37.3 ->  37.9   33.8 ->  34.2   28.9 ->  30.1   80.8 ->  84.6   64.8 ->  72.9   53.9 ->  64.6
+#   T4       32.5 ->  35.2   27.6 ->  31.6   22.5 ->  28.0   61.4 ->  66.5   47.8 ->  57.3   39.3 ->  51.9
+#   (5090 MTP drafts/round at 32K: 0.79 -> 2.64; at 16K 1.30 -> 2.64)
+# short decode (mvm_steps --decode, paired prompts, ctx 4096), base -> cur, plain / MTP, peak VRAM MiB plain / MTP:
+#   5090  211.0 / 392.3 -> 211.9 / 395.1   VRAM 6420 / 6872 -> 6422 / 6882
+#   A10    69.3 / 129.1 ->  69.6 / 127.5   VRAM 6153 / 6625 -> 6155 / 6635
+#   L4     39.6 /  78.0 ->  39.6 /  76.9   VRAM 6108 / 6580 -> 6110 / 6576
+#   T4     37.5 /  63.2 ->  37.5 /  62.8   VRAM 6022 / 6494 -> 6024 / 6504
+#   Short MTP is ~1% lower on A10/L4; a second L4 run gave base 78.4, cur 77.8, cur with 64 splits 77.9, cur with TR_ATTN=1 (main's
+#   narrow and MTP attention) 77.6 / 77.8: not the decode kernels; most likely the changed prefill numerics moving draft acceptance.
+# prefill tok/s (prefill.py, real text, MTP off, two alternations), base -> cur:  512 / 2048 / 8192
+#   5090  5180 / 4672 / 4230  ->  5208 / 4749 / 4525   (8192 +7.0%)
+#   A10   1271 / 1220 / 1119  ->  1273 / 1244 / 1196   (8192 +6.9%)
+#   L4    1061 / 1006 /  936  ->  1040 / 1026 /  984   (8192 +5.1%; 512 within run-to-run noise: second pair 1049 vs 1032)
+#   T4     455 /  444 /  406  ->   480 /  466 /  426   (8192 +5..7%)
+#   peak VRAM unchanged (+2 MiB).  The +10% prefill target was not reached: attention was ~10-12% of an 8192 prefill and is now ~5%.
+# gates (final source):
+#   consistency: K=1 run-to-run 0.0, K=2/4/8 and K=2..8 all rows 0.000000 on RTX 5090, T4, L4, A10; attention vs CPU: narrow
+#     <= 5.4e-07 (main 3.1e-07), wide <= 2.7e-04 (as main)
+#   spec_test: every cur prompt 'match first-divergence at N of N' and 'all outputs identical to plain greedy' (D=0,3, orig + broad) on
+#     RTX 5090, T4, L4, A10 ('base' mismatches on the 5090 are main's own greedy differing from this branch's plain greedy)
+#   validate (5090): greedy agreement 24/24;  validate_long (5090): 32/32 for every prompt and step width, mean |dlogprob| wide
+#     0.0451 / 0.0491 / 0.0262, 1-token 0.0417 / 0.0417 / 0.0290 (fork ub=512 vs ub=64: 0.0435 / 0.0453 / 0.0296)
+#   perplexity (WikiText-2, 10,200 tokens): RTX 5090 ours 9.7154, fork 9.7107, fork ub=64 9.7167, nll diff vs fork 0.00049 +/- 0.00035
+#     (fork ub=64: 0.00062 +/- 0.00036); T4 ours 9.7153, fork 9.7154, fork ub=64 9.7145, nll diff -0.00001 +/- 0.00028
+#     (fork ub=64 -0.00009 +/- 0.00034)
+# commands: modal run bench/attn_lab.py --which t4,l4,a10 --args "L=4096,16384,32000 K=1,2,4,8 variants=v1:TR_ATTN=1+TR_WATTN=1/v2: wide=2048,8192"
+#   GPU=<card> modal run bench/consistency.py;  modal run bench/spec_test.py --which <cards> --drafts 0,3 --sets orig,broad --variants cur
+#   BASE_SRC=<main src> modal run bench/mvm_steps.py --which <card> --variants "base=base:;cur=src:" --longs 4096,16384,32000 --rounds 2|3
+#   BASE_SRC=<main src> modal run bench/mvm_steps.py ... --decode --rounds 2;  BASE_SRC=... modal run bench/prefill.py --which <cards> --no-fork --ns 512,2048,8192 --mtps 0
+#   modal run bench/quality.py --jobs lm:t4;  RTX 5090: bench/vast/setup.sh, then the same scripts directly (PYTHONPATH=bench/vast:bench)
+
+# ================= attention lab, T4 / L4 / A10: v1 = main's kernels (TR_ATTN=1 TR_WATTN=1), v2 = this branch (narrow splits of the first policy, 32..96) =================
+GPU NVIDIA A10  SMs 72  L2 6 MB  smem/SM 100 KB  clock 1695 MHz
+read ceiling (one kernel, 1074 MB): 522 GB/s
+== L=4096 (ctx 4352, 2 layer copies): 16.8 MB per layer; 8 read kernels 48.6 us = 345 GB/s (66% of ceiling)
+  v1         K=1  split+combine    106.0 us =   158 GB/s ( 46% of read)   split alone     90.1 us ( 54%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         K=2  split+combine    129.1 us =   130 GB/s ( 38% of read)   split alone    109.4 us ( 44%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         K=4  split+combine    154.5 us =   109 GB/s ( 31% of read)   split alone    131.2 us ( 37%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         K=8  split+combine    284.1 us =    59 GB/s ( 17% of read)   split alone    253.8 us ( 19%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         check L=4096: max err / max|out| vs CPU 3.9e-07; narrow invariance max diff 0 (0 values differ)
+  v2         K=1  split+combine     52.5 us =   320 GB/s ( 93% of read)   split alone     40.2 us (121%)   [v2 SP 128 x 34 NB 2 HB 3]
+  v2         K=2  split+combine     59.8 us =   281 GB/s ( 81% of read)   split alone     46.9 us (104%)   [v2 SP 128 x 34 NB 2 HB 3]
+  v2         K=4  split+combine     68.5 us =   245 GB/s ( 71% of read)   split alone     55.4 us ( 88%)   [v2 SP 128 x 34 NB 2 HB 3]
+  v2         K=8  split+combine    120.1 us =   140 GB/s ( 40% of read)   split alone    103.5 us ( 47%)   [v2 SP 128 x 34 NB 2 HB 3]
+  v2         check L=4096: max err / max|out| vs CPU 4.8e-07; narrow invariance max diff 0 (0 values differ)
+== L=16384 (ctx 16640, 2 layer copies): 67.1 MB per layer; 8 read kernels 144.5 us = 464 GB/s (89% of ceiling)
+  v1         K=1  split+combine    231.3 us =   290 GB/s ( 62% of read)   split alone    231.6 us ( 62%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         K=2  split+combine    300.3 us =   223 GB/s ( 48% of read)   split alone    278.5 us ( 52%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         K=4  split+combine    394.3 us =   170 GB/s ( 37% of read)   split alone    370.9 us ( 39%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         K=8  split+combine    775.8 us =    86 GB/s ( 19% of read)   split alone    734.9 us ( 20%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         check L=16384: max err / max|out| vs CPU 4.0e-07; narrow invariance max diff 0 (0 values differ)
+  v2         K=1  split+combine    151.6 us =   443 GB/s ( 95% of read)   split alone    137.8 us (105%)   [v2 SP 480 x 35 NB 2 HB 6]
+  v2         K=2  split+combine    159.6 us =   421 GB/s ( 91% of read)   split alone    144.5 us (100%)   [v2 SP 480 x 35 NB 2 HB 6]
+  v2         K=4  split+combine    170.8 us =   393 GB/s ( 85% of read)   split alone    153.9 us ( 94%)   [v2 SP 480 x 35 NB 2 HB 6]
+  v2         K=8  split+combine    317.9 us =   211 GB/s ( 45% of read)   split alone    295.5 us ( 49%)   [v2 SP 480 x 35 NB 2 HB 6]
+  v2         check L=16384: max err / max|out| vs CPU 9.3e-07; narrow invariance max diff 0 (0 values differ)
+== L=32000 (ctx 32256, 2 layer copies): 131.1 MB per layer; 8 read kernels 262.4 us = 499 GB/s (96% of ceiling)
+  v1         K=1  split+combine    422.5 us =   310 GB/s ( 62% of read)   split alone    408.8 us ( 64%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         K=2  split+combine    512.6 us =   256 GB/s ( 51% of read)   split alone    490.8 us ( 53%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         K=4  split+combine    678.8 us =   193 GB/s ( 39% of read)   split alone    649.2 us ( 40%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         K=8  split+combine   1333.1 us =    98 GB/s ( 20% of read)   split alone   1305.9 us ( 20%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         check L=32000: max err / max|out| vs CPU 3.3e-07; narrow invariance max diff 0 (0 values differ)
+  v2         K=1  split+combine    274.2 us =   478 GB/s ( 96% of read)   split alone    261.7 us (100%)   [v2 SP 896 x 36 NB 2 HB 6]
+  v2         K=2  split+combine    283.6 us =   462 GB/s ( 93% of read)   split alone    268.3 us ( 98%)   [v2 SP 896 x 36 NB 2 HB 6]
+  v2         K=4  split+combine    296.2 us =   442 GB/s ( 89% of read)   split alone    279.5 us ( 94%)   [v2 SP 896 x 36 NB 2 HB 6]
+  v2         K=8  split+combine    566.1 us =   232 GB/s ( 46% of read)   split alone    544.3 us ( 48%)   [v2 SP 896 x 36 NB 2 HB 6]
+  v2         check L=32000: max err / max|out| vs CPU 1.4e-06; narrow invariance max diff 0 (0 values differ)
+== wide: prefill of 2048 tokens in steps of 128 (3 layer copies)
+  v1         wide N=2048:    3235.4 us per layer for the prompt (x16 layers = 51.77 ms)  15.9 TFLOP/s;  step at pos 0 / N/2 / last: 46.4 / 209.9 / 360.4 us
+  v1         wide check (last step): max err / max|out| vs CPU 1.9e-04  output hash 36a7e30621685354
+  v2         wide N=2048:    1801.0 us per layer for the prompt (x16 layers = 28.82 ms)  28.6 TFLOP/s;  step at pos 0 / N/2 / last: 47.8 / 117.4 / 172.0 us
+  v2         wide check (last step): max err / max|out| vs CPU 2.2e-04  output hash b994647e54cae451
+== wide: prefill of 8192 tokens in steps of 128 (2 layer copies)
+  v1         wide N=8192:   48397.9 us per layer for the prompt (x16 layers = 774.37 ms)  17.0 TFLOP/s;  step at pos 0 / N/2 / last: 46.6 / 780.3 / 1512.4 us
+  v1         wide check (last step): max err / max|out| vs CPU 2.4e-04  output hash 65bfedff0e765857
+  v2         wide N=8192:   22049.3 us per layer for the prompt (x16 layers = 352.79 ms)  37.4 TFLOP/s;  step at pos 0 / N/2 / last: 47.6 / 329.2 / 667.1 us
+  v2         wide check (last step): max err / max|out| vs CPU 2.4e-04  output hash 8063d90b896da98a
+GPU NVIDIA L4  SMs 58  L2 48 MB  smem/SM 100 KB  clock 2040 MHz
+read ceiling (one kernel, 1074 MB): 261 GB/s
+== L=4096 (ctx 4352, 12 layer copies): 16.8 MB per layer; 8 read kernels 78.1 us = 215 GB/s (82% of ceiling)
+  v1         K=1  split+combine    104.5 us =   161 GB/s ( 75% of read)   split alone     93.4 us ( 84%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         K=2  split+combine    130.6 us =   128 GB/s ( 60% of read)   split alone    124.9 us ( 63%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         K=4  split+combine    160.9 us =   104 GB/s ( 49% of read)   split alone    149.1 us ( 52%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         K=8  split+combine    296.9 us =    57 GB/s ( 26% of read)   split alone    276.2 us ( 28%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         check L=4096: max err / max|out| vs CPU 3.9e-07; narrow invariance max diff 0 (0 values differ)
+  v2         K=1  split+combine     78.3 us =   214 GB/s (100% of read)   split alone     67.7 us (115%)   [v2 SP 96 x 46 NB 2 HB 3]
+  v2         K=2  split+combine     79.4 us =   211 GB/s ( 98% of read)   split alone     68.9 us (113%)   [v2 SP 96 x 46 NB 2 HB 3]
+  v2         K=4  split+combine     82.6 us =   203 GB/s ( 95% of read)   split alone     71.7 us (109%)   [v2 SP 96 x 46 NB 2 HB 3]
+  v2         K=8  split+combine    115.4 us =   145 GB/s ( 68% of read)   split alone    106.4 us ( 73%)   [v2 SP 96 x 46 NB 2 HB 3]
+  v2         check L=4096: max err / max|out| vs CPU 4.0e-07; narrow invariance max diff 0 (0 values differ)
+== L=16384 (ctx 16640, 3 layer copies): 67.1 MB per layer; 8 read kernels 267.5 us = 251 GB/s (96% of ceiling)
+  v1         K=1  split+combine    292.4 us =   229 GB/s ( 91% of read)   split alone    285.4 us ( 94%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         K=2  split+combine    333.3 us =   201 GB/s ( 80% of read)   split alone    321.5 us ( 83%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         K=4  split+combine    429.0 us =   156 GB/s ( 62% of read)   split alone    408.2 us ( 66%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         K=8  split+combine    762.6 us =    88 GB/s ( 35% of read)   split alone    731.4 us ( 37%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         check L=16384: max err / max|out| vs CPU 4.0e-07; narrow invariance max diff 0 (0 values differ)
+  v2         K=1  split+combine    277.8 us =   242 GB/s ( 96% of read)   split alone    268.8 us (100%)   [v2 SP 288 x 58 NB 2 HB 6]
+  v2         K=2  split+combine    285.7 us =   235 GB/s ( 94% of read)   split alone    278.0 us ( 96%)   [v2 SP 288 x 58 NB 2 HB 6]
+  v2         K=4  split+combine    299.6 us =   224 GB/s ( 89% of read)   split alone    292.3 us ( 92%)   [v2 SP 288 x 58 NB 2 HB 6]
+  v2         K=8  split+combine    438.8 us =   153 GB/s ( 61% of read)   split alone    412.4 us ( 65%)   [v2 SP 288 x 58 NB 2 HB 6]
+  v2         check L=16384: max err / max|out| vs CPU 7.9e-07; narrow invariance max diff 0 (0 values differ)
+== L=32000 (ctx 32256, 2 layer copies): 131.1 MB per layer; 8 read kernels 509.3 us = 257 GB/s (99% of ceiling)
+  v1         K=1  split+combine    596.5 us =   220 GB/s ( 85% of read)   split alone    580.8 us ( 88%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         K=2  split+combine    647.2 us =   203 GB/s ( 79% of read)   split alone    631.5 us ( 81%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         K=4  split+combine    843.4 us =   155 GB/s ( 60% of read)   split alone    829.9 us ( 61%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         K=8  split+combine   1560.5 us =    84 GB/s ( 33% of read)   split alone   1471.7 us ( 35%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         check L=32000: max err / max|out| vs CPU 3.3e-07; narrow invariance max diff 0 (0 values differ)
+  v2         K=1  split+combine    531.2 us =   247 GB/s ( 96% of read)   split alone    516.5 us ( 99%)   [v2 SP 576 x 56 NB 2 HB 6]
+  v2         K=2  split+combine    543.4 us =   241 GB/s ( 94% of read)   split alone    526.8 us ( 97%)   [v2 SP 576 x 56 NB 2 HB 6]
+  v2         K=4  split+combine    564.9 us =   232 GB/s ( 90% of read)   split alone    543.2 us ( 94%)   [v2 SP 576 x 56 NB 2 HB 6]
+  v2         K=8  split+combine    819.8 us =   160 GB/s ( 62% of read)   split alone    792.9 us ( 64%)   [v2 SP 576 x 56 NB 2 HB 6]
+  v2         check L=32000: max err / max|out| vs CPU 9.8e-07; narrow invariance max diff 0 (0 values differ)
+== wide: prefill of 2048 tokens in steps of 128 (16 layer copies)
+  v1         wide N=2048:    2912.1 us per layer for the prompt (x16 layers = 46.59 ms)  17.7 TFLOP/s;  step at pos 0 / N/2 / last: 26.2 / 179.9 / 359.4 us
+  v1         wide check (last step): max err / max|out| vs CPU 1.9e-04  output hash 45427a416fd365a3
+  v2         wide N=2048:    2372.1 us per layer for the prompt (x16 layers = 37.95 ms)  21.7 TFLOP/s;  step at pos 0 / N/2 / last: 30.0 / 160.9 / 257.2 us
+  v2         wide check (last step): max err / max|out| vs CPU 2.1e-04  output hash f9488533403f1305
+== wide: prefill of 8192 tokens in steps of 128 (6 layer copies)
+  v1         wide N=8192:   46473.1 us per layer for the prompt (x16 layers = 743.57 ms)  17.7 TFLOP/s;  step at pos 0 / N/2 / last: 28.0 / 739.3 / 1479.9 us
+  v1         wide check (last step): max err / max|out| vs CPU 2.6e-04  output hash 32650e3bf6693497
+  v2         wide N=8192:   27863.7 us per layer for the prompt (x16 layers = 445.82 ms)  29.6 TFLOP/s;  step at pos 0 / N/2 / last: 29.2 / 445.6 / 823.3 us
+  v2         wide check (last step): max err / max|out| vs CPU 2.3e-04  output hash fbf3ef24d977ad03
+GPU Tesla T4  SMs 40  L2 4 MB  smem/SM 64 KB  clock 1590 MHz
+read ceiling (one kernel, 1074 MB): 275 GB/s
+== L=4096 (ctx 4352, 2 layer copies): 16.8 MB per layer; 8 read kernels 74.9 us = 224 GB/s (82% of ceiling)
+  v1         K=1  split+combine    191.4 us =    88 GB/s ( 39% of read)   split alone    187.0 us ( 40%)   [v1 SP 96 x 46 NB 1 HB 3]
+  v1         K=2  split+combine    235.7 us =    71 GB/s ( 32% of read)   split alone    213.0 us ( 35%)   [v1 SP 96 x 46 NB 1 HB 3]
+  v1         K=4  split+combine    295.8 us =    57 GB/s ( 25% of read)   split alone    265.9 us ( 28%)   [v1 SP 96 x 46 NB 1 HB 3]
+  v1         K=8  split+combine    561.9 us =    30 GB/s ( 13% of read)   split alone    504.1 us ( 15%)   [v1 SP 96 x 46 NB 1 HB 3]
+  v1         check L=4096: max err / max|out| vs CPU 3.9e-07; narrow invariance max diff 0 (0 values differ)
+  v2         K=1  split+combine    114.1 us =   147 GB/s ( 66% of read)   split alone    100.5 us ( 74%)   [v2 SP 128 x 34 NB 1 HB 3]
+  v2         K=2  split+combine    137.9 us =   122 GB/s ( 54% of read)   split alone    122.8 us ( 61%)   [v2 SP 128 x 34 NB 1 HB 3]
+  v2         K=4  split+combine    166.9 us =   101 GB/s ( 45% of read)   split alone    145.4 us ( 51%)   [v2 SP 128 x 34 NB 1 HB 3]
+  v2         K=8  split+combine    322.2 us =    52 GB/s ( 23% of read)   split alone    281.6 us ( 27%)   [v2 SP 128 x 34 NB 1 HB 3]
+  v2         check L=4096: max err / max|out| vs CPU 4.8e-07; narrow invariance max diff 0 (0 values differ)
+== L=16384 (ctx 16640, 2 layer copies): 67.1 MB per layer; 8 read kernels 252.6 us = 266 GB/s (97% of ceiling)
+  v1         K=1  split+combine    505.2 us =   133 GB/s ( 50% of read)   split alone    481.7 us ( 52%)   [v1 SP 288 x 58 NB 1 HB 6]
+  v1         K=2  split+combine    596.2 us =   113 GB/s ( 42% of read)   split alone    572.5 us ( 44%)   [v1 SP 288 x 58 NB 1 HB 6]
+  v1         K=4  split+combine    810.6 us =    83 GB/s ( 31% of read)   split alone    760.6 us ( 33%)   [v1 SP 288 x 58 NB 1 HB 6]
+  v1         K=8  split+combine   1570.2 us =    43 GB/s ( 16% of read)   split alone   1508.0 us ( 17%)   [v1 SP 288 x 58 NB 1 HB 6]
+  v1         check L=16384: max err / max|out| vs CPU 4.0e-07; narrow invariance max diff 0 (0 values differ)
+  v2         K=1  split+combine    318.1 us =   211 GB/s ( 79% of read)   split alone    317.3 us ( 80%)   [v2 SP 416 x 40 NB 1 HB 6]
+  v2         K=2  split+combine    388.3 us =   173 GB/s ( 65% of read)   split alone    368.3 us ( 69%)   [v2 SP 416 x 40 NB 1 HB 6]
+  v2         K=4  split+combine    452.2 us =   148 GB/s ( 56% of read)   split alone    430.0 us ( 59%)   [v2 SP 416 x 40 NB 1 HB 6]
+  v2         K=8  split+combine    891.8 us =    75 GB/s ( 28% of read)   split alone    849.4 us ( 30%)   [v2 SP 416 x 40 NB 1 HB 6]
+  v2         check L=16384: max err / max|out| vs CPU 7.8e-07; narrow invariance max diff 0 (0 values differ)
+== L=32000 (ctx 32256, 2 layer copies): 131.1 MB per layer; 8 read kernels 475.8 us = 275 GB/s (100% of ceiling)
+  v1         K=1  split+combine    983.3 us =   133 GB/s ( 48% of read)   split alone    957.2 us ( 50%)   [v1 SP 512 x 63 NB 1 HB 6]
+  v1         K=2  split+combine   1162.6 us =   113 GB/s ( 41% of read)   split alone   1129.3 us ( 42%)   [v1 SP 512 x 63 NB 1 HB 6]
+  v1         K=4  split+combine   1539.2 us =    85 GB/s ( 31% of read)   split alone   1501.7 us ( 32%)   [v1 SP 512 x 63 NB 1 HB 6]
+  v1         K=8  split+combine   3048.8 us =    43 GB/s ( 16% of read)   split alone   2978.1 us ( 16%)   [v1 SP 512 x 63 NB 1 HB 6]
+  v1         check L=32000: max err / max|out| vs CPU 3.3e-07; narrow invariance max diff 0 (0 values differ)
+  v2         K=1  split+combine    629.0 us =   208 GB/s ( 76% of read)   split alone    611.9 us ( 78%)   [v2 SP 832 x 39 NB 1 HB 6]
+  v2         K=2  split+combine    716.5 us =   183 GB/s ( 66% of read)   split alone    702.8 us ( 68%)   [v2 SP 832 x 39 NB 1 HB 6]
+  v2         K=4  split+combine    837.2 us =   157 GB/s ( 57% of read)   split alone    819.4 us ( 58%)   [v2 SP 832 x 39 NB 1 HB 6]
+  v2         K=8  split+combine   1661.6 us =    79 GB/s ( 29% of read)   split alone   1619.5 us ( 29%)   [v2 SP 832 x 39 NB 1 HB 6]
+  v2         check L=32000: max err / max|out| vs CPU 1.4e-06; narrow invariance max diff 0 (0 values differ)
+== wide: prefill of 2048 tokens in steps of 128 (2 layer copies)
+  v1         wide N=2048:    8509.1 us per layer for the prompt (x16 layers = 136.15 ms)  6.1 TFLOP/s;  step at pos 0 / N/2 / last: 104.9 / 544.8 / 1038.2 us
+  v1         wide check (last step): max err / max|out| vs CPU 2.1e-04  output hash 0b7ce35bca674ef9
+  v2         wide N=2048:    7621.9 us per layer for the prompt (x16 layers = 121.95 ms)  6.8 TFLOP/s;  step at pos 0 / N/2 / last: 94.1 / 516.1 / 750.6 us
+  v2         wide check (last step): max err / max|out| vs CPU 2.3e-04  output hash a14692bdbdbd2ff7
+== wide: prefill of 8192 tokens in steps of 128 (2 layer copies)
+  v1         wide N=8192:  131930.8 us per layer for the prompt (x16 layers = 2110.89 ms)  6.3 TFLOP/s;  step at pos 0 / N/2 / last: 99.3 / 2076.3 / 4067.9 us
+  v1         wide check (last step): max err / max|out| vs CPU 2.4e-04  output hash 65bfedff0e765857
+  v2         wide N=8192:   87969.5 us per layer for the prompt (x16 layers = 1407.51 ms)  9.4 TFLOP/s;  step at pos 0 / N/2 / last: 92.2 / 1409.0 / 2521.9 us
+  v2         wide check (last step): max err / max|out| vs CPU 2.3e-04  output hash 639bd1d5bd761dd7
+
+# ================= attention lab, T4 with the batched sm_75 loads (final kernels; s80 = 80 splits) =================
+GPU Tesla T4  SMs 40  L2 4 MB  smem/SM 64 KB  clock 1590 MHz
+read ceiling (one kernel, 1074 MB): 275 GB/s
+== L=4096 (ctx 4352, 2 layer copies): 16.8 MB per layer; 8 read kernels 74.5 us = 225 GB/s (82% of ceiling)
+  v2         K=1  split+combine     97.2 us =   173 GB/s ( 77% of read)   split alone     83.7 us ( 89%)   [v2 SP 128 x 34 NB 1 HB 3]
+  v2         K=2  split+combine    110.0 us =   153 GB/s ( 68% of read)   split alone     95.6 us ( 78%)   [v2 SP 128 x 34 NB 1 HB 3]
+  v2         K=4  split+combine    150.1 us =   112 GB/s ( 50% of read)   split alone    121.1 us ( 62%)   [v2 SP 128 x 34 NB 1 HB 3]
+  v2         K=8  split+combine    278.1 us =    60 GB/s ( 27% of read)   split alone    235.6 us ( 32%)   [v2 SP 128 x 34 NB 1 HB 3]
+  v2         check L=4096: max err / max|out| vs CPU 4.8e-07; narrow invariance max diff 0 (0 values differ)
+  s80        K=1  split+combine    104.7 us =   160 GB/s ( 71% of read)   split alone     81.9 us ( 91%)   [v2 SP 64 x 68 NB 1 HB 3]
+  s80        K=2  split+combine    125.1 us =   134 GB/s ( 60% of read)   split alone     98.2 us ( 76%)   [v2 SP 64 x 68 NB 1 HB 3]
+  s80        K=4  split+combine    188.3 us =    89 GB/s ( 40% of read)   split alone    126.2 us ( 59%)   [v2 SP 64 x 68 NB 1 HB 3]
+  s80        K=8  split+combine    352.1 us =    48 GB/s ( 21% of read)   split alone    276.7 us ( 27%)   [v2 SP 64 x 68 NB 1 HB 3]
+  s80        check L=4096: max err / max|out| vs CPU 3.4e-07; narrow invariance max diff 0 (0 values differ)
+== L=32000 (ctx 32256, 2 layer copies): 131.1 MB per layer; 8 read kernels 475.1 us = 276 GB/s (100% of ceiling)
+  v2         K=1  split+combine    522.3 us =   251 GB/s ( 91% of read)   split alone    505.1 us ( 94%)   [v2 SP 832 x 39 NB 1 HB 3]
+  v2         K=2  split+combine    550.6 us =   238 GB/s ( 86% of read)   split alone    540.6 us ( 88%)   [v2 SP 832 x 39 NB 1 HB 3]
+  v2         K=4  split+combine    659.9 us =   199 GB/s ( 72% of read)   split alone    640.8 us ( 74%)   [v2 SP 832 x 39 NB 1 HB 3]
+  v2         K=8  split+combine   1314.6 us =   100 GB/s ( 36% of read)   split alone   1269.4 us ( 37%)   [v2 SP 832 x 39 NB 1 HB 3]
+  v2         check L=32000: max err / max|out| vs CPU 1.4e-06; narrow invariance max diff 0 (0 values differ)
+  s80        K=1  split+combine    552.6 us =   237 GB/s ( 86% of read)   split alone    524.7 us ( 91%)   [v2 SP 416 x 78 NB 1 HB 3]
+  s80        K=2  split+combine    593.8 us =   221 GB/s ( 80% of read)   split alone    561.5 us ( 85%)   [v2 SP 416 x 78 NB 1 HB 3]
+  s80        K=4  split+combine    707.3 us =   185 GB/s ( 67% of read)   split alone    664.2 us ( 72%)   [v2 SP 416 x 78 NB 1 HB 3]
+  s80        K=8  split+combine   1444.0 us =    91 GB/s ( 33% of read)   split alone   1325.3 us ( 36%)   [v2 SP 416 x 78 NB 1 HB 3]
+  s80        check L=32000: max err / max|out| vs CPU 9.0e-07; narrow invariance max diff 0 (0 values differ)
+== wide: prefill of 8192 tokens in steps of 128 (2 layer copies)
+  v2         wide N=8192:   76605.3 us per layer for the prompt (x16 layers = 1225.69 ms)  10.8 TFLOP/s;  step at pos 0 / N/2 / last: 87.6 / 1223.6 / 2182.0 us
+  v2         wide check (last step): max err / max|out| vs CPU 2.3e-04  output hash 639bd1d5bd761dd7
+  s80        wide N=8192:   76518.8 us per layer for the prompt (x16 layers = 1224.30 ms)  10.8 TFLOP/s;  step at pos 0 / N/2 / last: 87.5 / 1224.1 / 2181.2 us
+  s80        wide check (last step): max err / max|out| vs CPU 2.3e-04  output hash 639bd1d5bd761dd7
+
+# ================= RTX 5090: attention lab (v1 = main, v2 = first version) and split-count sweep =================
+GPU NVIDIA GeForce RTX 5090  SMs 170  L2 96 MB  smem/SM 100 KB  clock 2467 MHz
+read ceiling (one kernel, 1074 MB): 1694 GB/s
+== L=4096 (ctx 4352, 16 layer copies): 16.8 MB per layer; 8 read kernels 18.9 us = 887 GB/s (52% of ceiling)
+  v1         K=1  split+combine     33.3 us =   503 GB/s ( 57% of read)   split alone     25.1 us ( 75%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         K=2  split+combine     36.6 us =   458 GB/s ( 52% of read)   split alone     28.4 us ( 67%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         K=4  split+combine     43.1 us =   389 GB/s ( 44% of read)   split alone     34.9 us ( 54%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v1         K=8  split+combine     73.1 us =   230 GB/s ( 26% of read)   split alone     64.9 us ( 29%)   [v1 SP 96 x 46 NB 2 HB 3]
+  v2         K=1  split+combine     25.6 us =   656 GB/s ( 74% of read)   split alone     15.4 us (123%)   [v2 SP 64 x 68 NB 2 HB 3]
+  v2         K=2  split+combine     28.7 us =   585 GB/s ( 66% of read)   split alone     18.8 us (101%)   [v2 SP 64 x 68 NB 2 HB 3]
+  v2         K=4  split+combine     33.1 us =   508 GB/s ( 57% of read)   split alone     22.6 us ( 84%)   [v2 SP 64 x 68 NB 2 HB 3]
+  v2         K=8  split+combine     47.3 us =   354 GB/s ( 40% of read)   split alone     36.9 us ( 51%)   [v2 SP 64 x 68 NB 2 HB 3]
+== L=16384 (ctx 16640, 6 layer copies): 67.1 MB per layer; 8 read kernels 49.2 us = 1363 GB/s (80% of ceiling)
+  v1         K=1  split+combine     74.7 us =   899 GB/s ( 66% of read)   split alone     64.6 us ( 76%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         K=2  split+combine     87.3 us =   769 GB/s ( 56% of read)   split alone     77.3 us ( 64%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         K=4  split+combine    112.7 us =   596 GB/s ( 44% of read)   split alone    102.4 us ( 48%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v1         K=8  split+combine    210.5 us =   319 GB/s ( 23% of read)   split alone    200.2 us ( 25%)   [v1 SP 288 x 58 NB 2 HB 6]
+  v2         K=1  split+combine     56.9 us =  1180 GB/s ( 87% of read)   split alone     44.3 us (111%)   [v2 SP 224 x 75 NB 2 HB 6]
+  v2         K=2  split+combine     59.1 us =  1135 GB/s ( 83% of read)   split alone     46.5 us (106%)   [v2 SP 224 x 75 NB 2 HB 6]
+  v2         K=4  split+combine     63.2 us =  1062 GB/s ( 78% of read)   split alone     50.4 us ( 98%)   [v2 SP 224 x 75 NB 2 HB 6]
+  v2         K=8  split+combine     96.6 us =   695 GB/s ( 51% of read)   split alone     84.4 us ( 58%)   [v2 SP 224 x 75 NB 2 HB 6]
+== L=32000 (ctx 32256, 4 layer copies): 131.1 MB per layer; 8 read kernels 88.3 us = 1484 GB/s (88% of ceiling)
+  v1         K=1  split+combine    120.3 us =  1090 GB/s ( 73% of read)   split alone    109.3 us ( 81%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         K=2  split+combine    141.9 us =   923 GB/s ( 62% of read)   split alone    130.1 us ( 68%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         K=4  split+combine    187.2 us =   700 GB/s ( 47% of read)   split alone    174.9 us ( 51%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v1         K=8  split+combine    365.0 us =   359 GB/s ( 24% of read)   split alone    345.4 us ( 26%)   [v1 SP 512 x 63 NB 2 HB 6]
+  v2         K=1  split+combine     97.5 us =  1344 GB/s ( 91% of read)   split alone     84.9 us (104%)   [v2 SP 384 x 84 NB 2 HB 6]
+  v2         K=2  split+combine     99.9 us =  1312 GB/s ( 88% of read)   split alone     87.6 us (101%)   [v2 SP 384 x 84 NB 2 HB 6]
+  v2         K=4  split+combine    103.6 us =  1265 GB/s ( 85% of read)   split alone     91.7 us ( 96%)   [v2 SP 384 x 84 NB 2 HB 6]
+  v2         K=8  split+combine    166.3 us =   788 GB/s ( 53% of read)   split alone    149.2 us ( 59%)   [v2 SP 384 x 84 NB 2 HB 6]
+== wide: prefill of 2048 tokens in steps of 128 (16 layer copies)
+  v1         wide N=2048:    1041.3 us per layer for the prompt (x16 layers = 16.66 ms)  49.5 TFLOP/s;  step at pos 0 / N/2 / last: 13.9 / 65.0 / 121.8 us
+  v2         wide N=2048:     633.4 us per layer for the prompt (x16 layers = 10.13 ms)  81.4 TFLOP/s;  step at pos 0 / N/2 / last: 16.6 / 41.7 / 62.2 us
+  v2         wide check (last step): max err / max|out| vs CPU 2.0e-04
+== wide: prefill of 8192 tokens in steps of 128 (12 layer copies)
+  v1         wide N=8192:   15257.5 us per layer for the prompt (x16 layers = 244.12 ms)  54.0 TFLOP/s;  step at pos 0 / N/2 / last: 13.9 / 242.9 / 473.9 us
+  v2         wide N=8192:    7255.3 us per layer for the prompt (x16 layers = 116.08 ms)  113.7 TFLOP/s;  step at pos 0 / N/2 / last: 16.7 / 112.6 / 221.6 us
+  v2         wide check (last step): max err / max|out| vs CPU 2.1e-04
+split-count sweep (narrow, TR_ASPLITS; the first policy picked 84 here, the final one 42):
+== L=4096
+  s84 K=1 25.6 us (74% of read)  K=4 32.9 us (57%)   |  s43 K=1 20.0 us (95%)  K=4 23.4 us (81%)
+  s64 K=1 22.9 us (83%)  K=4 28.9 us (65%)           |  s32 K=1 20.5 us (92%)  K=4 24.4 us (78%)
+== L=32000
+  s84 K=1 97.6 us (90%)  K=4 103.6 us (85%)          |  s43 K=1 92.8 us (95%)  K=4 99.7 us (89%)
+  s64 K=1 94.5 us (93%)  K=4 106.4 us (83%)          |  s32 K=1 90.0 us (98%)  K=4 96.9 us (91%)
+
+# ================= RTX 5090: gates (consistency, spec_test, validate, validate_long) and A/B of the first version (before the MTP-head change) =================
+## consistency
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '1.9e-07', 300: '3.0e-07', 511: '3.1e-07', 512: '3.6e-07', 513: '3.3e-07', 1500: '3.9e-07', 3000: '3.1e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '1.7e-07', 300: '3.1e-07', 511: '3.8e-07', 512: '3.8e-07', 513: '3.8e-07', 1500: '3.3e-07', 3000: '3.3e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.080877 same argmax 13/15
+K=33: positions 4 max|logit diff| 0.059793 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.092720 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.092720 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.084037 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.098624 same argmax 119/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+## spec
+===== NVIDIA GeForce RTX 5090 variant cur
+[orig] D=0: decode-only 213.03 tok/s (runs 213.03); tokens 600; ids below 8K/16K/32K/64K: 0.810/0.878/0.935/0.982; all outputs identical to plain greedy
+[orig] D=3: decode-only 402.75 tok/s (runs 402.75); tokens 600; rounds 214, drafts/round 2.82, accept rate 0.639, tokens/round 2.804; P(>=k accepted) 0.808 0.570 0.425; all outputs identical to plain greedy
+[broad] D=0: decode-only 211.50 tok/s (runs 211.50); tokens 1960; ids below 8K/16K/32K/64K: 0.762/0.842/0.908/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 386.95 tok/s (runs 386.95); tokens 1960; rounds 738, drafts/round 2.71, accept rate 0.611, tokens/round 2.656; P(>=k accepted) 0.790 0.526 0.340; all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant base
+[orig] D=0: decode-only 210.91 tok/s (runs 210.91); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.887/0.940/0.985; MISMATCH (run, prompt, first divergence, len, plain len): [(0, 2, 23, 200, 200)]
+[orig] D=3: decode-only 402.95 tok/s (runs 402.95); tokens 600; rounds 213, drafts/round 2.83, accept rate 0.640, tokens/round 2.808; P(>=k accepted) 0.822 0.568 0.418; MISMATCH (run, prompt, first divergence, len, plain len): [(0, 2, 23, 200, 200)]
+[broad] D=0: decode-only 209.47 tok/s (runs 209.47); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.905/0.967; MISMATCH (run, prompt, first divergence, len, plain len): [(0, 3, 63, 200, 200), (0, 4, 65, 200, 200), (0, 10, 105, 200, 200)]
+[broad] D=3: decode-only 387.21 tok/s (runs 387.21); tokens 1960; rounds 734, drafts/round 2.71, accept rate 0.615, tokens/round 2.669; P(>=k accepted) 0.793 0.540 0.337; MISMATCH (run, prompt, first divergence, len, plain len): [(0, 3, 63, 200, 200), (0, 4, 65, 200, 200), (0, 10, 105, 200, 200)]
+2 MiB
+## validate
+my greedy  [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+ref greedy [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+decode s/token 0.004516352306712757 -> 221.41762468655895 tok/s
+memory.used [MiB], memory.total [MiB]
+6428 MiB, 32607 MiB
+## validate_long
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 32/32, mean |dlogprob| 0.0435 max 0.215
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0453 max 0.238
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 32/32, mean |dlogprob| 0.0296 max 0.147
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0451 median 0.0335 max 0.239
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0417 median 0.0308 max 0.217
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0417 median 0.0308 max 0.217
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0491 median 0.0396 max 0.267
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0417 median 0.0285 max 0.302
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0417 median 0.0285 max 0.302
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0262 median 0.0208 max 0.126
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0290 median 0.0232 max 0.127
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0290 median 0.0232 max 0.127
+## longs
+===== NVIDIA GeForce RTX 5090
+  base L=4096 RES 3 301.683 rounds 24 drafts/round 2.54 accepted/round 1.62
+  base L=16384 RES 3 205.218 rounds 33 drafts/round 1.24 accepted/round 0.91
+  base L=32000 RES 3 155.399 rounds 39 drafts/round 0.79 accepted/round 0.62
+round 0 base         L=4096/D0 190.982  L=4096/D3 301.683  L=16384/D0 169.026  L=16384/D3 205.218  L=32000/D0 148.470  L=32000/D3 155.399
+  cur L=4096 RES 3 330.683 rounds 23 drafts/round 2.48 accepted/round 1.83
+  cur L=16384 RES 3 216.216 rounds 34 drafts/round 1.18 accepted/round 0.85
+  cur L=32000 RES 3 165.570 rounds 40 drafts/round 0.75 accepted/round 0.57
+round 0 cur          L=4096/D0 199.048  L=4096/D3 330.683  L=16384/D0 180.662  L=16384/D3 216.216  L=32000/D0 162.032  L=32000/D3 165.570
+  cur L=4096 RES 3 330.099 rounds 23 drafts/round 2.48 accepted/round 1.83
+  cur L=16384 RES 3 251.802 rounds 25 drafts/round 1.72 accepted/round 1.56
+  cur L=32000 RES 3 165.965 rounds 40 drafts/round 0.75 accepted/round 0.57
+round 1 cur          L=4096/D0 198.819  L=4096/D3 330.099  L=16384/D0 180.155  L=16384/D3 251.802  L=32000/D0 161.861  L=32000/D3 165.965
+  base L=4096 RES 3 298.679 rounds 24 drafts/round 2.58 accepted/round 1.62
+  base L=16384 RES 3 235.649 rounds 25 drafts/round 1.72 accepted/round 1.56
+  base L=32000 RES 3 154.888 rounds 39 drafts/round 0.79 accepted/round 0.62
+round 1 base         L=4096/D0 188.946  L=4096/D3 298.679  L=16384/D0 167.780  L=16384/D3 235.649  L=32000/D0 147.782  L=32000/D3 154.888
+median long-context decode tok/s [NVIDIA GeForce RTX 5090]:
+  base         L=16384/D0 169.026  L=16384/D3 235.649  L=32000/D0 148.470  L=32000/D3 155.399  L=4096/D0 190.982  L=4096/D3 301.683
+  cur          L=16384/D0 180.662  L=16384/D3 251.802  L=32000/D0 162.032  L=32000/D3 165.965  L=4096/D0 199.048  L=4096/D3 330.683
+## decode
+===== NVIDIA GeForce RTX 5090
+round 0 base         D=0 210.279  D=vram0 6420.000  D=3 391.063  D=vram3 6872.000
+round 0 cur          D=0 211.124  D=vram0 6422.000  D=3 392.630  D=vram3 6874.000
+round 1 cur          D=0 211.014  D=vram0 6422.000  D=3 392.391  D=vram3 6874.000
+round 1 base         D=0 210.002  D=vram0 6420.000  D=3 390.387  D=vram3 6872.000
+median decode tok/s [NVIDIA GeForce RTX 5090]:
+  base         D=0 210.279  D=3 391.063  D=vram0 6420.000  D=vram3 6872.000
+  cur          D=0 211.124  D=3 392.630  D=vram0 6422.000  D=vram3 6874.000
+## done
+
+# ================= RTX 5090: MTP head on the split kernel (old = before, cur = final), spec_test =================
+## spec
+[orig] D=0: decode-only 212.60 tok/s (runs 212.60); tokens 600; ids below 8K/16K/32K/64K: 0.810/0.878/0.935/0.982; all outputs identical to plain greedy
+[orig] D=3: decode-only 402.69 tok/s (runs 402.69); tokens 600; rounds 214, drafts/round 2.81, accept rate 0.641, tokens/round 2.804; P(>=k accepted) 0.808 0.570 0.425; all outputs identical to plain greedy
+[broad] D=0: decode-only 210.88 tok/s (runs 210.88); tokens 1960; ids below 8K/16K/32K/64K: 0.762/0.842/0.908/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 388.16 tok/s (runs 388.16); tokens 1960; rounds 735, drafts/round 2.71, accept rate 0.615, tokens/round 2.667; P(>=k accepted) 0.792 0.531 0.344; all outputs identical to plain greedy
+## longs
+  old L=4096 RES 3 332.700 rounds 23 drafts/round 2.48 accepted/round 1.83
+  old L=16384 RES 3 214.651 rounds 33 drafts/round 1.30 accepted/round 0.91
+  old L=32000 RES 3 166.840 rounds 39 drafts/round 0.79 accepted/round 0.62
+round 0 old          L=4096/D0 200.701  L=4096/D3 332.700  L=16384/D0 181.708  L=16384/D3 214.651  L=32000/D0 163.034  L=32000/D3 166.840
+  cur L=4096 RES 3 371.171 rounds 23 drafts/round 2.65 accepted/round 1.83
+  cur L=16384 RES 3 355.584 rounds 22 drafts/round 2.64 accepted/round 1.91
+  cur L=32000 RES 3 319.987 rounds 22 drafts/round 2.64 accepted/round 1.91
+round 0 cur          L=4096/D0 199.712  L=4096/D3 371.171  L=16384/D0 180.736  L=16384/D3 355.584  L=32000/D0 162.647  L=32000/D3 319.987
+  cur L=4096 RES 3 370.482 rounds 23 drafts/round 2.65 accepted/round 1.83
+  cur L=16384 RES 3 354.268 rounds 22 drafts/round 2.64 accepted/round 1.91
+  cur L=32000 RES 3 319.752 rounds 22 drafts/round 2.64 accepted/round 1.91
+round 1 cur          L=4096/D0 198.969  L=4096/D3 370.482  L=16384/D0 180.517  L=16384/D3 354.268  L=32000/D0 162.029  L=32000/D3 319.752
+  old L=4096 RES 3 330.385 rounds 23 drafts/round 2.48 accepted/round 1.83
+  old L=16384 RES 3 216.615 rounds 34 drafts/round 1.18 accepted/round 0.85
+  old L=32000 RES 3 165.862 rounds 40 drafts/round 0.75 accepted/round 0.57
+round 1 old          L=4096/D0 198.868  L=4096/D3 330.385  L=16384/D0 180.287  L=16384/D3 216.615  L=32000/D0 162.066  L=32000/D3 165.862
+median long-context decode tok/s [NVIDIA GeForce RTX 5090]:
+  old          L=16384/D0 181.708  L=16384/D3 216.615  L=32000/D0 163.034  L=32000/D3 166.840  L=4096/D0 200.701  L=4096/D3 332.700
+  cur          L=16384/D0 180.736  L=16384/D3 355.584  L=32000/D0 162.647  L=32000/D3 319.987  L=4096/D0 199.712  L=4096/D3 371.171
+## done
+
+# ================= RTX 5090: final source: consistency, long context and short decode A/B vs main, prefill A/B vs main, perplexity =================
+## consistency
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '1.9e-07', 300: '3.0e-07', 511: '3.1e-07', 512: '3.6e-07', 513: '3.3e-07', 1500: '3.9e-07', 3000: '3.1e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '1.7e-07', 300: '3.1e-07', 511: '3.8e-07', 512: '3.8e-07', 513: '3.8e-07', 1500: '3.3e-07', 3000: '3.3e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.080877 same argmax 13/15
+K=33: positions 4 max|logit diff| 0.059793 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.092720 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.092720 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.084037 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.098624 same argmax 119/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+## longs
+  base L=4096 RES 3 302.934 rounds 24 drafts/round 2.58 accepted/round 1.62
+  base L=16384 RES 3 201.530 rounds 33 drafts/round 1.30 accepted/round 0.91
+  base L=32000 RES 3 155.471 rounds 39 drafts/round 0.79 accepted/round 0.62
+round 0 base         L=4096/D0 192.083  L=4096/D3 302.934  L=16384/D0 170.195  L=16384/D3 201.530  L=32000/D0 149.365  L=32000/D3 155.471
+  cur L=4096 RES 3 372.291 rounds 23 drafts/round 2.65 accepted/round 1.83
+  cur L=16384 RES 3 356.262 rounds 22 drafts/round 2.64 accepted/round 1.91
+  cur L=32000 RES 3 321.018 rounds 22 drafts/round 2.64 accepted/round 1.91
+round 0 cur          L=4096/D0 200.564  L=4096/D3 372.291  L=16384/D0 181.562  L=16384/D3 356.262  L=32000/D0 163.137  L=32000/D3 321.018
+  cur L=4096 RES 3 371.331 rounds 23 drafts/round 2.65 accepted/round 1.83
+  cur L=16384 RES 3 349.413 rounds 22 drafts/round 2.64 accepted/round 1.91
+  cur L=32000 RES 3 320.329 rounds 22 drafts/round 2.64 accepted/round 1.91
+round 1 cur          L=4096/D0 199.922  L=4096/D3 371.331  L=16384/D0 181.309  L=16384/D3 349.413  L=32000/D0 162.903  L=32000/D3 320.329
+  base L=4096 RES 3 299.354 rounds 24 drafts/round 2.58 accepted/round 1.62
+  base L=16384 RES 3 204.725 rounds 33 drafts/round 1.24 accepted/round 0.91
+  base L=32000 RES 3 154.980 rounds 39 drafts/round 0.79 accepted/round 0.62
+round 1 base         L=4096/D0 189.609  L=4096/D3 299.354  L=16384/D0 168.387  L=16384/D3 204.725  L=32000/D0 148.219  L=32000/D3 154.980
+median long-context decode tok/s [NVIDIA GeForce RTX 5090]:
+  base         L=16384/D0 170.195  L=16384/D3 204.725  L=32000/D0 149.365  L=32000/D3 155.471  L=4096/D0 192.083  L=4096/D3 302.934
+  cur          L=16384/D0 181.562  L=16384/D3 356.262  L=32000/D0 163.137  L=32000/D3 321.018  L=4096/D0 200.564  L=4096/D3 372.291
+## decode
+round 0 base         D=0 211.010  D=vram0 6420.000  D=3 392.298  D=vram3 6872.000
+round 0 cur          D=0 211.869  D=vram0 6422.000  D=3 394.956  D=vram3 6882.000
+round 1 cur          D=0 211.738  D=vram0 6422.000  D=3 395.081  D=vram3 6882.000
+round 1 base         D=0 210.822  D=vram0 6420.000  D=3 392.120  D=vram3 6872.000
+median decode tok/s [NVIDIA GeForce RTX 5090]:
+  base         D=0 211.010  D=3 392.298  D=vram0 6420.000  D=vram3 6872.000
+  cur          D=0 211.869  D=3 395.081  D=vram0 6422.000  D=vram3 6882.000
+## prefill
+[NVIDIA GeForce RTX 5090] ours mtp=0 ctx=8256 peak_vram_mib=6736: {"512": {"tps": 5207.9, "ttft_ms": 98.3, "first": 406}, "2048": {"tps": 4749.0, "ttft_ms": 431.2, "first": 466}, "8192": {"tps": 4524.7, "ttft_ms": 1810.5, "first": 866}}
+[NVIDIA GeForce RTX 5090] base mtp=0 ctx=8256 peak_vram_mib=6734: {"512": {"tps": 5180.2, "ttft_ms": 98.8, "first": 406}, "2048": {"tps": 4671.5, "ttft_ms": 438.4, "first": 466}, "8192": {"tps": 4230.2, "ttft_ms": 1936.6, "first": 866}}
+[NVIDIA GeForce RTX 5090] ours mtp=0 ctx=8256 peak_vram_mib=6736: {"512": {"tps": 5186.3, "ttft_ms": 98.7, "first": 406}, "2048": {"tps": 4732.9, "ttft_ms": 432.7, "first": 466}, "8192": {"tps": 4510.5, "ttft_ms": 1816.2, "first": 866}}
+[NVIDIA GeForce RTX 5090] base mtp=0 ctx=8256 peak_vram_mib=6734: {"512": {"tps": 5167.4, "ttft_ms": 99.1, "first": 406}, "2048": {"tps": 4662.4, "ttft_ms": 439.3, "first": 466}, "8192": {"tps": 4220.7, "ttft_ms": 1940.9, "first": 866}}
+## quality
+[NVIDIA GeForce RTX 5090] fork ub=512: ['0.01.955.237 I perplexity: 0.24 seconds per pass - ETA 0.08.251.270 I Final estimate: PPL = 9.7107 +/- 0.28226']
+[NVIDIA GeForce RTX 5090] fork ub=64: ['0.01.789.537 I perplexity: 0.32 seconds per pass - ETA 0.10.592.314 I Final estimate: PPL = 9.7167 +/- 0.28244']
+[NVIDIA GeForce RTX 5090] chunk 10: ppl so far {'fork': 13.0085, 'fork64': 13.0158, 'ours': 13.0253}
+[NVIDIA GeForce RTX 5090] chunk 20: ppl so far {'fork': 12.1479, 'fork64': 12.1568, 'ours': 12.1589}
+[NVIDIA GeForce RTX 5090] chunk 30: ppl so far {'fork': 9.2867, 'fork64': 9.2939, 'ours': 9.2914}
+[NVIDIA GeForce RTX 5090] chunk 40: ppl so far {'fork': 9.7068, 'fork64': 9.7128, 'ours': 9.7115}
+LM {"gpu": "NVIDIA GeForce RTX 5090", "tokens": 10200, "ppl_exact": {"fork": 9.7107, "fork64": 9.7167, "ours": 9.715419510767223}, "ppl_clamped": {"fork": 9.706757452020947, "fork64": 9.712780642838634, "ours": 9.711477875114266}, "ours_vs_fork": {"nll_diff": 0.00048618456896613627, "nll_diff_se": 0.00035256218922090273, "kl_mean": 0.00022337836086760534, "kl_median": 9.029389535590229e-05, "kl_p99": 0.0017749566896280088, "kl_max": 0.06264871661353781, "top1_agree": 0.9935294117647059, "kl_mean_without_max": 0.00021725762959466974}, "fork64_vs_fork": {"nll_diff": 0.0006203227884629193, "nll_diff_se": 0.0003571636576950296, "kl_mean": 0.0002387957548378798, "kl_median": 9.03842523979143e-05, "kl_p99": 0.0019615005957751654, "kl_max": 0.09510668470505121, "top1_agree": 0.9940196078431373, "kl_mean_without_max": 0.0002294940694814514}}
+## done
+
+# ================= consistency, T4 / L4 / A10 (first version) =================
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '5.1e-07', 511: '4.6e-07', 512: '4.7e-07', 513: '4.8e-07', 1500: '4.0e-07', 3000: '4.1e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '5.4e-07', 511: '5.0e-07', 512: '5.4e-07', 513: '5.3e-07', 1500: '4.2e-07', 3000: '4.2e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.069178 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.056450 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.064617 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.064617 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.069139 same argmax 40/42
+17+then 4s: positions 121 max|logit diff| 0.098176 same argmax 115/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '4.6e-07', 511: '3.7e-07', 512: '3.6e-07', 513: '3.4e-07', 1500: '3.6e-07', 3000: '4.5e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '4.9e-07', 511: '4.6e-07', 512: '5.4e-07', 513: '5.3e-07', 1500: '3.8e-07', 3000: '4.7e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.3e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.3e-04', 1500: '2.3e-04', 3000: '1.7e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.100621 same argmax 15/15
+K=33: positions 4 max|logit diff| 0.052563 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.069015 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.070528 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.073320 same argmax 39/42
+17+then 4s: positions 121 max|logit diff| 0.083039 same argmax 118/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '5.1e-07', 511: '4.6e-07', 512: '4.7e-07', 513: '4.8e-07', 1500: '4.0e-07', 3000: '4.1e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '5.4e-07', 511: '5.0e-07', 512: '5.4e-07', 513: '5.3e-07', 1500: '4.2e-07', 3000: '4.2e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.4e-04', 1500: '2.3e-04', 3000: '2.3e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.094581 same argmax 15/15
+K=33: positions 4 max|logit diff| 0.059329 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.079004 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.079004 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.090785 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.113897 same argmax 119/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+# ================= consistency, T4 / L4 / A10 (final source) =================
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '4.3e-07', 511: '3.9e-07', 512: '4.1e-07', 513: '4.5e-07', 1500: '5.5e-07', 3000: '4.5e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '5.6e-07', 511: '4.6e-07', 512: '5.4e-07', 513: '6.1e-07', 1500: '5.0e-07', 3000: '4.2e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.069178 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.058592 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.064617 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.064617 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.082017 same argmax 39/42
+17+then 4s: positions 121 max|logit diff| 0.098176 same argmax 115/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '4.3e-07', 511: '3.9e-07', 512: '4.1e-07', 513: '4.5e-07', 1500: '5.5e-07', 3000: '4.5e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '5.6e-07', 511: '4.6e-07', 512: '5.4e-07', 513: '6.1e-07', 1500: '5.0e-07', 3000: '4.2e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.3e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.3e-04', 1500: '2.3e-04', 3000: '1.7e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.100621 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.057836 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.072003 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.063224 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.080256 same argmax 39/42
+17+then 4s: positions 121 max|logit diff| 0.083039 same argmax 118/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '5.1e-07', 511: '4.6e-07', 512: '4.7e-07', 513: '4.8e-07', 1500: '4.0e-07', 3000: '4.1e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '5.4e-07', 511: '5.0e-07', 512: '5.4e-07', 513: '5.3e-07', 1500: '4.2e-07', 3000: '4.2e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.4e-04', 1500: '2.3e-04', 3000: '2.3e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.094581 same argmax 15/15
+K=33: positions 4 max|logit diff| 0.059329 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.079004 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.079004 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.090785 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.113897 same argmax 119/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+# ================= long context A/B vs main, final source (mvm_steps --longs 4096,16384,32000), L4 / A10 =================
+  base L=4096 RES 3 123.950 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=4096 RES 3 80.808 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 93.595 rounds 22 drafts/round 2.45 accepted/round 1.91
+  base L=16384 RES 3 64.754 rounds 22 drafts/round 2.64 accepted/round 1.91
+  base L=32000 RES 3 78.736 rounds 22 drafts/round 2.05 accepted/round 1.91
+round 0 base         L=4096/D0 61.768  L=4096/D3 123.950  L=16384/D0 54.267  L=16384/D3 93.595  L=32000/D0 46.334  L=32000/D3 78.736
+  cur L=4096 RES 3 135.875 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=32000 RES 3 53.854 rounds 22 drafts/round 2.41 accepted/round 1.91
+round 0 base         L=4096/D0 37.301  L=4096/D3 80.808  L=16384/D0 33.765  L=16384/D3 64.754  L=32000/D0 28.870  L=32000/D3 53.854
+  cur L=4096 RES 3 84.645 rounds 21 drafts/round 2.62 accepted/round 2.05
+  cur L=16384 RES 3 118.704 rounds 22 drafts/round 2.64 accepted/round 1.91
+  cur L=16384 RES 3 72.742 rounds 22 drafts/round 2.64 accepted/round 1.91
+  cur L=32000 RES 3 107.422 rounds 22 drafts/round 2.64 accepted/round 1.91
+round 0 cur          L=4096/D0 66.104  L=4096/D3 135.875  L=16384/D0 59.755  L=16384/D3 118.704  L=32000/D0 53.438  L=32000/D3 107.422
+  cur L=4096 RES 3 135.477 rounds 21 drafts/round 2.62 accepted/round 2.05
+  cur L=16384 RES 3 118.499 rounds 22 drafts/round 2.64 accepted/round 1.91
+  cur L=32000 RES 3 64.610 rounds 22 drafts/round 2.64 accepted/round 1.91
+round 0 cur          L=4096/D0 37.917  L=4096/D3 84.645  L=16384/D0 34.222  L=16384/D3 72.742  L=32000/D0 30.043  L=32000/D3 64.610
+  cur L=4096 RES 3 84.460 rounds 21 drafts/round 2.62 accepted/round 2.05
+  cur L=16384 RES 3 72.884 rounds 22 drafts/round 2.64 accepted/round 1.91
+  cur L=32000 RES 3 107.887 rounds 22 drafts/round 2.64 accepted/round 1.91
+round 1 cur          L=4096/D0 65.972  L=4096/D3 135.477  L=16384/D0 59.683  L=16384/D3 118.499  L=32000/D0 53.375  L=32000/D3 107.887
+  base L=4096 RES 3 121.896 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 91.307 rounds 22 drafts/round 2.50 accepted/round 1.91
+  cur L=32000 RES 3 64.618 rounds 22 drafts/round 2.64 accepted/round 1.91
+round 1 cur          L=4096/D0 37.853  L=4096/D3 84.460  L=16384/D0 34.132  L=16384/D3 72.884  L=32000/D0 30.067  L=32000/D3 64.618
+  base L=4096 RES 3 78.637 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=32000 RES 3 78.495 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 1 base         L=4096/D0 60.789  L=4096/D3 121.896  L=16384/D0 53.361  L=16384/D3 91.307  L=32000/D0 45.826  L=32000/D3 78.495
+median long-context decode tok/s [NVIDIA A10]:
+  base         L=16384/D0 54.267  L=16384/D3 93.595  L=32000/D0 46.334  L=32000/D3 78.736  L=4096/D0 61.768  L=4096/D3 123.950
+  cur          L=16384/D0 59.755  L=16384/D3 118.704  L=32000/D0 53.438  L=32000/D3 107.887  L=4096/D0 66.104  L=4096/D3 135.875
+  base L=16384 RES 3 63.885 rounds 22 drafts/round 2.64 accepted/round 1.91
+  base L=32000 RES 3 52.997 rounds 22 drafts/round 2.36 accepted/round 1.91
+round 1 base         L=4096/D0 36.776  L=4096/D3 78.637  L=16384/D0 33.529  L=16384/D3 63.885  L=32000/D0 28.817  L=32000/D3 52.997
+median long-context decode tok/s [NVIDIA L4]:
+  base         L=16384/D0 33.765  L=16384/D3 64.754  L=32000/D0 28.870  L=32000/D3 53.854  L=4096/D0 37.301  L=4096/D3 80.808
+  cur          L=16384/D0 34.222  L=16384/D3 72.884  L=32000/D0 30.067  L=32000/D3 64.618  L=4096/D0 37.917  L=4096/D3 84.645
+
+# ================= long context A/B vs main, final source, T4 (3 rounds) =================
+  base L=4096 RES 3 62.219 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 47.651 rounds 22 drafts/round 2.45 accepted/round 1.91
+  base L=32000 RES 3 39.268 rounds 22 drafts/round 2.23 accepted/round 1.91
+round 0 base         L=4096/D0 32.903  L=4096/D3 62.219  L=16384/D0 27.519  L=16384/D3 47.651  L=32000/D0 22.396  L=32000/D3 39.268
+  cur L=4096 RES 3 66.504 rounds 21 drafts/round 2.62 accepted/round 2.10
+  cur L=16384 RES 3 57.269 rounds 22 drafts/round 2.59 accepted/round 1.91
+  cur L=32000 RES 3 52.308 rounds 22 drafts/round 2.36 accepted/round 1.91
+round 0 cur          L=4096/D0 35.213  L=4096/D3 66.504  L=16384/D0 31.756  L=16384/D3 57.269  L=32000/D0 27.847  L=32000/D3 52.308
+  cur L=4096 RES 3 67.358 rounds 21 drafts/round 2.62 accepted/round 2.10
+  cur L=16384 RES 3 56.339 rounds 22 drafts/round 2.59 accepted/round 1.91
+  cur L=32000 RES 3 50.839 rounds 22 drafts/round 2.36 accepted/round 1.91
+round 1 cur          L=4096/D0 34.773  L=4096/D3 67.358  L=16384/D0 31.046  L=16384/D3 56.339  L=32000/D0 28.034  L=32000/D3 50.839
+  base L=4096 RES 3 61.412 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 48.412 rounds 22 drafts/round 2.50 accepted/round 1.91
+  base L=32000 RES 3 38.627 rounds 22 drafts/round 2.27 accepted/round 1.91
+round 1 base         L=4096/D0 32.484  L=4096/D3 61.412  L=16384/D0 27.649  L=16384/D3 48.412  L=32000/D0 22.465  L=32000/D3 38.627
+  base L=4096 RES 3 59.878 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 47.814 rounds 22 drafts/round 2.50 accepted/round 1.91
+  base L=32000 RES 3 39.443 rounds 22 drafts/round 2.27 accepted/round 1.91
+round 2 base         L=4096/D0 32.317  L=4096/D3 59.878  L=16384/D0 27.927  L=16384/D3 47.814  L=32000/D0 22.624  L=32000/D3 39.443
+  cur L=4096 RES 3 66.340 rounds 21 drafts/round 2.62 accepted/round 2.10
+  cur L=16384 RES 3 57.375 rounds 22 drafts/round 2.55 accepted/round 1.91
+  cur L=32000 RES 3 51.922 rounds 22 drafts/round 2.45 accepted/round 1.91
+round 2 cur          L=4096/D0 35.362  L=4096/D3 66.340  L=16384/D0 31.597  L=16384/D3 57.375  L=32000/D0 28.031  L=32000/D3 51.922
+median long-context decode tok/s [Tesla T4]:
+  base         L=16384/D0 27.649  L=16384/D3 47.814  L=32000/D0 22.465  L=32000/D3 39.268  L=4096/D0 32.484  L=4096/D3 61.412
+  cur          L=16384/D0 31.597  L=16384/D3 57.269  L=32000/D0 28.031  L=32000/D3 51.922  L=4096/D0 35.213  L=4096/D3 66.504
+
+# ================= long context A/B vs main before the MTP-head change (commit 342bb18), T4 / L4 / A10 =================
+  base L=4096 RES 3 124.528 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=4096 RES 3 79.672 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 93.791 rounds 22 drafts/round 2.50 accepted/round 1.91
+  base L=16384 RES 3 63.826 rounds 22 drafts/round 2.64 accepted/round 1.91
+  base L=4096 RES 3 62.061 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=32000 RES 3 78.821 rounds 22 drafts/round 2.05 accepted/round 1.91
+round 0 base         L=4096/D0 62.315  L=4096/D3 124.528  L=16384/D0 54.641  L=16384/D3 93.791  L=32000/D0 46.677  L=32000/D3 78.821
+  cur L=4096 RES 3 130.242 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=32000 RES 3 53.638 rounds 22 drafts/round 2.36 accepted/round 1.91
+round 0 base         L=4096/D0 37.122  L=4096/D3 79.672  L=16384/D0 33.579  L=16384/D3 63.826  L=32000/D0 28.501  L=32000/D3 53.638
+  cur L=16384 RES 3 103.161 rounds 22 drafts/round 2.50 accepted/round 1.91
+  cur L=4096 RES 3 80.713 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=16384 RES 3 42.976 rounds 22 drafts/round 2.45 accepted/round 1.91
+  cur L=16384 RES 3 64.965 rounds 22 drafts/round 2.64 accepted/round 1.91
+  cur L=32000 RES 3 90.544 rounds 22 drafts/round 2.09 accepted/round 1.91
+round 0 cur          L=4096/D0 66.151  L=4096/D3 130.242  L=16384/D0 59.730  L=16384/D3 103.161  L=32000/D0 53.389  L=32000/D3 90.544
+  cur L=4096 RES 3 129.208 rounds 21 drafts/round 2.62 accepted/round 2.05
+  cur L=16384 RES 3 102.578 rounds 22 drafts/round 2.55 accepted/round 1.91
+  cur L=32000 RES 3 55.710 rounds 22 drafts/round 2.55 accepted/round 1.91
+round 0 cur          L=4096/D0 37.713  L=4096/D3 80.713  L=16384/D0 33.784  L=16384/D3 64.965  L=32000/D0 29.879  L=32000/D3 55.710
+  cur L=4096 RES 3 81.040 rounds 21 drafts/round 2.62 accepted/round 2.05
+  cur L=32000 RES 3 89.849 rounds 22 drafts/round 2.09 accepted/round 1.91
+round 1 cur          L=4096/D0 65.995  L=4096/D3 129.208  L=16384/D0 59.731  L=16384/D3 102.578  L=32000/D0 53.360  L=32000/D3 89.849
+  base L=4096 RES 3 120.622 rounds 21 drafts/round 2.62 accepted/round 2.05
+  cur L=16384 RES 3 65.377 rounds 22 drafts/round 2.64 accepted/round 1.91
+  base L=32000 RES 3 35.870 rounds 22 drafts/round 2.27 accepted/round 1.91
+round 0 base         L=4096/D0 32.886  L=4096/D3 62.061  L=16384/D0 27.013  L=16384/D3 42.976  L=32000/D0 20.999  L=32000/D3 35.870
+  base L=16384 RES 3 97.118 rounds 21 drafts/round 2.38 accepted/round 2.05
+  cur L=4096 RES 3 54.676 rounds 23 drafts/round 2.00 accepted/round 1.78
+  cur L=32000 RES 3 55.780 rounds 22 drafts/round 2.55 accepted/round 1.91
+round 1 cur          L=4096/D0 37.724  L=4096/D3 81.040  L=16384/D0 33.846  L=16384/D3 65.377  L=32000/D0 29.857  L=32000/D3 55.780
+  base L=4096 RES 3 78.462 rounds 21 drafts/round 2.62 accepted/round 2.05
+  base L=32000 RES 3 78.202 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 1 base         L=4096/D0 60.781  L=4096/D3 120.622  L=16384/D0 53.353  L=16384/D3 97.118  L=32000/D0 45.806  L=32000/D3 78.202
+median long-context decode tok/s [NVIDIA A10]:
+  base         L=16384/D0 54.641  L=16384/D3 97.118  L=32000/D0 46.677  L=32000/D3 78.821  L=4096/D0 62.315  L=4096/D3 124.528
+  cur          L=16384/D0 59.731  L=16384/D3 103.161  L=32000/D0 53.389  L=32000/D3 90.544  L=4096/D0 66.151  L=4096/D3 130.242
+  cur L=16384 RES 3 49.892 rounds 22 drafts/round 2.23 accepted/round 1.91
+  base L=16384 RES 3 63.035 rounds 22 drafts/round 2.64 accepted/round 1.91
+  base L=32000 RES 3 53.688 rounds 22 drafts/round 2.36 accepted/round 1.91
+round 1 base         L=4096/D0 36.778  L=4096/D3 78.462  L=16384/D0 33.306  L=16384/D3 63.035  L=32000/D0 28.780  L=32000/D3 53.688
+median long-context decode tok/s [NVIDIA L4]:
+  base         L=16384/D0 33.579  L=16384/D3 63.826  L=32000/D0 28.780  L=32000/D3 53.688  L=4096/D0 37.122  L=4096/D3 79.672
+  cur          L=16384/D0 33.846  L=16384/D3 65.377  L=32000/D0 29.879  L=32000/D3 55.780  L=4096/D0 37.724  L=4096/D3 81.040
+  cur L=32000 RES 3 44.092 rounds 22 drafts/round 2.05 accepted/round 1.91
+round 0 cur          L=4096/D0 33.568  L=4096/D3 54.676  L=16384/D0 30.045  L=16384/D3 49.892  L=32000/D0 26.537  L=32000/D3 44.092
+  cur L=4096 RES 3 55.954 rounds 21 drafts/round 2.57 accepted/round 2.05
+  cur L=16384 RES 3 50.168 rounds 22 drafts/round 2.27 accepted/round 1.91
+  cur L=32000 RES 3 44.695 rounds 22 drafts/round 2.00 accepted/round 1.91
+round 1 cur          L=4096/D0 33.477  L=4096/D3 55.954  L=16384/D0 30.106  L=16384/D3 50.168  L=32000/D0 26.492  L=32000/D3 44.695
+  base L=4096 RES 3 55.386 rounds 21 drafts/round 2.38 accepted/round 2.05
+  base L=16384 RES 3 46.631 rounds 21 drafts/round 2.38 accepted/round 2.05
+  base L=32000 RES 3 36.248 rounds 22 drafts/round 2.23 accepted/round 1.91
+round 1 base         L=4096/D0 30.838  L=4096/D3 55.386  L=16384/D0 26.149  L=16384/D3 46.631  L=32000/D0 21.045  L=32000/D3 36.248
+median long-context decode tok/s [Tesla T4]:
+  base         L=16384/D0 27.013  L=16384/D3 46.631  L=32000/D0 21.045  L=32000/D3 36.248  L=4096/D0 32.886  L=4096/D3 62.061
+  cur          L=16384/D0 30.106  L=16384/D3 50.168  L=32000/D0 26.537  L=32000/D3 44.695  L=4096/D0 33.568  L=4096/D3 55.954
+
+# ================= short decode A/B vs main (mvm_steps --decode), final source, L4 / A10 / T4 =================
+round 0 base         D=0 39.624  D=vram0 6108.000  D=3 77.979  D=vram3 6580.000
+round 0 base         D=0 69.297  D=vram0 6153.000  D=3 129.073  D=vram3 6625.000
+round 0 cur          D=0 69.614  D=vram0 6155.000  D=3 127.532  D=vram3 6635.000
+round 0 cur          D=0 39.634  D=vram0 6110.000  D=3 76.924  D=vram3 6576.000
+round 1 cur          D=0 69.593  D=vram0 6155.000  D=3 127.201  D=vram3 6635.000
+round 1 cur          D=0 39.608  D=vram0 6110.000  D=3 76.943  D=vram3 6576.000
+round 1 base         D=0 68.976  D=vram0 6153.000  D=3 127.927  D=vram3 6625.000
+median decode tok/s [NVIDIA A10]:
+  base         D=0 69.297  D=3 129.073  D=vram0 6153.000  D=vram3 6625.000
+  cur          D=0 69.614  D=3 127.532  D=vram0 6155.000  D=vram3 6635.000
+round 1 base         D=0 39.552  D=vram0 6108.000  D=3 77.656  D=vram3 6580.000
+median decode tok/s [NVIDIA L4]:
+  base         D=0 39.624  D=3 77.979  D=vram0 6108.000  D=vram3 6580.000
+  cur          D=0 39.634  D=3 76.943  D=vram0 6110.000  D=vram3 6576.000
+round 0 base         D=0 37.532  D=vram0 6022.000  D=3 62.334  D=vram3 6494.000
+round 0 cur          D=0 37.519  D=vram0 6024.000  D=3 61.919  D=vram3 6504.000
+round 1 cur          D=0 37.514  D=vram0 6024.000  D=3 62.818  D=vram3 6504.000
+round 1 base         D=0 37.348  D=vram0 6022.000  D=3 63.172  D=vram3 6494.000
+median decode tok/s [Tesla T4]:
+  base         D=0 37.532  D=3 63.172  D=vram0 6022.000  D=vram3 6494.000
+  cur          D=0 37.519  D=3 62.818  D=vram0 6024.000  D=vram3 6504.000
+
+# ================= L4 short decode: split counts (s64 = TR_ASPLITS=64) and v1 = TR_ATTN=1 (main's narrow and MTP attention) =================
+round 0 base         D=0 39.695  D=vram0 6109.000  D=3 78.399  D=vram3 6581.000
+round 0 cur          D=0 39.703  D=vram0 6111.000  D=3 77.714  D=vram3 6577.000
+round 0 s64          D=0 39.871  D=vram0 6111.000  D=3 77.876  D=vram3 6591.000
+round 0 v1           D=0 39.690  D=vram0 6111.000  D=3 77.437  D=vram3 6591.000
+round 1 v1           D=0 39.706  D=vram0 6111.000  D=3 77.827  D=vram3 6591.000
+round 1 s64          D=0 39.852  D=vram0 6111.000  D=3 77.957  D=vram3 6591.000
+round 1 cur          D=0 39.770  D=vram0 6111.000  D=3 77.842  D=vram3 6577.000
+round 1 base         D=0 39.664  D=vram0 6109.000  D=3 78.448  D=vram3 6581.000
+median decode tok/s [NVIDIA L4]:
+  base         D=0 39.695  D=3 78.448  D=vram0 6109.000  D=vram3 6581.000
+  cur          D=0 39.770  D=3 77.842  D=vram0 6111.000  D=vram3 6577.000
+  s64          D=0 39.871  D=3 77.957  D=vram0 6111.000  D=vram3 6591.000
+  v1           D=0 39.706  D=3 77.827  D=vram0 6111.000  D=vram3 6591.000
+
+# ================= prefill A/B vs main (prefill.py --no-fork --ns 512,2048,8192 --mtps 0), L4 / A10 / T4 =================
+[NVIDIA A10] ours mtp=0 ctx=8256 peak_vram_mib=6461: {"512": {"tps": 1272.6, "ttft_ms": 402.3, "first": 406}, "2048": {"tps": 1244.0, "ttft_ms": 1646.3, "first": 466}, "8192": {"tps": 1196.1, "ttft_ms": 6848.7, "first": 866}}
+[NVIDIA L4] ours mtp=0 ctx=8256 peak_vram_mib=6419: {"512": {"tps": 1040.3, "ttft_ms": 492.1, "first": 406}, "2048": {"tps": 1025.8, "ttft_ms": 1996.4, "first": 466}, "8192": {"tps": 983.5, "ttft_ms": 8329.5, "first": 866}}
+[NVIDIA A10] base mtp=0 ctx=8256 peak_vram_mib=6459: {"512": {"tps": 1271.1, "ttft_ms": 402.8, "first": 406}, "2048": {"tps": 1219.7, "ttft_ms": 1679.1, "first": 466}, "8192": {"tps": 1118.7, "ttft_ms": 7323.0, "first": 866}}
+[NVIDIA L4] base mtp=0 ctx=8256 peak_vram_mib=6417: {"512": {"tps": 1061.1, "ttft_ms": 482.5, "first": 406}, "2048": {"tps": 1005.8, "ttft_ms": 2036.2, "first": 466}, "8192": {"tps": 935.5, "ttft_ms": 8756.5, "first": 866}}
+[NVIDIA A10] ours mtp=0 ctx=8256 peak_vram_mib=6461: {"512": {"tps": 1270.4, "ttft_ms": 403.0, "first": 406}, "2048": {"tps": 1226.3, "ttft_ms": 1670.1, "first": 466}, "8192": {"tps": 1178.1, "ttft_ms": 6953.8, "first": 866}}
+[NVIDIA L4] ours mtp=0 ctx=8256 peak_vram_mib=6419: {"512": {"tps": 1049.1, "ttft_ms": 488.0, "first": 406}, "2048": {"tps": 1000.8, "ttft_ms": 2046.5, "first": 466}, "8192": {"tps": 963.4, "ttft_ms": 8503.0, "first": 866}}
+[NVIDIA A10] base mtp=0 ctx=8256 peak_vram_mib=6459: {"512": {"tps": 1255.3, "ttft_ms": 407.9, "first": 406}, "2048": {"tps": 1196.3, "ttft_ms": 1712.0, "first": 466}, "8192": {"tps": 1099.8, "ttft_ms": 7448.4, "first": 866}}
+[NVIDIA L4] base mtp=0 ctx=8256 peak_vram_mib=6417: {"512": {"tps": 1031.6, "ttft_ms": 496.3, "first": 406}, "2048": {"tps": 984.4, "ttft_ms": 2080.4, "first": 466}, "8192": {"tps": 919.1, "ttft_ms": 8913.5, "first": 866}}
+[Tesla T4] ours mtp=0 ctx=8256 peak_vram_mib=6332: {"512": {"tps": 479.5, "ttft_ms": 1067.8, "first": 406}, "2048": {"tps": 465.9, "ttft_ms": 4395.7, "first": 466}, "8192": {"tps": 426.1, "ttft_ms": 19224.0, "first": 866}}
+[Tesla T4] base mtp=0 ctx=8256 peak_vram_mib=6330: {"512": {"tps": 454.2, "ttft_ms": 1127.2, "first": 406}, "2048": {"tps": 443.9, "ttft_ms": 4613.4, "first": 466}, "8192": {"tps": 399.4, "ttft_ms": 20509.2, "first": 866}}
+[Tesla T4] ours mtp=0 ctx=8256 peak_vram_mib=6332: {"512": {"tps": 455.2, "ttft_ms": 1124.8, "first": 406}, "2048": {"tps": 446.4, "ttft_ms": 4587.7, "first": 466}, "8192": {"tps": 423.0, "ttft_ms": 19365.4, "first": 866}}
+[Tesla T4] base mtp=0 ctx=8256 peak_vram_mib=6330: {"512": {"tps": 455.2, "ttft_ms": 1124.7, "first": 406}, "2048": {"tps": 442.5, "ttft_ms": 4628.4, "first": 466}, "8192": {"tps": 405.7, "ttft_ms": 20191.4, "first": 866}}
+
+# ================= perplexity T4 (quality.py lm) =================
+[Tesla T4] fork ub=512: ['0.09.063.338 I perplexity: 1.92 seconds per pass - ETA 1.13.427.975 I Final estimate: PPL = 9.7154 +/- 0.28240']
+[Tesla T4] fork ub=64: ['0.06.672.594 I perplexity: 2.09 seconds per pass - ETA 1.24.559.608 I Final estimate: PPL = 9.7145 +/- 0.28237']
+[Tesla T4] chunk 10: ppl so far {'fork': 13.0169, 'fork64': 13.0187, 'ours': 13.0111}
+[Tesla T4] chunk 20: ppl so far {'fork': 12.1579, 'fork64': 12.1577, 'ours': 12.1581}
+[Tesla T4] chunk 30: ppl so far {'fork': 9.2931, 'fork64': 9.2914, 'ours': 9.2918}
+[Tesla T4] chunk 40: ppl so far {'fork': 9.7114, 'fork64': 9.7106, 'ours': 9.7113}
+LM {"gpu": "Tesla T4", "tokens": 10200, "ppl_exact": {"fork": 9.7154, "fork64": 9.7145, "ours": 9.71527759181978}, "ppl_clamped": {"fork": 9.71143801223593, "fork64": 9.710589367274675, "ours": 9.71132546826971}, "ours_vs_fork": {"nll_diff": -1.158887264775298e-05, "nll_diff_se": 0.0002818449291101423, "kl_mean": 0.00025963554766883555, "kl_median": 9.103615060540335e-05, "kl_p99": 0.00185105898417992, "kl_max": 0.15464379256815633, "top1_agree": 0.9937254901960785, "kl_mean_without_max": 0.00024449836196234595}, "fork64_vs_fork": {"nll_diff": -8.738994598388674e-05, "nll_diff_se": 0.0003417343664037066, "kl_mean": 0.00022726184440375477, "kl_median": 9.232912828898114e-05, "kl_p99": 0.0018058502146544085, "kl_max": 0.04760589008891209, "top1_agree": 0.9948039215686274, "kl_mean_without_max": 0.00022261642541713758}}
+
+# ================= spec_test, final source, L4 / A10 / T4 =================
+NVIDIA A10 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3] variants [('cur', {})]
+NVIDIA L4 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3] variants [('cur', {})]
+===== NVIDIA A10 variant cur
+[orig] D=0: decode-only 69.47 tok/s (runs 69.47); tokens 600; ids below 8K/16K/32K/64K: 0.820/0.888/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 129.47 tok/s (runs 129.47); tokens 600; rounds 217, drafts/round 2.80, accept rate 0.633, tokens/round 2.770; P(>=k accepted) 0.797 0.562 0.410; all outputs identical to plain greedy
+[broad] D=0: decode-only 69.31 tok/s (runs 69.31); tokens 1963; ids below 8K/16K/32K/64K: 0.762/0.840/0.908/0.968; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 78 of 78
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 124.28 tok/s (runs 124.28); tokens 1963; rounds 746, drafts/round 2.65, accept rate 0.617, tokens/round 2.637; P(>=k accepted) 0.787 0.528 0.322; all outputs identical to plain greedy
+===== NVIDIA L4 variant cur
+[orig] D=0: decode-only 39.49 tok/s (runs 39.49); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 80.62 tok/s (runs 80.62); tokens 600; rounds 213, drafts/round 2.89, accept rate 0.631, tokens/round 2.822; P(>=k accepted) 0.812 0.568 0.441; all outputs identical to plain greedy
+[broad] D=0: decode-only 39.39 tok/s (runs 39.39); tokens 1966; ids below 8K/16K/32K/64K: 0.763/0.842/0.908/0.968; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 77.83 tok/s (runs 77.83); tokens 1966; rounds 728, drafts/round 2.79, accept rate 0.609, tokens/round 2.701; P(>=k accepted) 0.795 0.544 0.361; all outputs identical to plain greedy
+Tesla T4 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3] variants [('cur', {})]
+===== Tesla T4 variant cur
+[orig] D=0: decode-only 37.68 tok/s (runs 37.68); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 65.16 tok/s (runs 65.16); tokens 600; rounds 219, drafts/round 2.65, accept rate 0.653, tokens/round 2.731; P(>=k accepted) 0.795 0.566 0.370; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.53 tok/s (runs 37.53); tokens 1960; ids below 8K/16K/32K/64K: 0.752/0.836/0.905/0.966; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 63.81 tok/s (runs 63.81); tokens 1960; rounds 743, drafts/round 2.55, accept rate 0.641, tokens/round 2.635; P(>=k accepted) 0.799 0.534 0.301; all outputs identical to plain greedy
