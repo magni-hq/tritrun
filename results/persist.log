@@ -1,0 +1,59 @@
+# perf/persist: removing the small-kernel critical path of narrow (K <= 8) decode steps.  Base = main 12014a1.
+# Whole-step A/B (bench/mvm_steps.py, tr_step_split with CUDA graphs, position ~200, median of 3-5 interleaved rounds) on one machine
+# per card: RTX 5090 (rented, 400 W cap, CUDA 12.8), T4 / L4 / A10 (Modal, CUDA 12.4).  Step times in ms.
+# Every variant below was checked bit-identical to main (bench/persist_eq.py: logits of 64 positions at K = 1, 2, 3, 4, 8 all rows,
+# max|variant - main| = 0 on the RTX 5090 and A10).  Result: no variant is faster; the engine change is not kept (reverted on the branch).
+
+## where a K=1 step goes on the RTX 5090 (nsys, graph replay, end of kernel minus end of previous), main
+matmuls: C 23.17 us x64, B/D 8.61 x128, A 12.02 x48 / 10.04 x16, lm head 169      = 3.49 ms (C at the 1694 GB/s ideal, B/D/A at 88-91 %)
+small kernels: sumres 1.57 + prep 1.55 (x127), convqk 3.17, gdn 1.39, prep ssm 1.98, prep swiglu 1.90 (x64), attn_prep 3.01 + split 4.82 (x16)
+                                                                                  = 1.04 ms; each dependent kernel costs ~1.3-1.6 us even when it does little
+
+## 1. fused epilogues ("last block done", deterministic): the matmul's last column partition of a row block sums the partitions in order
+##    and applies the row-local part; the last row block of a 1024-element segment does the prep (counters + fences, self-resetting;
+##    the prep writes a second activation buffer).  conv = convqk in mvmA; norm = sumres+prep in mvmB / mvmD; swiglu prep in mvmC;
+##    gdn+prep = prep_ssm by the last gdn block of a segment.
+RTX 5090        K=1    K=2    K=4                (5090 numbers of this table from a second, clean machine; the first one had a hidden
+  main          4.510  4.855  5.420               tenant on the GPU and was dropped)
+  no epilogue   4.474  4.892  5.486
+  all fused     4.943  5.728  7.212
+  conv+gdn prep 4.509  4.994  5.728
+  K=1 only      4.503  4.892  -
+A10             K=1    K=2    K=4      L4       K=1    K=2    K=4      T4       K=1    K=2    K=4
+  main          14.43  15.04  17.14             25.21  25.65  27.30             26.68  28.64  34.21
+  all fused     14.66  15.83  18.92             25.42  26.42  29.05             27.08  29.88  36.40
+  conv+gdn prep 14.35  -      17.53             25.35  25.99  28.62             26.88  -      34.78
+  K=1 only      14.37  15.10  -                 25.37  25.96  -                 26.48  28.18  -      (main 26.41 28.18 in that container)
+why: the arrival chain (fence, atomic, barrier, an extra L2 round trip for the residual, a second fence + atomic) is as long as the
+kernel boundary it replaces (with programmatic dependent launch the next kernel is already resident), and the prep of K tokens
+runs in one block instead of K blocks, so K >= 2 loses more.
+
+## 2. weight streaming during the small kernels (L2 prefetch of the next matrix)
+RTX 5090        K=1    K=2    K=4
+  main (prefetch kernels on a side branch)              4.510  4.855  5.420
+  prefetch issued by the previous matmul's blocks       4.855  5.101  5.967
+  self-prefetch: blocks request all their groups into L2 before griddepcontrol.wait     4.709  5.116  5.876
+  self-prefetch + side branch                           4.610  5.054  5.875
+  self-prefetch of 4 groups only                        4.725  5.090  5.744
+A10 / L4 / T4 (no side branch on main: L2 < 64 MB), K=1 / K=4:
+  main                        14.43 / 17.03     25.29 / 27.49     26.76 / 34.43
+  in-kernel next-matrix pf    14.54 / 18.31     25.42 / 28.53     26.88 / 35.27
+  side-branch pf              14.42 / 17.73     25.00 / 27.64     27.61 / 35.70
+why: the small kernels are chains of L2 round trips; prefetch traffic in flight makes each round trip slower, which costs about
+what the overlapped bytes save.
+
+## 3. fewer launches for the norm prep (same arithmetic)
+RTX 5090        K=1    K=2    K=4
+  main (sumres_kernel + prep_kernel)                    4.511  4.846  5.412
+  one kernel, 1024-thread blocks, 32 partitions in flight   5.135  5.485  6.244   (big blocks cannot become resident early under PDL)
+  same, 8 in flight                                     4.560  4.965  5.619
+  one launch of 4-block clusters (DSMEM gather into block 0)   4.473  4.891  5.543   (vs 4.466 4.892 5.486 for the two kernels in that build)
+A10 / L4 / T4, 1024-thread kernel always (K=1): 14.68 vs 14.39, 25.65 vs 25.43, 28.17 vs 28.27 (noisy T4)
+convqk with 16 partitions in flight at K=1: 5090 4.464 vs 4.474, A10 14.47 vs 14.43, L4 25.42 vs 25.41, T4 26.44 vs 26.39 (noise)
+
+## conclusion
+On the RTX 5090 (PDL) removing a kernel boundary saves nothing measurable: the ~1 ms is latency of dependent L2 round trips and
+barriers inside the small kernels, not launch gaps; grid-wide arrival (atomics) or clusters cost the same.  On T4 / L4 / A10 the
+best variant (fused conv + gdn output prep at K=1) is within +-0.6 %, inside run-to-run spread.  The 250 tok/s target needs a
+different structure (fewer partial sums per output, i.e. fewer column partitions, or a decode step without split-K), not fusion.
+bench/persist_eq.py stays: a bit-identity check of a build against main at every narrow step width.
