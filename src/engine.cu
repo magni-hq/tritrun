@@ -1282,6 +1282,76 @@ __global__ __launch_bounds__(256) void gate_wide_kernel(const float* x, const ss
     if (tid < 64 && (tid & 7) < nk) { float v = 0; for (int w = 0; w < 8; ++w) v += part[w][tid]; out[(k0 + (tid & 7)) * GATE96 + r0 + (tid >> 3)] = v; }
 }
 
+// wide steps: the beta / alpha gate projections on tensor cores.  The weights are fp16 (exact as mma operands); the normalised input
+// (x / rms * w, rounded as gate_kernel rounds it) is split into two fp16 parts hi + lo (about 22 significant bits), so the two mma
+// products accumulate in fp32 what the fp32 kernel computes, to fp32 rounding.  A block takes 8 tokens and all 96 rows; its NWG warps
+// split the 5120 columns and their partial sums are added in a fixed order.
+__device__ __forceinline__ void hmma16816(float (&d)[4], const u32 a0, const u32 a1, const u32 a2, const u32 a3, const u32 b0, const u32 b1) {
+#if __CUDA_ARCH__ >= 800
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a0), "r"(a1), "r"(b0));
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5}, {%6}, {%0, %1, %2, %3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]) : "r"(a2), "r"(a3), "r"(b1));
+#endif
+}
+__device__ __forceinline__ void split_h2(const float v0, const float v1, u32& hi, u32& lo) {
+    const half h0 = __float2half_rn(v0), h1 = __float2half_rn(v1);
+    const half l0 = __float2half_rn(v0 - __half2float(h0)), l1 = __float2half_rn(v1 - __half2float(h1));
+    hi = (u32) __half_as_ushort(h0) | ((u32) __half_as_ushort(h1) << 16); lo = (u32) __half_as_ushort(l0) | ((u32) __half_as_ushort(l1) << 16);
+}
+#ifndef GATE_NWG
+#define GATE_NWG 16                                             // warps per block
+#endif
+#ifndef GATE_MT
+#define GATE_MT 1                                               // 16-row tiles per block (of 6)
+#endif
+template <int NWG, int MT>
+__global__ __launch_bounds__(NWG * 32) void gate_mma_kernel(const float* x, const ssq_t* ssq, const float* nw, const half* wb, const half* wa, float* out, int K) {
+    __shared__ float part[NWG][8][16 * MT];
+    const int k0 = blockIdx.x * 8, m0 = blockIdx.y * MT, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, gid = lane >> 2, tig = lane & 3;
+    const int tok = min(k0 + gid, K - 1);                       // the B fragment's column (token) of this lane
+    const float ir = ssq_rms_inv(ssq[tok], D_MODEL);
+    const float* xr = x + (size_t) tok * D_MODEL + 2 * tig;
+    const float* nr = nw + 2 * tig;
+    const u32* wr[MT][2];                                       // rows 16 (m0 + m) + gid (+ 8) of the block's row tiles, column 2 tig
+#pragma unroll
+    for (int m = 0; m < MT; ++m)
+#pragma unroll
+        for (int u = 0; u < 2; ++u) { const int r = 16 * (m0 + m) + gid + 8 * u; wr[m][u] = (const u32*) ((r < 48 ? wb + (size_t) r * D_MODEL : wa + (size_t) (r - 48) * D_MODEL) + 2 * tig); }
+    float acc[MT][4];
+#pragma unroll
+    for (int m = 0; m < MT; ++m) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.0f;
+    constexpr int EW = D_MODEL / NWG;
+    const int e0 = warp * EW;
+#pragma unroll 4
+    for (int e = e0; e < e0 + EW; e += 16) {
+        const float2 xa = *(const float2*) (xr + e), xb = *(const float2*) (xr + e + 8);
+        const float2 na = *(const float2*) (nr + e), nb = *(const float2*) (nr + e + 8);
+        u32 bh0, bl0, bh1, bl1;
+        split_h2(xa.x * ir * na.x, xa.y * ir * na.y, bh0, bl0);
+        split_h2(xb.x * ir * nb.x, xb.y * ir * nb.y, bh1, bl1);
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            const u32 a0 = wr[m][0][e >> 1], a1 = wr[m][1][e >> 1], a2 = wr[m][0][(e >> 1) + 4], a3 = wr[m][1][(e >> 1) + 4];
+            hmma16816(acc[m], a0, a1, a2, a3, bh0, bh1);
+            hmma16816(acc[m], a0, a1, a2, a3, bl0, bl1);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < MT; ++m) {                              // c0: (row gid, token 2 tig), c1: (gid, 2 tig + 1), c2, c3: row gid + 8
+        part[warp][2 * tig][16 * m + gid] = acc[m][0]; part[warp][2 * tig + 1][16 * m + gid] = acc[m][1];
+        part[warp][2 * tig][16 * m + gid + 8] = acc[m][2]; part[warp][2 * tig + 1][16 * m + gid + 8] = acc[m][3];
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 8 * 16 * MT; i += NWG * 32) {
+        const int t = i / (16 * MT), r = i % (16 * MT);
+        if (k0 + t < K) { float v = 0; for (int w = 0; w < NWG; ++w) v += part[w][t][r]; out[(k0 + t) * GATE96 + 16 * m0 + r] = v; }
+    }
+}
+
 // depthwise conv: no recurrence, so every (channel, token) is independent; the inputs before the step come from the state.  A block
 // takes 128 channels and TT tokens, so each token's inputs (column partials) are read once instead of once per tap
 template <int TT>
@@ -2801,7 +2871,7 @@ struct Engine {
         prefetch_next(y.B, K, pf_frac[1]);
         if (y.recr) {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
-                P("gate", (gate_wide_kernel<<<dim3(12, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
+                P("gate", (gate_mma_kernel<GATE_NWG, GATE_MT><<<dim3((K + 7) / 8, 6 / GATE_MT), GATE_NWG * 32, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
                 P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
                 P("gdn", (gdn_wide_kernel<GDN_TT, GDN_NTH><<<dim3(48, 128 / (GDN_NTH / GDN_L * GDN_CPT)), GDN_NTH, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
             } else {
