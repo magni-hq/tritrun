@@ -151,5 +151,5 @@ def main(which: str = "t4", variants: str = "base=base:;cur=src:", rounds: int =
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    lg = next((x.split("=", 1)[1] for x in a if x.startswith("--longs=")), "")
-    run([x for x in a if not x.startswith("--")], decode="--decode" in a, longs=lg)
+    opt = lambda k, d: next((x.split("=", 1)[1] for x in a if x.startswith(f"--{k}=")), d)
+    run([x for x in a if not x.startswith("--")], rounds=int(opt("rounds", 3)), ks=opt("ks", "1,2,4,8"), decode="--decode" in a, longs=opt("longs", ""))
