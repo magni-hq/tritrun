@@ -1722,7 +1722,7 @@ __device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, cons
 }
 template <int NTP, int NB>
 __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
-                                                         float* part, float2* ml, const int* posd, int pos) {
+                                                         float* part, float2* ml, const int* posd, int pos, int pstart) {
     constexpr int TT = NTP == 3 ? 4 : NTP, NPP = 8 * NTP;      // tokens per pass, padded pairs
     extern __shared__ __align__(16) half ad_smem[];
     half* sQ = ad_smem;                                         // [hi, lo][NPP][256]
@@ -1827,7 +1827,7 @@ __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const h
 #pragma unroll
                         for (int u = 0; u < 2; ++u) {
                             const int p = pc + gq + 8 * u;
-                            x[u] = (j < np && p < pend && p <= last) ? (sc[n][2 * u + e] + xs[2 * u + e]) * 0.0625f : -1e30f;
+                            x[u] = (j < np && p < pend && p <= last && p >= pstart) ? (sc[n][2 * u + e] + xs[2 * u + e]) * 0.0625f : -1e30f;
                         }
                         float cm = fmaxf(x[0], x[1]);
                         cm = fmaxf(cm, __shfl_xor_sync(0xFFFFFFFFu, cm, 4)); cm = fmaxf(cm, __shfl_xor_sync(0xFFFFFFFFu, cm, 8)); cm = fmaxf(cm, __shfl_xor_sync(0xFFFFFFFFu, cm, 16));
@@ -2250,6 +2250,17 @@ __global__ __launch_bounds__(256) void attn_wide_combine(const float* part, cons
     for (int q = 0; q < Sk; ++q) { const float2 st = pml[r0 + q]; const float wq = expf(st.x - M); l += st.y * wq; o += part[(r0 + q) * 256 + d] * wq; }
     out[(size_t) k * D_INNER + h * 256 + d] = o / l * gate[(size_t) k * D_INNER + h * 256 + d];
 }
+// the splits of a one-token attn_dec_kernel call combined in order (as prep mode 4), times the gate, as floats (MTP head)
+__global__ __launch_bounds__(256) void attn_split_combine(const float* part, const float2* ml, const float* gate, float* out, const int* posd, int pos, int SP, int smax) {
+    if (posd) pos = *posd;
+    const int h = blockIdx.x, d = threadIdx.x, S = (pos + 1 + SP - 1) / SP;
+    const size_t r0 = (size_t) h * smax;
+    float M = -1e30f;
+    for (int q = 0; q < S; ++q) M = fmaxf(M, ml[r0 + q].x);
+    float l = 0, o = 0;
+    for (int q = 0; q < S; ++q) { const float2 st = ml[r0 + q]; const float wq = expf(st.x - M); l += st.y * wq; o += part[(r0 + q) * 256 + d] * wq; }
+    out[h * 256 + d] = o / l * gate[h * 256 + d];
+}
 template <int T>
 __global__ __launch_bounds__(512, 1) void q4mv_kernel(const u32* nib, const half* sc, const float* x, float* y, int R, int r0, int nblk, int ystride, int K) {
     __shared__ float ps[T][8][64];
@@ -2671,6 +2682,7 @@ struct Engine {
     ssq_t* slot(int s) { return ssq + (size_t) s * KMAX; }
     float rope_base = 1e7f;
     int asp = 128, asmax = 32, as_nb = 1, as_hb = 3, as_ver = 2, cc_major = 0; float2* aml = nullptr;
+    float* mtp_part = nullptr; float2* mtp_ml = nullptr;                                 // MTP head attention: split partials
     int aw2_ver = 2, aw2_hpb = 6, aw2_occ = 1, aw2_smax = 1, aw2_splits = 0;          // wide-step attention: kernel, heads per block, blocks per SM, splits (cap, forced)  // narrow-step attention: positions per split, splits for the whole context, (max, sum) per split
     int cur = 0;                                     // active recurrent-state copy
     size_t dev_bytes = 0;
@@ -2854,6 +2866,8 @@ struct Engine {
         m.enorm = up(T("nextn.enorm.weight")); m.hnorm = up(T("nextn.hnorm.weight")); m.attn_norm = up(T("attn_norm.weight")); m.post_norm = up(T("post_attention_norm.weight"));
         m.head_norm = up(T("nextn.shared_head_norm.weight")); m.qnorm = up(T("attn_q_norm.weight")); m.knorm = up(T("attn_k_norm.weight"));
         const size_t kvb = (size_t) 4 * ctx * 256 * 2; CK(cudaMalloc(&m.kc, kvb)); CK(cudaMalloc(&m.vc, kvb)); dev_bytes += 2 * kvb;
+        CK(cudaMemset(m.kc, 0, kvb)); CK(cudaMemset(m.vc, 0, kvb));    // unwritten rows (position 0) are read, masked, by the split kernel
+        CK(cudaMalloc(&mtp_part, (size_t) 24 * asmax * 256 * 4)); CK(cudaMalloc(&mtp_ml, (size_t) 24 * asmax * sizeof(float2))); dev_bytes += (size_t) 24 * asmax * 1032;
         m.b_e = dalloc(D_MODEL); m.b_en = dalloc(D_MODEL); m.b_cat = dalloc(2 * D_MODEL); m.y0 = dalloc(D_MODEL); m.yn = dalloc(D_MODEL); m.yq = dalloc(14336);
         m.y1 = dalloc(D_MODEL); m.pn = dalloc(D_MODEL); m.fg = dalloc(2 * (size_t) D_FF); m.fu = m.fg + D_FF; m.fs = dalloc(D_FF); m.y2 = dalloc(D_MODEL); m.h_next = dalloc(D_MODEL);
         m.Q = dalloc(24 * 256); m.gateb = dalloc(D_INNER); m.attn_out = dalloc(D_INNER); m.wo_out = dalloc(D_MODEL); CK(cudaMalloc(&m.slots, 16 * sizeof(ssq_t)));
@@ -3067,7 +3081,7 @@ struct Engine {
             else CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, attn_dec_kernel<3, 1>, AD_NT, AD_SMEM(3, 1)));
             const int slots = std::max(1, occ) * n_sm;
             int S = 64; double best = 0;
-            for (int c = 32; c <= 96; ++c) { const int w = (4 * c + slots - 1) / slots; const double eff = 4.0 * c / ((double) w * slots); if (eff > best + 1e-9) { best = eff; S = c; } }
+            for (int c = 24; c <= 64; ++c) { const int w = (4 * c + slots - 1) / slots; const double eff = 4.0 * c / ((double) w * slots); if (eff > best + 1e-9) { best = eff; S = c; } }
             if (const char* v = getenv("TR_ASPLITS")) S = atoi(v);
             asp = AD_CP * ((ctx + S * AD_CP - 1) / (S * AD_CP)); asmax = (ctx + asp - 1) / asp;
             CK(Pool::raw((void**) &aml, (size_t) 8 * 24 * asmax * sizeof(float2)));
@@ -3088,9 +3102,10 @@ struct Engine {
     void attn_free() { CK((cudaFree)(aml)); aml = nullptr; }      // (aml is a separate allocation)
     std::string attn_desc() const { char b[160]; snprintf(b, sizeof b, "v%d SP %d x %d NB %d HB %d", as_ver, asp, asmax, as_nb, as_hb); return b; }
     // narrow-step attention of layer y: split partials into ybuf (free between attn_prep and mvmB), then prep mode 4 combines them
-    void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl) {
+    void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl, const float* q_ = nullptr, float* part_ = nullptr, float2* ml_ = nullptr, int pstart = 0) {
+        if (!q_) { q_ = Q; part_ = ybuf; ml_ = aml; }
         if (as_ver == 2) {
-#define AD_GO(NTP, NB) klaunch(pdl, attn_dec_kernel<NTP, NB>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(NTP, NB), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos)
+#define AD_GO(NTP, NB) klaunch(pdl, attn_dec_kernel<NTP, NB>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(NTP, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart)
             if (as_nb == 2) { if (K == 1) AD_GO(1, 2); else if (K == 2) AD_GO(2, 2); else AD_GO(3, 2); }
             else { if (K == 1) AD_GO(1, 1); else if (K == 2) AD_GO(2, 1); else AD_GO(3, 1); }
 #undef AD_GO
@@ -3131,7 +3146,10 @@ struct Engine {
         else CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&aw2_occ, attn_wide2_kernel<3>, 3 * 32, AW2_SMEM(3)));
     }
     void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr, bool pdl = false) {
-        if (K == 1) klaunch(pdl, attn_kernel<1>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
+        if (K == 1 && pstart && as_ver == 2 && mtp_part) {                  // MTP head: split over the context like the trunk's narrow steps
+            attn_split(kc, vc, 1, posd, pos, pdl, q_, mtp_part, mtp_ml, pstart);
+            attn_split_combine<<<24, 256, 0, st>>>(mtp_part, mtp_ml, g_, o_, posd, pos, asp, asmax);
+        } else if (K == 1) klaunch(pdl, attn_kernel<1>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else if (K <= 4) klaunch(pdl, attn_kernel<4>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else if (K <= 8 || pstart) klaunch(pdl, attn_kernel<8>, dim3(24, (K + 7) / 8), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else if (aw2_ver == 2) attn_wide2(q_, g_, kc, vc, pos, o_, K);
