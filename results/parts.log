@@ -1,0 +1,96 @@
+# perf/parts: fewer partial sums per output in narrow (K <= 8) decode steps.  Base = main 12014a1.
+# RTX 5090 (rented, 600 W limit, CUDA 12.8; no other process on the GPU) and T4 / L4 / A10 (Modal, CUDA 12.4); every A/B on one
+# machine / container per card, builds alternated.  Steps: bench/mvm_steps.py (tr_step_split, CUDA graphs, position ~200, median of
+# 40 steps x 3-5 rounds), ms.  Decode: mvm_steps.py --decode (4 prompts x 200 new tokens, greedy, median of 3 rounds), tok/s.
+
+## what changed (src/engine.cu)
+fold F: a dp4a matmul block is F slices of NT / F threads (whole warps); slice s computes column partition q F + s of the block's rows
+exactly as an unfolded block would (sequential over its groups, times 1/rms), and the block writes the in-order sum of its F results
+(smem exchange, __fmul_rn / __fadd_rn) as partial q.  Same warps per launch and the same weight stream per warp as before, ceil(P / F)
+partial results instead of P.  Readers that see unfolded partials (tensor-core steps, other step widths) sum them in runs of F first
+(part_sum<GRP> / part_sum_n<N, GRP>: u = y0, u += y1, ...; t += u), which gives the same bits, so steps of 1..8 tokens stay
+bit-identical whichever kernel folds.  Per card: RTX 5090 (>= 128 SMs) F = 4 for A, B, C, D with partitions rounded up to whole
+folds (A 8, B 26 -> 28, C 4, D 26 -> 28): B / D leave 7 partials (prep reads them, no sumres pass), A 2, C 1; folded in the kernel
+for 1-token steps (all four) and 2-token steps (B, D); tensor-core steps (3..8 tokens) leave partials and the readers fold.
+T4 / L4 / A10: F = 1 (<= 11 partitions already; folding measured slower there), so their results are main's bit for bit.
+Also: 32-bit group-range arithmetic in the narrow matmuls (was 64-bit division, ~2 per block before the first weight load;
+identical values) and, from sm_90, the general index form for unfolded blocks too (measured faster, same results).
+Knobs (tuning only): TR_FOLD=a,b,c,d  TR_PARTS=a,b,c,d  TR_KFOLD=<token counts per matrix, e.g. 1,12,1,12>.
+
+## final A/B, this branch (cur) vs main (base)
+step ms         K=1              K=2              K=4              K=8
+RTX 5090   4.499 -> 4.299 (-4.4%)  4.658 -> 4.668 (+0.2%)  4.856 -> 4.818 (-0.8%)  5.397 -> 5.379 (-0.3%)
+A10        14.415 -> 14.343 (-0.5%) 15.043 -> 14.983 (-0.4%) 17.158 -> 17.216 (+0.3%) 20.200 -> 20.045 (-0.8%)
+L4         25.270 -> 25.219 (-0.2%) 25.701 -> 25.612 (-0.3%) 27.512 -> 27.405 (-0.4%) 29.866 -> 29.638 (-0.8%)
+T4         26.549 -> 26.477 (-0.3%) 28.473 -> 28.421 (-0.2%) 33.533 -> 33.580 (+0.1%) 48.235 -> 48.246 (0.0%)
+decode tok/s    plain (D=0)                MTP (D=3)                  peak VRAM MiB plain / MTP
+RTX 5090   223.78 -> 233.54 (+4.4%)    439.39 -> 441.53 (+0.5%)    6420 -> 6416 / 6866 -> 6866
+A10        68.68 -> 69.11 (+0.6%)      126.87 -> 127.14 (+0.2%)    6152 / 6624 both
+L4         39.72 -> 39.89 (+0.4%)      78.58 -> 78.93 (+0.4%)      6110 / 6582 both
+T4         37.32 -> 37.41 (+0.2%)      63.07 -> 62.94 (-0.2%)      6021 / 6493 both
+(A10 / L4 / T4: same arithmetic as main, so their differences are the 32-bit index math and noise; T4 run-to-run spread ~0.5%.)
+
+## exploration, RTX 5090 step ms (variants by environment in one build; base = main)
+build 1: fold in both matmul kernels (tensor-core kernel: 8 warps = 8 / F row warps x F slices, activation windows per slice)
+             K=1    K=2    K=4    K=8
+  base       4.499  4.659  4.859  5.403
+  F=1        4.395  4.680  5.493  6.155     the rewritten tensor-core kernel was slower even unfolded (more registers, window math)
+  F=4        4.313  4.718  5.899  6.955     folding in the tensor-core kernel: 4x the activation staging per block, +21% at K=4
+  F=2        4.330  4.644  5.606  6.235
+-> tensor-core kernel restored to main's; its partials are folded by the readers (same bits).
+reader-side runs with a runtime run length (branchy part_sum): F=1 4.521 4.841 5.027 5.661 (+0.5 / +3.9 / +3.5 / +4.9% vs base)
+-> run length as a template argument of each reader kernel (GRP_SW): F=1 back to base at K >= 2.
+templated readers (build of eq4/st5/st6; A, B, C, D folds; pNN = B and D partitions):
+  F=1        4.385  4.660  4.856  5.398
+  F=4        4.325  4.683  4.877  5.431
+  F=4 p28    4.316  4.693  4.854  5.407
+  F=4 p32    4.346  4.684  4.879  5.452
+  F=2        4.350  4.630  4.865  5.415
+  F=2 p28    4.351  4.623  4.842  5.393
+  F=8        4.399  4.733  4.865  5.407     (2-token steps cannot fold 8 in 128-thread blocks: readers fold)
+  B,D F=4    4.362  4.655  4.863  5.410     A F=4: 4.375 4.689 4.879 5.431   C F=4: 4.378 4.730 4.854 5.407
+  F=4 p28, in kernel K=1 (A,C) / K<=2 (B,D)   4.316  4.671  4.854  5.403   <- chosen (st6 "v7")
+  F=4 p28, in kernel K=1 only                 4.323  4.671  4.852  5.405
+  F=4 B,D 8 p32, in kernel K=1 only           4.371  4.721  4.881  5.448
+final build (32-bit group ranges, general index form from sm_90):
+  base       4.500  4.660  4.862  5.405
+  F=1        4.373  4.673  4.820  5.359     (same bits as main)
+  cur (F=4)  4.297  4.672  4.821  5.380
+  F=2        4.338  4.644  4.830  5.370
+  plain index form for unfolded 1-token blocks on sm_120: F=1 4.593 (+2.0% vs base; the general form is 2.8% faster, same bits)
+  general form also for 128-thread blocks on sm_120: K=2 F=1 4.679 -> 4.660 (adopted from sm_90 only, see below)
+
+## exploration, T4 / L4 / A10 (Modal), step ms
+first templated build (general index form for unfolded blocks everywhere):
+A10G       base 14.006 14.297 15.649 17.240   F=1 14.053 14.384 16.249 17.247   F=2 14.103 14.506 16.617 17.311   F=4 14.134 14.713 16.943 17.427
+L4         base 25.385 25.928 28.052 30.347   F=1 25.471 26.063 28.391 30.364   F=2 25.976 26.633 29.946 30.561   F=4 26.113 27.158 30.196 30.603
+T4         base 26.639 28.602 34.216 48.994   F=1 37.376 28.883 35.483 48.963   F=4 35.735 30.071 40.510 49.133   (K=1: 64-register kernel spilled)
+-> unfolded blocks before sm_90 use the plain form again (K=4 A10: 128 registers instead of more, 4 blocks per SM):
+A10G       base 14.014 14.297 15.654 17.244   cur(F=1) 13.993 14.268 15.583 17.244   F=2 14.105 14.496 16.535 17.344
+L4         base 25.094 25.579 27.126 29.395   cur(F=1) 25.054 25.535 27.084 29.306   F=2 25.663 26.086 28.291 29.247
+T4         base 26.859 28.948 34.891 50.541   cur(F=1) 26.773 28.994 34.575 50.483   F=2 35.022 29.731 37.291 50.093
+Folding loses on these cards: B / D have 6-11 partitions (prep already reads them directly), and a fold multiplies the activation
+records each block stages by F (K=4 on the A10: 4 x 13 groups x 160 B per block) while leaving the weight stream unchanged.
+
+## gates (final source)
+parts_eq (bench/parts_eq.py, RTX 5090; logits of 64 positions, steps of 1, 2, 3, 4, 8 tokens, all rows):
+  default:          K1/K2/K3/K4/K8 max|cur - base| 0.144612, cur vs cur K=1 0 (all widths), same argmax as main 63/64, 63/64, 62/63, 63/64, 63/64
+  TR_FOLD=1,1,1,1:  max|cur - base| 0 and cur vs cur K=1 0 at every width (the unfolded path is main's arithmetic)
+consistency RTX 5090: K=1 run-to-run max diff 0.0; K=2/4/8 0.000000 (140/140, 140/140, 17/17); K=2..8 all rows 0.000000 each
+  (140, 138, 140, 140, 138, 140, 136 positions); wide K=9 0.068467, K=33 0.056987, K=64 0.066353, K=128 0.066353;
+  64+36+then 1s 0.080889 (41/42), 17+then 4s 0.107336 (119/121)
+spec_test RTX 5090: match first-divergence at 200 of 200, every prompt, D = 1, 2, 3; all outputs identical to plain greedy
+  decode-only D=0 233.04, D=1 356.79, D=2 421.14, D=3 458.72 tok/s
+validate RTX 5090: greedy agreement 24 / 24, 232.16 tok/s
+quality lm RTX 5090 (WikiText-2, 10,200 tokens): ppl ours 9.7129 / fork 9.7107 / fork ub64 9.7167; nll diff vs fork 0.00022 +/- 0.00036
+  (fork ub64 0.00062 +/- 0.00036); KL mean 0.00021 (fork ub64 0.00024), top-1 agreement 99.31% (fork ub64 99.40%)
+consistency T4 / L4 / A10: K=1 run-to-run 0.0; K=2/4/8 0.000000 (140/140, 140/140, 17/17); K=2..8 all rows 0.000000 each
+  wide K=9 / 33 / 64 / 128:  T4 0.094080 / 0.057094 / 0.068577 / 0.068577   L4 0.088782 / 0.066651 / 0.065920 / 0.065920
+                             A10 0.077411 / 0.101503 / 0.077267 / 0.077267
+  64+36+then 1s / 17+then 4s:  T4 0.085405 (40/42) / 0.084355 (115/121)   L4 0.085247 (40/42) / 0.084866 (118/121)
+                               A10 0.084603 (41/42) / 0.092836 (114/121)
+spec_test T4 / L4 / A10: match first-divergence at 200 of 200 for every prompt and D = 1, 2, 3 (27/27); all outputs identical to plain greedy
+  decode-only D=0 / 1 / 2 / 3 tok/s: T4 37.03 / 55.87 / 57.09 / 58.96   L4 39.78 / 66.07 / 75.56 / 83.80   A10 69.92 / 112.01 / 122.71 / 134.32
+validate T4: greedy agreement 24 / 24, 37.43 tok/s, 6034 MiB
+quality lm T4 (WikiText-2, 10,200 tokens; unfolded, main's arithmetic): ppl ours 9.7139 / fork 9.7154 / fork ub64 9.7145;
+  nll diff vs fork -0.00015 +/- 0.00029 (fork ub64 -0.00009 +/- 0.00034); KL mean 0.00026 (0.00024 without its single max; fork ub64 0.00023)
