@@ -3112,7 +3112,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     //   of them), which is shrunk to 0.9 alpha_1.  Every 8th round drafts one more than the choice (a probe), so the rates of positions
     //   beyond it stay current; a plain round needs no rates, and every 8th one in a row drafts one token instead.
     //   The rate E(d) / T(d) is then moved toward the rate measured in rounds with d drafts (tokens kept per second, decayed counts,
-    //   window ~10 rounds, weight n / (n + 3)): which positions fail depends on the text and on where rounds start, which the per-position
+    //   window ~20 rounds, weight n / (n + 8)): which positions fail depends on the text and on where rounds start, which the per-position
     //   rates do not capture (on repetitive text one width can keep a hard token out of the drafts).
     // TR_SPEC_NOPLAIN=1: never plain.  TR_SPEC_TRACE=1: one line per round on stderr.
     static const bool adapt = getenv("TR_SPEC_FIXED") == nullptr;
@@ -3174,7 +3174,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
                 };
                 auto rate = [&](int d, double ex) {         // the model's rate, moved toward the rate measured with d drafts
                     const double c = cost(b, d), r = ex / (c + missing(d) * cap * ex / std::max(1, max_new - out_n)), n = e->sp_nn[d];
-                    return n > 0 ? (n * e->sp_kk[d] / e->sp_tt[d] + 3 * r) / (n + 3) : r;
+                    return n > 0 ? (n * e->sp_kk[d] / e->sp_tt[d] + 8 * r) / (n + 8) : r;
                 };
                 double best = 0, ex = 1, pr = 1, ex_at[KREC + 1] = { 1 };
                 if (plain_ok) { best = rate(0, 1); dr = 0; }
@@ -3219,7 +3219,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         }
         if (trace) fprintf(stderr, " a %d\n", a);
         const int kept = 1 + a;
-        e->sp_kk[dr] = 0.9 * e->sp_kk[dr] + kept; e->sp_tt[dr] = 0.9 * e->sp_tt[dr] + t_round; e->sp_nn[dr] = 0.9 * e->sp_nn[dr] + 1;
+        e->sp_kk[dr] = 0.95 * e->sp_kk[dr] + kept; e->sp_tt[dr] = 0.95 * e->sp_tt[dr] + t_round; e->sp_nn[dr] = 0.95 * e->sp_nn[dr] + 1;
         e->commit(K, kept);
         rounds++; accepted += a; kept_total += kept;
         e->spec_hist[a] += 1;

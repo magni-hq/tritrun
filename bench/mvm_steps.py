@@ -92,6 +92,9 @@ def child(n, decode, steps, ks, longs=""):
                 line = [l for l in p.stdout.splitlines() if l.startswith("RES")]
                 if not line: print(n, "FAILED", L, D, p.stdout[-500:], p.stderr[-1500:], flush=True); continue
                 r[f"{L}/D{D}"] = float(line[0].split()[2])
+                if D and "TR_SPEC_TRACE" in env:            # drafts/accepted of each round
+                    tr = [l.split() for l in p.stderr.splitlines() if l.startswith("spec pos")]
+                    print(f"  {n} L={L} trace " + " ".join(f"{t[6]}/{t[-1]}" for t in tr), flush=True)
                 if D: print(f"  {n} L={L} {line[0]}", flush=True)
         return r
     if decode:
