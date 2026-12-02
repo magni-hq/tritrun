@@ -21,10 +21,10 @@ __global__ void lab_fill_h(half* p, size_t n, u32 seed, float sc) {
 // variant: environment-like settings applied to the engine before attn_setup()
 struct Var { std::string name; std::string env; };
 
-static void set_env(const std::string& env) {      // "A=1 B=2"
+static void set_env(const std::string& env) {      // "A=1+B=2"
     size_t a = 0;
     while (a < env.size()) {
-        size_t b = env.find(' ', a); if (b == std::string::npos) b = env.size();
+        size_t b = env.find('+', a); if (b == std::string::npos) b = env.size();
         std::string kv = env.substr(a, b - a); size_t q = kv.find('=');
         if (q != std::string::npos) setenv(kv.substr(0, q).c_str(), kv.substr(q + 1).c_str(), 1);
         a = b + 1;
@@ -33,7 +33,7 @@ static void set_env(const std::string& env) {      // "A=1 B=2"
 static void clear_env(const std::string& env) {
     size_t a = 0;
     while (a < env.size()) {
-        size_t b = env.find(' ', a); if (b == std::string::npos) b = env.size();
+        size_t b = env.find('+', a); if (b == std::string::npos) b = env.size();
         std::string kv = env.substr(a, b - a); size_t q = kv.find('=');
         if (q != std::string::npos) unsetenv(kv.substr(0, q).c_str());
         a = b + 1;
@@ -42,7 +42,7 @@ static void clear_env(const std::string& env) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    std::string Ls = "4096,16384,32000", Ks = "1,2,4,8", vars_s = "base=", wide_s = "";
+    std::string Ls = "4096,16384,32000", Ks = "1,2,4,8", vars_s = "base:", wide_s = "";
     int reps = 5; bool check = true;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -50,9 +50,9 @@ int main(int argc, char** argv) {
         else if (a.rfind("variants=", 0) == 0) vars_s = a.substr(9); else if (a.rfind("reps=", 0) == 0) reps = atoi(a.c_str() + 5);
         else if (a.rfind("wide=", 0) == 0) wide_s = a.substr(5); else if (a == "nocheck") check = false;
     }
-    std::vector<Var> vars;                         // "name=ENV1=a ENV2=b;name2=..."
-    { size_t a = 0; while (a < vars_s.size()) { size_t b = vars_s.find(';', a); if (b == std::string::npos) b = vars_s.size();
-        std::string v = vars_s.substr(a, b - a); size_t q = v.find('='); if (q != std::string::npos) vars.push_back({ v.substr(0, q), v.substr(q + 1) }); a = b + 1; } }
+    std::vector<Var> vars;                         // "name:ENV1=a+ENV2=b/name2:..."
+    { size_t a = 0; while (a < vars_s.size()) { size_t b = vars_s.find('/', a); if (b == std::string::npos) b = vars_s.size();
+        std::string v = vars_s.substr(a, b - a); size_t q = v.find(':'); if (q != std::string::npos) vars.push_back({ v.substr(0, q), v.substr(q + 1) }); a = b + 1; } }
     cudaDeviceProp pr; CK(cudaGetDeviceProperties(&pr, 0));
     Engine* e = new Engine();
     e->n_sm = pr.multiProcessorCount; e->cc = pr.major * 10 + pr.minor; e->cc_major = pr.major; CK(cudaStreamCreate(&e->st));

@@ -1693,6 +1693,33 @@ static const int AD_NT = 128, AD_CP = 32;
 #define AD_SMEM(NTP, NB) ((size_t) 2 * 8 * (NTP) * 256 * 2 + (size_t) (NB) * 2 * AD_CP * 256 * 2 + (size_t) 2 * (NTP) * 32 * 4 * 4 + (size_t) 2 * 2 * 8 * (NTP) * 24 * 2 + (size_t) 2 * 8 * (NTP) * 4 * 2)
 __device__ __forceinline__ int sw_off(int r, int q) { return r * 256 + ((q ^ (r & 7)) << 3); }   // halves
 __device__ __forceinline__ void bar_team(int id) { asm volatile("bar.sync %0, 64;" :: "r"(id) : "memory"); }
+// a chunk of keys and values into shared memory (swizzled rows): positions lo <= p < hi of pc .. pc + AD_CP - 1, zero from pend.
+// cp.async from sm_80; before, each thread issues all its loads before its stores, so the whole chunk is requested at once.
+__device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, const half* Vp, int pc, int pend, int lo, int hi, int tid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    for (int i = tid; i < AD_CP * 32; i += AD_NT) {
+        const int r = i >> 5, q = i & 31, p = pc + r, o = sw_off(r, q);
+        if (p >= lo && p < hi) {
+            if (p < pend) { as_copy16(sK + o, Kp + (size_t) p * 256 + q * 8); as_copy16(sV + o, Vp + (size_t) p * 256 + q * 8); }
+            else { *(uint4*) (sK + o) = make_uint4(0, 0, 0, 0); *(uint4*) (sV + o) = make_uint4(0, 0, 0, 0); }
+        }
+    }
+#else
+    constexpr int U = AD_CP * 32 / AD_NT;
+    uint4 rk[U], rv[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const int i = tid + u * AD_NT, r = i >> 5, q = i & 31, p = pc + r;
+        rk[u] = rv[u] = make_uint4(0, 0, 0, 0);
+        if (p >= lo && p < hi && p < pend) { rk[u] = __ldg((const uint4*) (Kp + (size_t) p * 256 + q * 8)); rv[u] = __ldg((const uint4*) (Vp + (size_t) p * 256 + q * 8)); }
+    }
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const int i = tid + u * AD_NT, r = i >> 5, q = i & 31, p = pc + r;
+        if (p >= lo && p < hi) { *(uint4*) (sK + sw_off(r, q)) = rk[u]; *(uint4*) (sV + sw_off(r, q)) = rv[u]; }
+    }
+#endif
+}
 template <int NTP, int NB>
 __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
                                                          float* part, float2* ml, const int* posd, int pos) {
@@ -1713,10 +1740,7 @@ __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const h
     const int pend = min(p0 + SP, Lmax), nch = (pend - p0 + AD_CP - 1) / AD_CP;
     const half* Kp = kc + (size_t) g * ctx * 256;
     const half* Vp = vc + (size_t) g * ctx * 256;
-#define AD_LOADR(c, b, lo, hi) for (int i = tid; i < AD_CP * 32; i += AD_NT) { const int r_ = i >> 5, q_ = i & 31, p_ = p0 + (c) * AD_CP + r_; \
-        const int o_ = (b) * AD_CP * 256 + sw_off(r_, q_); \
-        if (p_ >= (lo) && p_ < (hi)) { if (p_ < pend) { as_copy16(sK0 + o_, Kp + (size_t) p_ * 256 + q_ * 8); as_copy16(sV0 + o_, Vp + (size_t) p_ * 256 + q_ * 8); } \
-        else { *(uint4*) (sK0 + o_) = make_uint4(0, 0, 0, 0); *(uint4*) (sV0 + o_) = make_uint4(0, 0, 0, 0); } } }
+#define AD_LOADR(c, b, lo, hi) ad_load(sK0 + (b) * AD_CP * 256, sV0 + (b) * AD_CP * 256, Kp, Vp, p0 + (c) * AD_CP, pend, lo, hi, tid);
     AD_LOADR(0, 0, 0, pos)                                      // positions before the step's are final: requested before waiting
     if (NB == 2 && nch > 1) AD_LOADR(1, 1, 0, pos)
     pdl_wait();
@@ -2077,6 +2101,31 @@ __global__ __launch_bounds__(128) void attn_wide_kernel(const float* Q, const fl
 // blocks leave (max, sum, unnormalised output) per split and attn_wide_combine merges them in order.
 static const int AW2_CP = 16;
 #define AW2_SMEM(HPB) ((size_t) ((HPB) * 16 + 4 * AW2_CP) * AW_S * 2)
+// a chunk of keys and values (positions pc .., zero from pe) into padded rows of shared memory; as ad_load before sm_80
+template <int NT>
+__device__ __forceinline__ void aw2_load(half* sK, half* sV, const half* Kp, const half* Vp, int pc, int pe, int tid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    for (int i = tid; i < AW2_CP * 32; i += NT) {
+        const int r = i >> 5, q = (i & 31) * 8, p = pc + r;
+        if (p < pe) { as_copy16(sK + r * AW_S + q, Kp + (size_t) p * 256 + q); as_copy16(sV + r * AW_S + q, Vp + (size_t) p * 256 + q); }
+        else { *(uint4*) (sK + r * AW_S + q) = make_uint4(0, 0, 0, 0); *(uint4*) (sV + r * AW_S + q) = make_uint4(0, 0, 0, 0); }
+    }
+#else
+    constexpr int U = (AW2_CP * 32 + NT - 1) / NT;
+    uint4 rk[U], rv[U];
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const int i = tid + u * NT, r = i >> 5, q = (i & 31) * 8, p = pc + r;
+        rk[u] = rv[u] = make_uint4(0, 0, 0, 0);
+        if (i < AW2_CP * 32 && p < pe) { rk[u] = __ldg((const uint4*) (Kp + (size_t) p * 256 + q)); rv[u] = __ldg((const uint4*) (Vp + (size_t) p * 256 + q)); }
+    }
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+        const int i = tid + u * NT, r = i >> 5, q = (i & 31) * 8;
+        if (i < AW2_CP * 32) { *(uint4*) (sK + r * AW_S + q) = rk[u]; *(uint4*) (sV + r * AW_S + q) = rv[u]; }
+    }
+#endif
+}
 template <int HPB>
 __global__ __launch_bounds__(HPB * 32) void attn_wide2_kernel(const float* Q, const float* gate, const half* kc, const half* vc, int ctx, int pos, float* out, int K,
                                                              int SPW, float* part, float2* pml) {
@@ -2093,10 +2142,7 @@ __global__ __launch_bounds__(HPB * 32) void attn_wide2_kernel(const float* Q, co
     const half* Kp = kc + (size_t) g * ctx * 256;
     const half* Vp = vc + (size_t) g * ctx * 256;
     const int nch = (pe - ps + AW2_CP - 1) / AW2_CP;
-#define AW2_LOAD(c, b) for (int i = tid; i < AW2_CP * 32; i += NT) { const int r_ = i >> 5, q_ = (i & 31) * 8, p_ = ps + (c) * AW2_CP + r_; \
-        half* dk_ = sK + ((b) * AW2_CP + r_) * AW_S + q_; half* dv_ = sV + ((b) * AW2_CP + r_) * AW_S + q_; \
-        if (p_ < pe) { as_copy16(dk_, Kp + (size_t) p_ * 256 + q_); as_copy16(dv_, Vp + (size_t) p_ * 256 + q_); } \
-        else { *(uint4*) dk_ = make_uint4(0, 0, 0, 0); *(uint4*) dv_ = make_uint4(0, 0, 0, 0); } }
+#define AW2_LOAD(c, b) aw2_load<NT>(sK + (b) * AW2_CP * AW_S, sV + (b) * AW2_CP * AW_S, Kp, Vp, ps + (c) * AW2_CP, pe, tid);
     AW2_LOAD(0, 0) as_commit();
     if (nch > 1) AW2_LOAD(1, 1)
     as_commit();

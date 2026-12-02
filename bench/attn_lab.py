@@ -1,7 +1,7 @@
 """Attention lab (bench/attn_lab.cu): narrow-step split attention and wide attention on random KV caches, against a streaming read,
 with accuracy and narrow-invariance checks.
 
-Modal:  modal run bench/attn_lab.py --which t4,a10 --args "L=4096,32000 K=1,4 variants=base=;v2=TR_ATTN=2"
+Modal:  modal run bench/attn_lab.py --which t4,a10 --args "L=4096,32000 K=1,4 variants=v1:TR_ATTN=1+TR_WATTN=1/v2:"
 local:  python bench/attn_lab.py L=32000 ...       (a machine with nvcc; src = this repo's src)
 """
 import os, subprocess, sys
