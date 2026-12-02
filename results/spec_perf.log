@@ -1,0 +1,387 @@
+# perf/spec: MTP speculative decoding (tensor-core verification, GPU-driven drafts, adaptive draft length)
+# Every A/B pair below ran in one container / instance, alternating, against main (c4712a9) built from BASE_SRC.
+# Decode-only tok/s over 200-token generations; 'orig' = the three raw-text prompts of spec_test so far, 'broad' = 12 chat-formatted
+# prompts (code, math, chat, prose, translation; stop at end of turn). ad = adaptive drafting up to D, fx = TR_SPEC_FIXED=1.
+# Commands: modal run bench/spec_test.py --which t4|l4|a10 --drafts 0,3,4,5,7 --sets orig,broad --variants "ad=cur;fx=cur:TR_SPEC_FIXED=1;base=base"
+#             (BASE_SRC = a directory with main's engine.cu and gguf.hpp)
+#           RTX 5090: SPEC_D=0,3,5,7 SPEC_SETS=orig,broad SPEC_REPS=2 SPEC_VARIANTS='ad=cur;fx=cur:TR_SPEC_FIXED=1;base=base' python bench/vast/run.py spec
+#           GPU=<card> modal run bench/consistency.py ; RTX 5090: python bench/vast/run.py consistency ; bench/validate.py on the 5090
+# The T4 run predates the cap of adaptive drafting below the dp4a / tensor-core switch (6d10ac9): its 'ad' rows with D > 3 drafted beyond it.
+#
+# summary (orig / broad), best setting per card:
+#   RTX 5090  main D=3 341.7 / 325.0   ->  ad D<=7 404.1 / 373.2  (+18.3% / +14.8%);  fx D=3 398.7 / 370.6;  plain D=0 185.2 vs 182.8
+#   A10       main D=3 114.7 / 106.7   ->  ad D<=5 136.9 / ad D<=4 122.6  (+19.3% / +14.9%);  fx D=3 134.2 / 122.0;  plain 66.8 vs 65.5
+#   L4        main D=3  75.7 /  71.1   ->  fx D=4 86.1 / ad D<=7 79.0  (+13.7% / +11.1%);  fx D=3 84.7 / 77.5;  plain 39.1 vs 38.4
+#   T4        main D=3  63.6 /  59.1   ->  fx D=3 67.3 / 61.4  (+5.8% / +4.0%);  plain 36.4 vs 36.0
+
+## spec_test RTX 5090
+===== NVIDIA GeForce RTX 5090 variant ad
+[orig] D=0: decode-only 185.17 tok/s (runs 185.17, 181.85); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 397.61 tok/s (runs 397.61, 386.89); tokens 600; rounds 213, drafts/round 2.89, accept rate 0.628, tokens/round 2.812; P(>=k accepted) 0.817 0.563 0.432; ms/round draft 0.051 verify 0.601 commit+catch-up 0.016; all outputs identical to plain greedy
+[orig] D=5: decode-only 403.93 tok/s (runs 403.93, 393.21); tokens 600; rounds 191, drafts/round 4.39, accept rate 0.492, tokens/round 3.162; P(>=k accepted) 0.796 0.545 0.408 0.267 0.147; ms/round draft 0.083 verify 0.667 commit+catch-up 0.023; all outputs identical to plain greedy
+[orig] D=7: decode-only 404.10 tok/s (runs 404.10, 394.46); tokens 600; rounds 188, drafts/round 4.64, accept rate 0.477, tokens/round 3.213; P(>=k accepted) 0.793 0.553 0.415 0.271 0.165 0.016 0.000; ms/round draft 0.109 verify 0.689 commit+catch-up 0.023; all outputs identical to plain greedy
+[broad] D=0: decode-only 184.51 tok/s (runs 184.51, 181.18); tokens 1963; ids below 8K/16K/32K/64K: 0.750/0.835/0.906/0.967; all outputs identical to plain greedy
+[broad] D=3: decode-only 369.26 tok/s (runs 369.26, 359.44); tokens 1963; rounds 749, drafts/round 2.87, accept rate 0.562, tokens/round 2.613; P(>=k accepted) 0.776 0.499 0.338; ms/round draft 0.058 verify 0.654 commit+catch-up 0.019; all outputs identical to plain greedy
+[broad] D=5: decode-only 373.48 tok/s (runs 373.48, 363.69); tokens 1963; rounds 683, drafts/round 4.20, accept rate 0.444, tokens/round 2.868; P(>=k accepted) 0.748 0.469 0.312 0.221 0.119; ms/round draft 0.091 verify 0.732 commit+catch-up 0.024; all outputs identical to plain greedy
+[broad] D=7: decode-only 373.24 tok/s (runs 373.24, 362.83); tokens 1963; rounds 670, drafts/round 4.52, accept rate 0.426, tokens/round 2.925; P(>=k accepted) 0.743 0.470 0.312 0.212 0.130 0.051 0.007; ms/round draft 0.121 verify 0.760 commit+catch-up 0.030; all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant fx
+[orig] D=0: decode-only 183.81 tok/s (runs 183.81, 181.33); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 398.72 tok/s (runs 398.72, 390.64); tokens 600; rounds 209, drafts/round 3.00, accept rate 0.622, tokens/round 2.866; P(>=k accepted) 0.813 0.598 0.455; all outputs identical to plain greedy
+[orig] D=5: decode-only 400.28 tok/s (runs 400.28, 391.37); tokens 600; rounds 185, drafts/round 5.00, accept rate 0.453, tokens/round 3.265; P(>=k accepted) 0.768 0.578 0.432 0.286 0.200; all outputs identical to plain greedy
+[orig] D=7: decode-only 384.25 tok/s (runs 384.25, 375.94); tokens 600; rounds 175, drafts/round 7.00, accept rate 0.347, tokens/round 3.429; P(>=k accepted) 0.789 0.571 0.411 0.269 0.160 0.126 0.103; all outputs identical to plain greedy
+[broad] D=0: decode-only 183.19 tok/s (runs 183.19, 180.71); tokens 1963; ids below 8K/16K/32K/64K: 0.750/0.835/0.906/0.967; all outputs identical to plain greedy
+[broad] D=3: decode-only 370.56 tok/s (runs 370.56, 363.42); tokens 1963; rounds 732, drafts/round 3.00, accept rate 0.558, tokens/round 2.673; P(>=k accepted) 0.776 0.536 0.362; all outputs identical to plain greedy
+[broad] D=5: decode-only 372.17 tok/s (runs 372.17, 364.35); tokens 1963; rounds 650, drafts/round 5.00, accept rate 0.403, tokens/round 3.014; P(>=k accepted) 0.749 0.512 0.343 0.240 0.169; all outputs identical to plain greedy
+[broad] D=7: decode-only 357.81 tok/s (runs 357.81, 350.58); tokens 1963; rounds 614, drafts/round 7.00, accept rate 0.313, tokens/round 3.191; P(>=k accepted) 0.744 0.508 0.329 0.225 0.168 0.127 0.090; all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant base
+[orig] D=0: decode-only 182.80 tok/s (runs 182.80, 180.98); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 341.67 tok/s (runs 341.67, 338.22); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.631, tokens/round 2.894; all outputs identical to plain greedy
+[orig] D=5: decode-only 341.56 tok/s (runs 341.56, 338.46); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.631, tokens/round 2.894; all outputs identical to plain greedy
+[orig] D=7: decode-only 341.17 tok/s (runs 341.17, 338.19); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.631, tokens/round 2.894; all outputs identical to plain greedy
+[broad] D=0: decode-only 181.99 tok/s (runs 181.99, 180.42); tokens 1963; ids below 8K/16K/32K/64K: 0.750/0.835/0.906/0.967; all outputs identical to plain greedy
+[broad] D=3: decode-only 325.00 tok/s (runs 325.00, 321.92); tokens 1963; rounds 709, drafts/round 3.00, accept rate 0.589, tokens/round 2.766; all outputs identical to plain greedy
+[broad] D=5: decode-only 324.64 tok/s (runs 324.64, 321.71); tokens 1963; rounds 709, drafts/round 3.00, accept rate 0.589, tokens/round 2.766; all outputs identical to plain greedy
+[broad] D=7: decode-only 324.31 tok/s (runs 324.31, 321.72); tokens 1963; rounds 709, drafts/round 3.00, accept rate 0.589, tokens/round 2.766; all outputs identical to plain greedy
+(per-prompt checks: 135 of 135 print 'match first-divergence at N of N')
+
+## spec_test A10
+===== NVIDIA A10 variant ad
+[orig] D=0: decode-only 66.84 tok/s (runs 66.84); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.888/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 134.48 tok/s (runs 134.48); tokens 600; rounds 212, drafts/round 2.89, accept rate 0.631, tokens/round 2.821; P(>=k accepted) 0.821 0.561 0.439; all outputs identical to plain greedy
+[orig] D=4: decode-only 134.56 tok/s (runs 134.56); tokens 600; rounds 197, drafts/round 3.82, accept rate 0.536, tokens/round 3.046; P(>=k accepted) 0.797 0.538 0.411 0.299; all outputs identical to plain greedy
+[orig] D=5: decode-only 136.91 tok/s (runs 136.91); tokens 600; rounds 186, drafts/round 4.44, accept rate 0.505, tokens/round 3.242; P(>=k accepted) 0.785 0.554 0.425 0.306 0.172; all outputs identical to plain greedy
+[orig] D=7: decode-only 135.42 tok/s (runs 135.42); tokens 600; rounds 186, drafts/round 4.55, accept rate 0.492, tokens/round 3.242; P(>=k accepted) 0.785 0.554 0.425 0.301 0.177 0.000 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 66.48 tok/s (runs 66.48); tokens 1964; ids below 8K/16K/32K/64K: 0.759/0.839/0.907/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 121.91 tok/s (runs 121.91); tokens 1964; rounds 762, drafts/round 2.87, accept rate 0.549, tokens/round 2.577; P(>=k accepted) 0.768 0.478 0.332; all outputs identical to plain greedy
+[broad] D=4: decode-only 122.55 tok/s (runs 122.55); tokens 1964; rounds 713, drafts/round 3.73, accept rate 0.472, tokens/round 2.762; P(>=k accepted) 0.748 0.463 0.321 0.230; all outputs identical to plain greedy
+[broad] D=5: decode-only 121.79 tok/s (runs 121.79); tokens 1964; rounds 697, drafts/round 4.13, accept rate 0.440, tokens/round 2.821; P(>=k accepted) 0.745 0.442 0.306 0.217 0.112; all outputs identical to plain greedy
+[broad] D=7: decode-only 120.94 tok/s (runs 120.94); tokens 1964; rounds 691, drafts/round 4.32, accept rate 0.427, tokens/round 2.847; P(>=k accepted) 0.738 0.444 0.304 0.211 0.113 0.029 0.007; all outputs identical to plain greedy
+===== NVIDIA A10 variant fx
+[orig] D=0: decode-only 65.91 tok/s (runs 65.91); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.888/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 134.18 tok/s (runs 134.18); tokens 600; rounds 208, drafts/round 3.00, accept rate 0.625, tokens/round 2.875; P(>=k accepted) 0.817 0.596 0.462; all outputs identical to plain greedy
+[orig] D=4: decode-only 134.01 tok/s (runs 134.01); tokens 600; rounds 193, drafts/round 4.00, accept rate 0.527, tokens/round 3.109; P(>=k accepted) 0.793 0.575 0.430 0.311; all outputs identical to plain greedy
+[orig] D=5: decode-only 133.54 tok/s (runs 133.54); tokens 600; rounds 182, drafts/round 5.00, accept rate 0.463, tokens/round 3.313; P(>=k accepted) 0.764 0.582 0.445 0.313 0.209; all outputs identical to plain greedy
+[orig] D=7: decode-only 126.61 tok/s (runs 126.61); tokens 600; rounds 172, drafts/round 7.00, accept rate 0.355, tokens/round 3.483; P(>=k accepted) 0.785 0.576 0.424 0.291 0.169 0.134 0.105; all outputs identical to plain greedy
+[broad] D=0: decode-only 65.83 tok/s (runs 65.83); tokens 1964; ids below 8K/16K/32K/64K: 0.759/0.839/0.907/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 121.98 tok/s (runs 121.98); tokens 1964; rounds 745, drafts/round 3.00, accept rate 0.545, tokens/round 2.636; P(>=k accepted) 0.768 0.513 0.356; all outputs identical to plain greedy
+[broad] D=4: decode-only 121.55 tok/s (runs 121.55); tokens 1964; rounds 695, drafts/round 4.00, accept rate 0.458, tokens/round 2.833; P(>=k accepted) 0.747 0.495 0.344 0.247; all outputs identical to plain greedy
+[broad] D=5: decode-only 119.49 tok/s (runs 119.49); tokens 1964; rounds 665, drafts/round 5.00, accept rate 0.391, tokens/round 2.956; P(>=k accepted) 0.735 0.484 0.335 0.236 0.165; all outputs identical to plain greedy
+[broad] D=7: decode-only 113.34 tok/s (runs 113.34); tokens 1964; rounds 629, drafts/round 7.00, accept rate 0.304, tokens/round 3.126; P(>=k accepted) 0.734 0.480 0.324 0.221 0.162 0.121 0.083; all outputs identical to plain greedy
+===== NVIDIA A10 variant base
+[orig] D=0: decode-only 65.54 tok/s (runs 65.54); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.888/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 114.72 tok/s (runs 114.72); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; all outputs identical to plain greedy
+[orig] D=4: decode-only 114.70 tok/s (runs 114.70); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; all outputs identical to plain greedy
+[orig] D=5: decode-only 114.32 tok/s (runs 114.32); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; all outputs identical to plain greedy
+[orig] D=7: decode-only 114.53 tok/s (runs 114.53); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; all outputs identical to plain greedy
+[broad] D=0: decode-only 65.57 tok/s (runs 65.57); tokens 1964; ids below 8K/16K/32K/64K: 0.759/0.839/0.907/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 106.69 tok/s (runs 106.69); tokens 1964; rounds 722, drafts/round 3.00, accept rate 0.575, tokens/round 2.726; all outputs identical to plain greedy
+[broad] D=4: decode-only 106.59 tok/s (runs 106.59); tokens 1964; rounds 722, drafts/round 3.00, accept rate 0.575, tokens/round 2.726; all outputs identical to plain greedy
+[broad] D=5: decode-only 106.51 tok/s (runs 106.51); tokens 1964; rounds 722, drafts/round 3.00, accept rate 0.575, tokens/round 2.726; all outputs identical to plain greedy
+[broad] D=7: decode-only 106.50 tok/s (runs 106.50); tokens 1964; rounds 722, drafts/round 3.00, accept rate 0.575, tokens/round 2.726; all outputs identical to plain greedy
+(per-prompt checks: 180 of 180 print 'match first-divergence at N of N')
+
+## spec_test L4
+===== NVIDIA L4 variant ad
+[orig] D=0: decode-only 39.05 tok/s (runs 39.05); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 84.64 tok/s (runs 84.64); tokens 600; rounds 213, drafts/round 2.89, accept rate 0.626, tokens/round 2.808; P(>=k accepted) 0.812 0.559 0.437; all outputs identical to plain greedy
+[orig] D=4: decode-only 85.96 tok/s (runs 85.96); tokens 600; rounds 198, drafts/round 3.82, accept rate 0.533, tokens/round 3.035; P(>=k accepted) 0.793 0.540 0.409 0.293; all outputs identical to plain greedy
+[orig] D=5: decode-only 85.72 tok/s (runs 85.72); tokens 600; rounds 190, drafts/round 4.62, accept rate 0.470, tokens/round 3.174; P(>=k accepted) 0.763 0.537 0.416 0.274 0.184; all outputs identical to plain greedy
+[orig] D=7: decode-only 84.20 tok/s (runs 84.20); tokens 600; rounds 189, drafts/round 4.96, accept rate 0.442, tokens/round 3.190; P(>=k accepted) 0.767 0.534 0.413 0.270 0.175 0.032 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 38.87 tok/s (runs 38.87); tokens 1960; ids below 8K/16K/32K/64K: 0.759/0.844/0.909/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 77.06 tok/s (runs 77.06); tokens 1960; rounds 760, drafts/round 2.87, accept rate 0.549, tokens/round 2.576; P(>=k accepted) 0.761 0.483 0.333; all outputs identical to plain greedy
+[broad] D=4: decode-only 78.17 tok/s (runs 78.17); tokens 1960; rounds 709, drafts/round 3.80, accept rate 0.466, tokens/round 2.769; P(>=k accepted) 0.739 0.471 0.320 0.238; all outputs identical to plain greedy
+[broad] D=5: decode-only 78.92 tok/s (runs 78.92); tokens 1960; rounds 679, drafts/round 4.44, accept rate 0.425, tokens/round 2.887; P(>=k accepted) 0.739 0.458 0.311 0.225 0.153; all outputs identical to plain greedy
+[broad] D=7: decode-only 78.95 tok/s (runs 78.95); tokens 1960; rounds 666, drafts/round 4.77, accept rate 0.407, tokens/round 2.941; P(>=k accepted) 0.737 0.446 0.300 0.215 0.152 0.074 0.018; all outputs identical to plain greedy
+===== NVIDIA L4 variant fx
+[orig] D=0: decode-only 38.53 tok/s (runs 38.53); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 84.69 tok/s (runs 84.69); tokens 600; rounds 209, drafts/round 3.00, accept rate 0.620, tokens/round 2.861; P(>=k accepted) 0.809 0.593 0.459; all outputs identical to plain greedy
+[orig] D=4: decode-only 86.10 tok/s (runs 86.10); tokens 600; rounds 194, drafts/round 4.00, accept rate 0.524, tokens/round 3.098; P(>=k accepted) 0.789 0.577 0.428 0.304; all outputs identical to plain greedy
+[orig] D=5: decode-only 85.31 tok/s (runs 85.31); tokens 600; rounds 185, drafts/round 5.00, accept rate 0.452, tokens/round 3.259; P(>=k accepted) 0.757 0.573 0.438 0.292 0.200; all outputs identical to plain greedy
+[orig] D=7: decode-only 82.82 tok/s (runs 82.82); tokens 600; rounds 175, drafts/round 7.00, accept rate 0.346, tokens/round 3.423; P(>=k accepted) 0.777 0.566 0.417 0.274 0.160 0.126 0.103; all outputs identical to plain greedy
+[broad] D=0: decode-only 38.35 tok/s (runs 38.35); tokens 1960; ids below 8K/16K/32K/64K: 0.759/0.844/0.909/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 77.54 tok/s (runs 77.54); tokens 1960; rounds 743, drafts/round 3.00, accept rate 0.545, tokens/round 2.635; P(>=k accepted) 0.760 0.518 0.357; all outputs identical to plain greedy
+[broad] D=4: decode-only 78.28 tok/s (runs 78.28); tokens 1960; rounds 692, drafts/round 4.00, accept rate 0.459, tokens/round 2.837; P(>=k accepted) 0.738 0.501 0.342 0.254; all outputs identical to plain greedy
+[broad] D=5: decode-only 78.71 tok/s (runs 78.71); tokens 1960; rounds 659, drafts/round 5.00, accept rate 0.395, tokens/round 2.974; P(>=k accepted) 0.734 0.493 0.334 0.241 0.171; all outputs identical to plain greedy
+[broad] D=7: decode-only 75.86 tok/s (runs 75.86); tokens 1960; rounds 621, drafts/round 7.00, accept rate 0.308, tokens/round 3.156; P(>=k accepted) 0.729 0.483 0.320 0.230 0.171 0.129 0.093; all outputs identical to plain greedy
+===== NVIDIA L4 variant base
+[orig] D=0: decode-only 38.37 tok/s (runs 38.37); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 75.70 tok/s (runs 75.70); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.630, tokens/round 2.889; all outputs identical to plain greedy
+[orig] D=4: decode-only 75.96 tok/s (runs 75.96); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.630, tokens/round 2.889; all outputs identical to plain greedy
+[orig] D=5: decode-only 75.83 tok/s (runs 75.83); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.630, tokens/round 2.889; all outputs identical to plain greedy
+[orig] D=7: decode-only 75.84 tok/s (runs 75.84); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.630, tokens/round 2.889; all outputs identical to plain greedy
+[broad] D=0: decode-only 38.31 tok/s (runs 38.31); tokens 1960; ids below 8K/16K/32K/64K: 0.759/0.844/0.909/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 71.06 tok/s (runs 71.06); tokens 1960; rounds 720, drafts/round 3.00, accept rate 0.575, tokens/round 2.725; all outputs identical to plain greedy
+[broad] D=4: decode-only 70.98 tok/s (runs 70.98); tokens 1960; rounds 720, drafts/round 3.00, accept rate 0.575, tokens/round 2.725; all outputs identical to plain greedy
+[broad] D=5: decode-only 70.91 tok/s (runs 70.91); tokens 1960; rounds 720, drafts/round 3.00, accept rate 0.575, tokens/round 2.725; all outputs identical to plain greedy
+[broad] D=7: decode-only 70.93 tok/s (runs 70.93); tokens 1960; rounds 720, drafts/round 3.00, accept rate 0.575, tokens/round 2.725; all outputs identical to plain greedy
+(per-prompt checks: 180 of 180 print 'match first-divergence at N of N')
+
+## spec_test T4
+===== Tesla T4 variant ad
+[orig] D=0: decode-only 36.39 tok/s (runs 36.39); tokens 600; ids below 8K/16K/32K/64K: 0.810/0.878/0.935/0.982; all outputs identical to plain greedy
+[orig] D=3: decode-only 66.87 tok/s (runs 66.87); tokens 600; rounds 213, drafts/round 2.89, accept rate 0.629, tokens/round 2.817; P(>=k accepted) 0.798 0.573 0.446; all outputs identical to plain greedy
+[orig] D=4: decode-only 64.27 tok/s (runs 64.27); tokens 600; rounds 206, drafts/round 3.26, accept rate 0.584, tokens/round 2.903; P(>=k accepted) 0.782 0.549 0.437 0.136; all outputs identical to plain greedy
+[orig] D=5: decode-only 63.00 tok/s (runs 63.00); tokens 600; rounds 204, drafts/round 3.44, accept rate 0.562, tokens/round 2.931; P(>=k accepted) 0.779 0.549 0.431 0.172 0.000; all outputs identical to plain greedy
+[orig] D=7: decode-only 61.43 tok/s (runs 61.43); tokens 600; rounds 202, drafts/round 3.69, accept rate 0.534, tokens/round 2.970; P(>=k accepted) 0.782 0.535 0.416 0.238 0.000 0.000 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 36.22 tok/s (runs 36.22); tokens 1964; ids below 8K/16K/32K/64K: 0.760/0.841/0.908/0.968; all outputs identical to plain greedy
+[broad] D=3: decode-only 60.46 tok/s (runs 60.46); tokens 1964; rounds 781, drafts/round 2.62, accept rate 0.577, tokens/round 2.513; P(>=k accepted) 0.754 0.475 0.284; all outputs identical to plain greedy
+[broad] D=4: decode-only 59.57 tok/s (runs 59.57); tokens 1964; rounds 740, drafts/round 3.02, accept rate 0.549, tokens/round 2.659; P(>=k accepted) 0.750 0.468 0.293 0.149; all outputs identical to plain greedy
+[broad] D=5: decode-only 59.50 tok/s (runs 59.50); tokens 1964; rounds 728, drafts/round 3.22, accept rate 0.528, tokens/round 2.699; P(>=k accepted) 0.750 0.452 0.288 0.151 0.058; all outputs identical to plain greedy
+[broad] D=7: decode-only 59.14 tok/s (runs 59.14); tokens 1964; rounds 720, drafts/round 3.41, accept rate 0.507, tokens/round 2.729; P(>=k accepted) 0.744 0.454 0.307 0.156 0.051 0.010 0.007; all outputs identical to plain greedy
+===== Tesla T4 variant fx
+[orig] D=0: decode-only 36.06 tok/s (runs 36.06); tokens 600; ids below 8K/16K/32K/64K: 0.810/0.878/0.935/0.982; all outputs identical to plain greedy
+[orig] D=3: decode-only 67.29 tok/s (runs 67.29); tokens 600; rounds 209, drafts/round 3.00, accept rate 0.624, tokens/round 2.871; P(>=k accepted) 0.794 0.608 0.469; all outputs identical to plain greedy
+[orig] D=4: decode-only 60.44 tok/s (runs 60.44); tokens 600; rounds 194, drafts/round 4.00, accept rate 0.523, tokens/round 3.093; P(>=k accepted) 0.784 0.562 0.438 0.309; all outputs identical to plain greedy
+[orig] D=5: decode-only 60.51 tok/s (runs 60.51); tokens 600; rounds 183, drafts/round 5.00, accept rate 0.460, tokens/round 3.301; P(>=k accepted) 0.760 0.568 0.432 0.322 0.219; all outputs identical to plain greedy
+[orig] D=7: decode-only 58.00 tok/s (runs 58.00); tokens 600; rounds 173, drafts/round 7.00, accept rate 0.353, tokens/round 3.468; P(>=k accepted) 0.775 0.549 0.422 0.306 0.191 0.133 0.092; all outputs identical to plain greedy
+[broad] D=0: decode-only 36.02 tok/s (runs 36.02); tokens 1964; ids below 8K/16K/32K/64K: 0.760/0.841/0.908/0.968; all outputs identical to plain greedy
+[broad] D=3: decode-only 61.43 tok/s (runs 61.43); tokens 1964; rounds 746, drafts/round 3.00, accept rate 0.544, tokens/round 2.633; P(>=k accepted) 0.763 0.511 0.359; all outputs identical to plain greedy
+[broad] D=4: decode-only 54.97 tok/s (runs 54.97); tokens 1964; rounds 697, drafts/round 4.00, accept rate 0.456, tokens/round 2.825; P(>=k accepted) 0.737 0.489 0.346 0.253; all outputs identical to plain greedy
+[broad] D=5: decode-only 54.52 tok/s (runs 54.52); tokens 1964; rounds 665, drafts/round 5.00, accept rate 0.391, tokens/round 2.956; P(>=k accepted) 0.731 0.481 0.337 0.239 0.168; all outputs identical to plain greedy
+[broad] D=7: decode-only 52.45 tok/s (runs 52.45); tokens 1964; rounds 627, drafts/round 7.00, accept rate 0.305, tokens/round 3.136; P(>=k accepted) 0.729 0.470 0.324 0.228 0.169 0.126 0.089; all outputs identical to plain greedy
+===== Tesla T4 variant base
+[orig] D=0: decode-only 35.99 tok/s (runs 35.99); tokens 600; ids below 8K/16K/32K/64K: 0.810/0.878/0.935/0.982; all outputs identical to plain greedy
+[orig] D=3: decode-only 63.58 tok/s (runs 63.58); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.638, tokens/round 2.913; all outputs identical to plain greedy
+[orig] D=4: decode-only 63.74 tok/s (runs 63.74); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.638, tokens/round 2.913; all outputs identical to plain greedy
+[orig] D=5: decode-only 63.84 tok/s (runs 63.84); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.638, tokens/round 2.913; all outputs identical to plain greedy
+[orig] D=7: decode-only 63.71 tok/s (runs 63.71); tokens 600; rounds 206, drafts/round 3.00, accept rate 0.638, tokens/round 2.913; all outputs identical to plain greedy
+[broad] D=0: decode-only 35.91 tok/s (runs 35.91); tokens 1964; ids below 8K/16K/32K/64K: 0.760/0.841/0.908/0.968; all outputs identical to plain greedy
+[broad] D=3: decode-only 59.09 tok/s (runs 59.09); tokens 1964; rounds 724, drafts/round 3.00, accept rate 0.573, tokens/round 2.718; all outputs identical to plain greedy
+[broad] D=4: decode-only 59.15 tok/s (runs 59.15); tokens 1964; rounds 724, drafts/round 3.00, accept rate 0.573, tokens/round 2.718; all outputs identical to plain greedy
+[broad] D=5: decode-only 59.07 tok/s (runs 59.07); tokens 1964; rounds 724, drafts/round 3.00, accept rate 0.573, tokens/round 2.718; all outputs identical to plain greedy
+[broad] D=7: decode-only 58.96 tok/s (runs 58.96); tokens 1964; rounds 724, drafts/round 3.00, accept rate 0.573, tokens/round 2.718; all outputs identical to plain greedy
+(per-prompt checks: 180 of 180 print 'match first-divergence at N of N')
+
+## draft vocabulary sweep, A10G (TR_SPEC_PROF=1 adds a sync per phase)
+===== NVIDIA A10G variant v32k
+[orig] D=0: decode-only 69.77 tok/s (runs 69.77); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 143.80 tok/s (runs 143.80); tokens 600; rounds 224, drafts/round 3.00, accept rate 0.561, tokens/round 2.683; P(>=k accepted) 0.750 0.531 0.402; ms/round draft 1.940 verify 15.952 commit+catch-up 0.642; all outputs identical to plain greedy
+[orig] D=4: decode-only 145.55 tok/s (runs 145.55); tokens 600; rounds 206, drafts/round 4.00, accept rate 0.482, tokens/round 2.927; P(>=k accepted) 0.743 0.529 0.383 0.272; ms/round draft 2.577 verify 16.578 commit+catch-up 0.756; all outputs identical to plain greedy
+[broad] D=0: decode-only 69.73 tok/s (runs 69.73); tokens 1966; ids below 8K/16K/32K/64K: 0.760/0.840/0.907/0.968; all outputs identical to plain greedy
+[broad] D=3: decode-only 139.02 tok/s (runs 139.02); tokens 1966; rounds 759, drafts/round 3.00, accept rate 0.529, tokens/round 2.588; P(>=k accepted) 0.736 0.505 0.347; ms/round draft 1.943 verify 15.907 commit+catch-up 0.668; all outputs identical to plain greedy
+[broad] D=4: decode-only 138.97 tok/s (runs 138.97); tokens 1966; rounds 708, drafts/round 4.00, accept rate 0.445, tokens/round 2.780; P(>=k accepted) 0.725 0.486 0.335 0.234; ms/round draft 2.577 verify 16.505 commit+catch-up 0.778; all outputs identical to plain greedy
+===== NVIDIA A10G variant v64k
+[orig] D=0: decode-only 69.87 tok/s (runs 69.87); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 152.40 tok/s (runs 152.40); tokens 600; rounds 209, drafts/round 3.00, accept rate 0.625, tokens/round 2.876; P(>=k accepted) 0.804 0.598 0.474; ms/round draft 2.184 verify 15.968 commit+catch-up 0.591; all outputs identical to plain greedy
+[orig] D=4: decode-only 154.20 tok/s (runs 154.20); tokens 600; rounds 191, drafts/round 4.00, accept rate 0.539, tokens/round 3.157; P(>=k accepted) 0.796 0.592 0.450 0.319; ms/round draft 2.902 verify 16.630 commit+catch-up 0.738; all outputs identical to plain greedy
+[broad] D=0: decode-only 69.89 tok/s (runs 69.89); tokens 1966; ids below 8K/16K/32K/64K: 0.760/0.840/0.907/0.968; all outputs identical to plain greedy
+[broad] D=3: decode-only 142.42 tok/s (runs 142.42); tokens 1966; rounds 731, drafts/round 3.00, accept rate 0.563, tokens/round 2.689; P(>=k accepted) 0.777 0.539 0.373; ms/round draft 2.185 verify 15.930 commit+catch-up 0.653; all outputs identical to plain greedy
+[broad] D=4: decode-only 142.49 tok/s (runs 142.49); tokens 1966; rounds 679, drafts/round 4.00, accept rate 0.476, tokens/round 2.904; P(>=k accepted) 0.758 0.526 0.359 0.261; ms/round draft 2.898 verify 16.534 commit+catch-up 0.763; all outputs identical to plain greedy
+===== NVIDIA A10G variant v128k
+[orig] D=0: decode-only 69.79 tok/s (runs 69.79); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 149.85 tok/s (runs 149.85); tokens 600; rounds 208, drafts/round 3.00, accept rate 0.630, tokens/round 2.889; P(>=k accepted) 0.803 0.606 0.481; ms/round draft 2.599 verify 15.970 commit+catch-up 0.584; all outputs identical to plain greedy
+[orig] D=4: decode-only 152.01 tok/s (runs 152.01); tokens 600; rounds 189, drafts/round 4.00, accept rate 0.548, tokens/round 3.190; P(>=k accepted) 0.794 0.603 0.466 0.328; ms/round draft 3.457 verify 16.601 commit+catch-up 0.722; all outputs identical to plain greedy
+[broad] D=0: decode-only 69.81 tok/s (runs 69.81); tokens 1966; ids below 8K/16K/32K/64K: 0.760/0.840/0.907/0.968; all outputs identical to plain greedy
+[broad] D=3: decode-only 143.15 tok/s (runs 143.15); tokens 1966; rounds 712, drafts/round 3.00, accept rate 0.587, tokens/round 2.761; P(>=k accepted) 0.792 0.574 0.395; ms/round draft 2.603 verify 15.929 commit+catch-up 0.639; all outputs identical to plain greedy
+[broad] D=4: decode-only 142.53 tok/s (runs 142.53); tokens 1966; rounds 661, drafts/round 4.00, accept rate 0.495, tokens/round 2.980; P(>=k accepted) 0.784 0.554 0.374 0.269; ms/round draft 3.457 verify 16.520 commit+catch-up 0.764; all outputs identical to plain greedy
+===== NVIDIA A10G variant full
+[orig] D=0: decode-only 69.82 tok/s (runs 69.82); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 144.73 tok/s (runs 144.73); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; P(>=k accepted) 0.807 0.614 0.483; ms/round draft 3.391 verify 15.954 commit+catch-up 0.582; all outputs identical to plain greedy
+[orig] D=4: decode-only 145.46 tok/s (runs 145.46); tokens 600; rounds 188, drafts/round 4.00, accept rate 0.552, tokens/round 3.207; P(>=k accepted) 0.798 0.612 0.468 0.330; ms/round draft 4.512 verify 16.598 commit+catch-up 0.720; all outputs identical to plain greedy
+[broad] D=0: decode-only 69.84 tok/s (runs 69.84); tokens 1966; ids below 8K/16K/32K/64K: 0.760/0.840/0.907/0.968; all outputs identical to plain greedy
+[broad] D=3: decode-only 138.39 tok/s (runs 138.39); tokens 1966; rounds 708, drafts/round 3.00, accept rate 0.593, tokens/round 2.780; P(>=k accepted) 0.797 0.581 0.403; ms/round draft 3.394 verify 15.917 commit+catch-up 0.632; all outputs identical to plain greedy
+[broad] D=4: decode-only 136.72 tok/s (runs 136.72); tokens 1966; rounds 656, drafts/round 4.00, accept rate 0.502, tokens/round 3.009; P(>=k accepted) 0.790 0.562 0.381 0.276; ms/round draft 4.513 verify 16.513 commit+catch-up 0.759; all outputs identical to plain greedy
+===== NVIDIA A10G variant base
+[orig] D=0: decode-only 69.80 tok/s (runs 69.80); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 132.06 tok/s (runs 132.06); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; all outputs identical to plain greedy
+[orig] D=4: decode-only 132.22 tok/s (runs 132.22); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; all outputs identical to plain greedy
+[broad] D=0: decode-only 69.85 tok/s (runs 69.85); tokens 1966; ids below 8K/16K/32K/64K: 0.760/0.840/0.907/0.968; all outputs identical to plain greedy
+[broad] D=3: decode-only 126.03 tok/s (runs 126.03); tokens 1966; rounds 708, drafts/round 3.00, accept rate 0.593, tokens/round 2.780; all outputs identical to plain greedy
+[broad] D=4: decode-only 126.00 tok/s (runs 126.00); tokens 1966; rounds 708, drafts/round 3.00, accept rate 0.593, tokens/round 2.780; all outputs identical to plain greedy
+
+## consistency RTX 5090
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.079978 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.055312 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.066616 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.072608 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.085187 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.097406 same argmax 117/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+## consistency A10
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.076471 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.056137 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.062601 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.065955 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.088448 same argmax 38/42
+17+then 4s: positions 121 max|logit diff| 0.081311 same argmax 115/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+## consistency L4
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.082068 same argmax 13/15
+K=33: positions 4 max|logit diff| 0.067456 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.074661 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.068699 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.093166 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.107572 same argmax 118/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+## consistency T4
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.095379 same argmax 13/15
+K=33: positions 4 max|logit diff| 0.054949 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.077745 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.079363 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.080662 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.095912 same argmax 120/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+## consistency T4, main (same wide-step numbers)
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.095379 same argmax 13/15
+K=33: positions 4 max|logit diff| 0.054949 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.077745 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.079363 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.080662 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.095912 same argmax 120/121
+
+## validate (fork agreement), RTX 5090
+greedy agreement 24 / 24
+pos 0: max|dlogprob| 0.0795 mean 0.0233
+pos 1: max|dlogprob| 0.0931 mean 0.0468
+pos 2: max|dlogprob| 0.0333 mean 0.0131
+pos 3: max|dlogprob| 0.1022 mean 0.0592
+pos 4: max|dlogprob| 0.0903 mean 0.0331
+pos 5: max|dlogprob| 0.0402 mean 0.0181
+pos 6: max|dlogprob| 0.0367 mean 0.0160
+pos 7: max|dlogprob| 0.0500 mean 0.0145
+pos 8: max|dlogprob| 0.0804 mean 0.0397
+pos 9: max|dlogprob| 0.0701 mean 0.0350
+pos 10: max|dlogprob| 0.0576 mean 0.0292
+pos 11: max|dlogprob| 0.0388 mean 0.0151
+pos 12: max|dlogprob| 0.0468 mean 0.0188
+pos 13: max|dlogprob| 0.0715 mean 0.0234
+pos 14: max|dlogprob| 0.0506 mean 0.0165
+pos 15: max|dlogprob| 0.0448 mean 0.0125
+pos 16: max|dlogprob| 0.0401 mean 0.0178
+pos 17: max|dlogprob| 0.0558 mean 0.0238
+pos 18: max|dlogprob| 0.0437 mean 0.0171
+pos 19: max|dlogprob| 0.1016 mean 0.0256
+pos 20: max|dlogprob| 0.0654 mean 0.0281
+pos 21: max|dlogprob| 0.0581 mean 0.0217
+pos 22: max|dlogprob| 0.2058 mean 0.0736
+pos 23: max|dlogprob| 0.0551 mean 0.0225
+
+## verify step (ms), RTX 5090 (verify_lab): gr4/gr1/gr2 = gate rows per extra block; split = attention of 5..8 tokens in two groups
+=== rep 0 variant gr4 {}
+K=1: step 5.536 ms (median 5.536)
+K=2: step 6.820 ms (median 6.818)
+K=3: step 6.988 ms (median 7.004)
+K=4: step 7.092 ms (median 7.105)
+K=6: step 7.745 ms (median 7.747)
+K=8: step 8.062 ms (median 8.064)
+=== rep 0 variant gr1 {'TR_MMA_GR': '1'}
+K=1: step 5.539 ms (median 5.540)
+K=2: step 5.900 ms (median 5.971)
+K=3: step 6.118 ms (median 6.157)
+K=4: step 6.226 ms (median 6.265)
+K=6: step 6.844 ms (median 6.870)
+K=8: step 7.163 ms (median 7.179)
+=== rep 0 variant gr2 {'TR_MMA_GR': '2'}
+K=1: step 5.538 ms (median 5.540)
+K=2: step 6.191 ms (median 6.249)
+K=3: step 6.385 ms (median 6.415)
+K=4: step 6.495 ms (median 6.526)
+K=6: step 7.109 ms (median 7.131)
+K=8: step 7.427 ms (median 7.435)
+=== rep 0 variant dp4a {'TR_MMA': '0'}
+K=1: step 5.541 ms (median 5.540)
+K=2: step 5.916 ms (median 5.975)
+K=3: step 6.823 ms (median 6.844)
+K=4: step 6.999 ms (median 7.028)
+K=6: step 9.398 ms (median 9.424)
+K=8: step 9.651 ms (median 9.664)
+=== rep 1 variant gr4 {}
+K=1: step 5.541 ms (median 5.542)
+K=2: step 6.842 ms (median 6.861)
+K=3: step 7.004 ms (median 7.019)
+K=4: step 7.107 ms (median 7.122)
+K=6: step 7.756 ms (median 7.755)
+K=8: step 8.080 ms (median 8.074)
+=== rep 1 variant gr1 {'TR_MMA_GR': '1'}
+K=1: step 5.542 ms (median 5.543)
+K=2: step 5.937 ms (median 5.987)
+K=3: step 6.133 ms (median 6.174)
+K=4: step 6.235 ms (median 6.281)
+K=6: step 6.862 ms (median 6.895)
+K=8: step 7.171 ms (median 7.213)
+=== rep 1 variant gr2 {'TR_MMA_GR': '2'}
+K=1: step 5.543 ms (median 5.546)
+K=2: step 6.216 ms (median 6.265)
+K=3: step 6.397 ms (median 6.430)
+K=4: step 6.510 ms (median 6.540)
+K=6: step 7.132 ms (median 7.155)
+K=8: step 7.449 ms (median 7.460)
+=== rep 1 variant dp4a {'TR_MMA': '0'}
+K=1: step 5.541 ms (median 5.540)
+K=2: step 5.941 ms (median 5.991)
+K=3: step 6.833 ms (median 6.855)
+K=4: step 7.009 ms (median 7.024)
+K=6: step 9.415 ms (median 9.432)
+K=8: step 9.682 ms (median 9.707)
+=== rep 0 variant split {}
+K=1: step 5.542 ms (median 5.545)
+K=4: step 6.215 ms (median 6.258)
+K=5: step 6.452 ms (median 6.500)
+K=6: step 6.587 ms (median 6.636)
+K=8: step 6.862 ms (median 6.906)
+=== rep 0 variant nosplit {'TR_ATTN_SPLIT': '0'}
+K=1: step 5.543 ms (median 5.546)
+K=4: step 6.221 ms (median 6.268)
+K=5: step 6.732 ms (median 6.782)
+K=6: step 6.896 ms (median 6.931)
+K=8: step 7.209 ms (median 7.237)
+=== rep 1 variant split {}
+K=1: step 5.543 ms (median 5.540)
+K=4: step 6.225 ms (median 6.265)
+K=5: step 6.454 ms (median 6.491)
+K=6: step 6.599 ms (median 6.635)
+K=8: step 6.867 ms (median 6.905)
+=== rep 1 variant nosplit {'TR_ATTN_SPLIT': '0'}
+K=1: step 5.543 ms (median 5.546)
+K=4: step 6.236 ms (median 6.274)
+K=5: step 6.741 ms (median 6.774)
+K=6: step 6.905 ms (median 6.924)
+K=8: step 7.212 ms (median 7.227)
