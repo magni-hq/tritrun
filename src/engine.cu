@@ -2343,8 +2343,9 @@ struct Engine {
         ctx = ctx_;
         { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc = pr.major * 10 + pr.minor; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); pf_cap = (size_t) pr.l2CacheSize / 3; pf_on = pr.l2CacheSize >= (64 << 20);
           // narrow steps of 2..4 tokens: the vector-load dp4a kernel is faster than the tensor-core one up to sm_89 (whole steps,
-          // T4 / A10 / L4); 5..8 tokens use the tensor-core kernel (its K = 1 partitions also give every row's logits)
-          if (g_mma_min < 0) g_mma_min = pr.major < 9 ? 5 : 2;
+          // T4 / A10 / L4), and at 2 tokens on the RTX 5090; wider steps use the tensor-core kernel (its K = 1 partitions also give
+          // every row's logits)
+          if (g_mma_min < 0) g_mma_min = pr.major < 9 ? 5 : 3;
           // tensor-core narrow steps: activation window (groups) that leaves room for 2 blocks per SM (the register limit)
           mma_wg = std::max(4, std::min(24, (int) ((pr.sharedMemPerMultiprocessor / 2 - 8192 * (g_mma_rt == 2 ? 2 : 1) - 1024) / (MMA_GB * 16)))); }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
