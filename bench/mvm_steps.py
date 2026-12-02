@@ -60,7 +60,7 @@ lib.tr_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctype
 e = lib.tr_load(sys.argv[2].encode(), L + 256, 1 if D > 0 else 0)
 arr = (ctypes.c_int * L)(*toks); out = (ctypes.c_int * 80)(); st = (ctypes.c_double * 5)()
 m = lib.tr_generate(e, arr, L, 64, None, 0, D, out, st)
-print("RES", D, "%.3f" % ((m - 1) / st[4]), flush=True)
+print("RES", D, "%.3f" % ((m - 1) / st[4]), "rounds %d drafts/round %.2f accepted/round %.2f" % (st[0], st[2] / max(1, st[0]), st[1] / max(1, st[0])), flush=True)
 '''
 PROMPTS = ["Implement quicksort in Python and explain its complexity.",
            "Write a short story about a lighthouse keeper who finds a message in a bottle.",
@@ -88,6 +88,7 @@ def child(n, decode, steps, ks, longs=""):
                 line = [l for l in p.stdout.splitlines() if l.startswith("RES")]
                 if not line: print(n, "FAILED", L, D, p.stdout[-500:], p.stderr[-1500:], flush=True); continue
                 r[f"{L}/D{D}"] = float(line[0].split()[2])
+                if D: print(f"  {n} L={L} {line[0]}", flush=True)
         return r
     if decode:
         r = {}
