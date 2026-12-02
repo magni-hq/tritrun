@@ -28,6 +28,12 @@ static const int CH = 1024;            // rows per chunk
 #ifndef PARTS_HALF
 #define PARTS_HALF 2                   // column partitions x chunks per SM, in halves
 #endif
+#ifndef PS_SPLIT
+#define PS_SPLIT 16                    // narrow steps: from this many column partitions, a residual's partial results are summed by a kernel of their own
+#endif
+#ifndef MVM_TRIG
+#define MVM_TRIG 1                     // where a narrow matmul lets its successor launch: 0 at the start, 1 after its main loop
+#endif
 static const int KREC = 4;             // tokens per step that can be rolled back
 static const int KMAX = 128;         // tokens per step (prefill width)
 static const int KLOG = 4;           // tokens per step that can return logits (wider steps return the last token only)
@@ -46,6 +52,20 @@ __device__ __forceinline__ float ssq_rms_inv(const ssq_t v, const int n) {
     // correctly rounded: with --use_fast_math, 1/sqrtf compiles to different instruction sequences in different kernels on
     // sm_120, which broke bit-identity between the fused (K <= 2) and separate (K = 4, 8) gate paths
     return __frsqrt_rn((float) v * (1.0f / 65536.0f / n) + 1e-6f);
+}
+// programmatic dependent launch (sm_90+).  A kernel of a narrow step lets its successor launch at once (pdl_launch), so the
+// successor's blocks become resident while it runs, and waits for its predecessor (pdl_wait) before its first access to data that
+// earlier kernels of the step write or read; until then it may only read constant data (weights).  Without the launch attribute,
+// or before sm_90, both are no-ops.
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+__device__ __forceinline__ void pdl_launch() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 __device__ __forceinline__ float softplus_f(float x) { return x > 20.0f ? x : logf(1.0f + expf(x)); }
@@ -107,6 +127,7 @@ struct PrepArgs {
     int n; int G; int wide;
     signed char* A; float* d8; int* sa;     // A [k][G][128] int8 planes, d8 [k][G][4] sub-block scales, sa [k][G][4] sub-block sums
                                             // wide: A in the word order of mvm_tile_kernel, sa slot 0 = group correction (float)
+    const float* apart; const float2* aml; const float* agate; const int* aposd; int asp, asmax, ak;   // mode 4: split attention
 };
 
 // byte position inside the 128-byte activation record of one group: words permuted to match the trit decode order
@@ -128,6 +149,11 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
     __shared__ float s[1024];
     const int k = blockIdx.y, seg = blockIdx.x, tid = threadIdx.x;
     const int base = seg * 1024;
+    float sg[4], wn[4];                                         // constants, read before waiting for the predecessor
+#pragma unroll
+    for (int i = 0; i < 4; ++i) { sg[i] = a.signs[base + tid + 256 * i]; wn[i] = mode == 0 ? a.w[base + tid + 256 * i] : 0.0f; }
+    pdl_launch();
+    pdl_wait();
     float v[4];                                                 // elements tid + 256 i
     if (mode == 0) {
         float acc = 0, t[4];
@@ -142,7 +168,7 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
             const float x = a.src[(size_t) k * a.n + e] + t[i];
             if (a.parts) a.src[(size_t) k * a.n + e] = x;
             acc += x * x;
-            v[i] = x * a.w[e];
+            v[i] = x * wn[i];
         }
         if (a.ssq) {
             acc = warp_sum(acc);
@@ -181,12 +207,31 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
             v[i] = silu_f(z[i]) * (v[i] * irms * a.w[tid & 127]);
         }
         __syncthreads();
+    } else if (mode == 4) {                                     // attention output: the splits of attn_split_kernel combined in order, times the gate
+        const int S = (*a.aposd + a.ak + a.asp - 1) / a.asp;    // splits that hold positions of the step
+        const size_t r0 = ((size_t) k * 24 + seg * 4) * a.asmax;  // 4 heads of 256 per segment, handled together
+        float M[4] = { -1e30f, -1e30f, -1e30f, -1e30f }, l[4] = { 0, 0, 0, 0 }, o[4] = { 0, 0, 0, 0 };
+#pragma unroll 4
+        for (int q = 0; q < S; ++q)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) M[i] = fmaxf(M[i], a.aml[r0 + i * a.asmax + q].x);
+#pragma unroll 4
+        for (int q = 0; q < S; ++q)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const size_t r = r0 + i * a.asmax + q;
+                const float2 st = a.aml[r];
+                const float wq = expf(st.x - M[i]);
+                l[i] += st.y * wq; o[i] += a.apart[r * 256 + tid] * wq;
+            }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = o[i] / l[i] * a.agate[(size_t) k * D_INNER + (seg * 4 + i) * 256 + tid];
     } else {
 #pragma unroll
         for (int i = 0; i < 4; ++i) v[i] = a.src[(size_t) k * a.n + base + tid + 256 * i];
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) v[i] *= a.signs[base + tid + 256 * i];
+    for (int i = 0; i < 4; ++i) v[i] *= sg[i];
     // radix-4 Hadamard, high address bits first, so every thread ends with 4 consecutive elements
 #define HAD4(v) { const float a0_ = v[0] + v[1], a1_ = v[0] - v[1], a2_ = v[2] + v[3], a3_ = v[2] - v[3]; v[0] = a0_ + a2_; v[1] = a1_ + a3_; v[2] = a0_ - a2_; v[3] = a1_ - a3_; }
     HAD4(v)
@@ -257,24 +302,33 @@ __global__ __launch_bounds__(NT, 1) void mvm_kernel(const u32* W, const signed c
     int* sss = (int*) (sds + K * gmax * 4);
     const int tid = threadIdx.x, rowb = blockIdx.x * NT * RPT;
     float ir[K];
+    if (MVM_TRIG == 0) pdl_launch();
     if (GT && (int) blockIdx.y < ga.gy) {                             // gate block: one row, 256 threads
         const int row = blockIdx.y * gridDim.x + blockIdx.x;
         if (row >= GATE96 || tid >= 256) return;
+        const half* Wg = row < 48 ? ga.wb + (size_t) row * D_MODEL : ga.wa + (size_t) (row - 48) * D_MODEL;
+        constexpr int NE = D_MODEL / 256;                       // as gate_kernel: elements tid + 256 j, added in order of j
+        float wv[NE], nv[NE];
+#pragma unroll
+        for (int j = 0; j < NE; ++j) { wv[j] = __half2float(Wg[tid + 256 * j]); nv[j] = ga.nw[tid + 256 * j]; }   // constants
+        pdl_wait();
 #pragma unroll
         for (int k = 0; k < K; ++k) ir[k] = ssq_rms_inv(ss[k], D_MODEL);
-        const half* Wg = row < 48 ? ga.wb + (size_t) row * D_MODEL : ga.wa + (size_t) (row - 48) * D_MODEL;
         float acc[K];
 #pragma unroll
-        for (int t = 0; t < K; ++t) acc[t] = 0;
-        for (int e = tid; e < D_MODEL; e += 256) {
-            const float w = __half2float(Wg[e]), nwe = ga.nw[e];
+        for (int t = 0; t < K; ++t) {
+            float xs[NE];
 #pragma unroll
-            for (int t = 0; t < K; ++t) acc[t] += w * (ga.x[(size_t) t * D_MODEL + e] * ir[t] * nwe);
+            for (int j = 0; j < NE; ++j) xs[j] = ga.x[(size_t) t * D_MODEL + tid + 256 * j];
+            acc[t] = 0;
+#pragma unroll
+            for (int j = 0; j < NE; ++j) acc[t] += wv[j] * (xs[j] * ir[t] * nv[j]);
         }
 #pragma unroll
         for (int t = 0; t < K; ++t) { const float a = warp_sum(acc[t]); if ((tid & 31) == 0) sds[t * 8 + (tid >> 5)] = a; }
         __syncthreads();
         if (tid < K) { float t = 0; for (int i = 0; i < 8; ++i) t += sds[tid * 8 + i]; ga.out[tid * GATE96 + row] = t; }
+        if (MVM_TRIG) pdl_launch();
         return;
     }
     const int part = blockIdx.y - (GT ? ga.gy : 0);
@@ -285,6 +339,7 @@ __global__ __launch_bounds__(NT, 1) void mvm_kernel(const u32* W, const signed c
     u32 wn[RPT][7];
 #define LOADW(g) { const u32* Wg = Wc + (size_t) (g) * 7 * CH; _Pragma("unroll") for (int j = 0; j < RPT; ++j) _Pragma("unroll") for (int q = 0; q < 7; ++q) wn[j][q] = Wg[q * CH + tid + j * NT]; }
     if (PF) LOADW(g0)
+    pdl_wait();
 #pragma unroll
     for (int k = 0; k < K; ++k) ir[k] = ss ? ssq_rms_inv(ss[k], D_MODEL) : 1.0f;
     const u32* Au = (const u32*) A;
@@ -400,6 +455,7 @@ __global__ __launch_bounds__(NT, 1) void mvm_kernel(const u32* W, const signed c
             }
         }
     }
+    if (MVM_TRIG) pdl_launch();
 #pragma unroll
     for (int k = 0; k < K; ++k)
 #pragma unroll
@@ -578,6 +634,8 @@ __global__ __launch_bounds__(TILE_NT, 1) void mvm_tile_kernel(const u32* W, cons
 __global__ void embed_kernel(const unsigned char* rows, const float* signs, float* dst) {
     __shared__ float s[1024];
     const int seg = blockIdx.x, k = blockIdx.y, tid = threadIdx.x;
+    pdl_launch();
+    pdl_wait();
     for (int e = tid; e < 1024; e += 256) {
         const int g = seg * 8 + (e >> 7), i = e & 127;
         const unsigned char* b = rows + (size_t) k * 1120 + g * 28;
@@ -607,9 +665,10 @@ __global__ void embed_kernel(const unsigned char* rows, const float* signs, floa
 __global__ void addres_kernel(float* x, const float* yp, int n, int parts, int yrows, int off, ssq_t* ssq) {
     const int k = blockIdx.y;
     float acc = 0;
+    pdl_launch();
+    pdl_wait();
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
-        float t = 0;
-        for (int p = 0; p < parts; ++p) t += yp[(size_t) (k * parts + p) * yrows + off + i];
+        const float t = part_sum(yp + (size_t) k * parts * yrows + off + i, parts, yrows);
         const float v = x[(size_t) k * n + i] + t;
         x[(size_t) k * n + i] = v;
         acc += v * v;
@@ -618,18 +677,44 @@ __global__ void addres_kernel(float* x, const float* yp, int n, int parts, int y
     if ((threadIdx.x & 31) == 0) atomicAdd(ssq + k, (ssq_t) llrint((double) acc * 65536.0));
 }
 
+// x[k][i] += partial results of the previous matrix, summed in partition order (as part_sum_n): spread over many blocks, so that
+// a prep that follows (with no partitions left to add) does not read many partitions from a few SMs
+__global__ __launch_bounds__(256) void sumres_kernel(float* x, const float* yp, int n, int parts, int yrows) {
+    const int k = blockIdx.y, i = blockIdx.x * 256 + threadIdx.x;
+    pdl_launch();
+    pdl_wait();
+    if (i < n) x[(size_t) k * n + i] += part_sum(yp + (size_t) k * parts * yrows + i, parts, yrows);
+}
+
 // F32 beta / alpha gate projections of the RMS-normalised activation
 __global__ void gate_kernel(const float* x, const ssq_t* ssq, const float* nw, const half* wb, const half* wa, float* out, int K) {
     __shared__ float part[8][8];
     const int k0 = blockIdx.y * 8, row = blockIdx.x;
     const int nk = min(8, K - k0);
     const half* W = row < 48 ? wb + (size_t) row * D_MODEL : wa + (size_t) (row - 48) * D_MODEL;
-    float acc[8], ir[8];
-    for (int t = 0; t < 8; ++t) { acc[t] = 0; ir[t] = t < nk ? ssq_rms_inv(ssq[k0 + t], D_MODEL) : 0.0f; }
-    for (int e = threadIdx.x; e < D_MODEL; e += 256) {
-        const float w = __half2float(W[e]), nwe = nw[e];
+    constexpr int NE = D_MODEL / 256;                           // elements tid + 256 j of a thread, added in order of j
+    float acc[8], wv[NE], nv[NE];
 #pragma unroll
-        for (int t = 0; t < 8; ++t) if (t < nk) acc[t] += w * (x[(size_t) (k0 + t) * D_MODEL + e] * ir[t] * nwe);
+    for (int j = 0; j < NE; ++j) { wv[j] = __half2float(W[threadIdx.x + 256 * j]); nv[j] = nw[threadIdx.x + 256 * j]; }   // constants
+    pdl_launch();
+    pdl_wait();
+#pragma unroll
+    for (int t0 = 0; t0 < 8; t0 += 2) {                         // the loads of two tokens in flight together
+        float xs[2][NE], ir[2];
+#pragma unroll
+        for (int t = 0; t < 2; ++t) if (t0 + t < nk) {
+            ir[t] = ssq_rms_inv(ssq[k0 + t0 + t], D_MODEL);
+#pragma unroll
+            for (int j = 0; j < NE; ++j) xs[t][j] = x[(size_t) (k0 + t0 + t) * D_MODEL + threadIdx.x + 256 * j];
+        }
+#pragma unroll
+        for (int t = 0; t < 2; ++t) {
+            acc[t0 + t] = 0;
+            if (t0 + t < nk) {
+#pragma unroll
+                for (int j = 0; j < NE; ++j) acc[t0 + t] += wv[j] * (xs[t][j] * ir[t] * nv[j]);
+            }
+        }
     }
 #pragma unroll
     for (int t = 0; t < 8; ++t) if (t < nk) {
@@ -642,16 +727,39 @@ __global__ void gate_kernel(const float* x, const ssq_t* ssq, const float* nw, c
 
 // depthwise conv (4 taps) + silu + l2 norm of q/k heads; 80 blocks of 128 channels
 // raw_in (optional): recorded qkv channel inputs [k][10240] from a previous run (rollback replay); rec_out: record them
+// KT >= K: the inputs of all tokens are loaded together (each summed in partition order, as part_sum)
+// zs (optional): the first 48 blocks also sum the z-gate rows of the same matmul (zs[k][QKV + i], 6144 per token), so that the
+// prep of the gated delta net's output reads one partition instead of many with its few blocks
+template <int KT>
 __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv,
-                              const float* raw_in, float* rec_out, int K) {
+                              const float* raw_in, float* rec_out, int K, float* zs) {
     __shared__ float ps[4];
     const int b = blockIdx.x, tid = threadIdx.x, ch = b * 128 + tid;
-    float w0 = st_in[3 * ch], w1 = st_in[3 * ch + 1], w2 = st_in[3 * ch + 2];
+    pdl_launch();
+    float w0 = st_in[3 * ch], w1 = st_in[3 * ch + 1], w2 = st_in[3 * ch + 2];      // state of the previous step
     const float c0 = ck[4 * ch], c1 = ck[4 * ch + 1], c2 = ck[4 * ch + 2], c3 = ck[4 * ch + 3];
-    for (int k = 0; k < K; ++k) {
-        float v = 0;
-        if (raw_in) v = raw_in[(size_t) k * QKV + ch];
-        else v = part_sum(yA + (size_t) k * parts * yrows + ch, parts, yrows);
+    pdl_wait();
+    float vin[KT];
+    if (raw_in) {
+#pragma unroll
+        for (int k = 0; k < KT; ++k) vin[k] = k < K ? raw_in[(size_t) k * QKV + ch] : 0.0f;
+    } else {
+        const float* ys[KT];
+#pragma unroll
+        for (int k = 0; k < KT; ++k) ys[k] = yA + (size_t) min(k, K - 1) * parts * yrows + ch;
+        if (zs && b < D_INNER / 128) {                          // with the z rows' loads in flight together
+            const float* ys2[2 * KT]; float t2[2 * KT];
+#pragma unroll
+            for (int k = 0; k < KT; ++k) { ys2[k] = ys[k]; ys2[KT + k] = ys[k] + QKV; }
+            part_sum_n<2 * KT>(ys2, parts, yrows, t2);
+#pragma unroll
+            for (int k = 0; k < KT; ++k) { vin[k] = t2[k]; if (k < K) zs[(size_t) k * (QKV + D_INNER) + QKV + ch] = t2[KT + k]; }
+        } else part_sum_n<KT>(ys, parts, yrows, vin);
+    }
+#pragma unroll
+    for (int k = 0; k < KT; ++k) {
+        if (k >= K) break;
+        const float v = vin[k];
         if (rec_out) rec_out[(size_t) k * QKV + ch] = v;
         float o = silu_f(w0 * c0 + w1 * c1 + w2 * c2 + v * c3);
         w0 = w1; w1 = w2; w2 = v;
@@ -668,6 +776,8 @@ __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float
 }
 
 // gated delta net: 48 v-heads, 128x128 state per head (stored [head][col][row]); tokens are applied sequentially.
+// KT >= K: the inputs of all tokens are loaded before the recurrence starts
+template <int KT>
 __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
                            const float* S_in, float* S_out, float* out, int K) {
     const int h = blockIdx.x, cgrp = blockIdx.y;
@@ -677,19 +787,29 @@ __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt
     const float* Sr = S_in + ((size_t) h * 128 + col) * 128;
     float* Sw = S_out + ((size_t) h * 128 + col) * 128;
     float s_[4];
-    for (int r = 0; r < 4; ++r) s_[r] = Sr[r * 32 + lane];
-    for (int k = 0; k < K; ++k) {
+    pdl_launch();
+    for (int r = 0; r < 4; ++r) s_[r] = Sr[r * 32 + lane];         // state of the previous step: no kernel of this step writes it before
+    const float sa_h = ssm_a[h], dtb = dt_bias[h];
+    pdl_wait();
+    float kr[KT][4], qr[KT][4], vv[KT], gb[KT], ga[KT];
+#pragma unroll
+    for (int k = 0; k < KT; ++k) if (k < K) {
         const float* qk = qkv + (size_t) k * QKV;
-        const float bet = 1.0f / (1.0f + expf(-g_raw[k * GATE96 + h]));
-        const float gv = expf(ssm_a[h] * softplus_f(g_raw[k * GATE96 + 48 + h] + dt_bias[h]));
-        float kr[4], qr[4];
-        for (int r = 0; r < 4; ++r) { kr[r] = qk[2048 + nk * 128 + r * 32 + lane]; qr[r] = qk[nk * 128 + r * 32 + lane]; }
+#pragma unroll
+        for (int r = 0; r < 4; ++r) { kr[k][r] = qk[2048 + nk * 128 + r * 32 + lane]; qr[k][r] = qk[nk * 128 + r * 32 + lane]; }
+        vv[k] = qk[4096 + h * 128 + col]; gb[k] = g_raw[k * GATE96 + h]; ga[k] = g_raw[k * GATE96 + 48 + h];
+    }
+#pragma unroll
+    for (int k = 0; k < KT; ++k) {
+        if (k >= K) break;
+        const float bet = 1.0f / (1.0f + expf(-gb[k]));
+        const float gv = expf(sa_h * softplus_f(ga[k] + dtb));
         float kv = 0;
-        for (int r = 0; r < 4; ++r) kv += s_[r] * kr[r];
+        for (int r = 0; r < 4; ++r) kv += s_[r] * kr[k][r];
         kv = warp_sum(kv);
-        const float delta = (qk[4096 + h * 128 + col] - gv * kv) * bet;
+        const float delta = (vv[k] - gv * kv) * bet;
         float acc = 0;
-        for (int r = 0; r < 4; ++r) { s_[r] = gv * s_[r] + kr[r] * delta; acc += s_[r] * qr[r]; }
+        for (int r = 0; r < 4; ++r) { s_[r] = gv * s_[r] + kr[k][r] * delta; acc += s_[r] * qr[k][r]; }
         acc = warp_sum(acc) * 0.088388347648318447f;        // 1 / sqrt(128)
         if (lane == 0 && out) out[(size_t) k * D_INNER + h * 128 + col] = acc;
     }
@@ -813,6 +933,8 @@ __global__ __launch_bounds__(256) void gdn_wide_kernel(const float* qkv, const f
 // ---------------------------------------------------------------------------------------------
 __global__ void attn_prep_kernel(const float* yA, int parts, int yrows, const float* qn, const float* kn,
                                  float* Q, float* gate, half* kc, half* vc, int ctx, int pos, float theta_base, int hb0, const int* posd = nullptr) {
+    pdl_launch();
+    pdl_wait();
     if (posd) pos = *posd;                                   // graph replay: the position lives in device memory
     __shared__ float sh[256];
     __shared__ float ps[8];
@@ -854,6 +976,8 @@ static const int ACH = 512;
 template <int T>
 __global__ __launch_bounds__(256, 1) void attn_kernel(const float* Q, const float* gate, const half* kc, const half* vc, int ctx, int pos, float* out, int K, int pstart,
                                                      const int* posd = nullptr) {
+    pdl_launch();
+    pdl_wait();
     if (posd) pos = *posd;
     __shared__ float sc[T][ACH];
     __shared__ float red[T][32];
@@ -954,10 +1078,217 @@ __global__ __launch_bounds__(256, 1) void attn_kernel(const float* Q, const floa
     }
 }
 
+// narrow steps (K <= 8): attention split over the KV range (flash decoding).  Block (kv head, split of SP positions) scores its
+// positions against the 6 query heads of the kv head and the step's tokens, in chunks of AS_CP positions staged in shared memory
+// (NB = 2: the next chunk loads while this one is used), with the softmax kept online across chunks; it leaves per (token, head,
+// split) the maximum, the sum of exponentials and the unnormalised output, and prep mode 4 combines the splits in order and
+// applies the gate.  A (token, head) pair is evaluated the same way whatever the other tokens of the step are (masked positions
+// add exact zeros, chunks past a token's position leave its state unchanged), so narrow steps stay bit-identical.  The grid
+// covers the whole context; splits past the step return at once.
+// The 6 query heads of a kv head are split over 6 / HB blocks (HB = 3 up to 8K of context: twice the blocks at short positions;
+// both read the same keys and values, mostly from L2).  Roles: pair q (= token * HB + head of the block) is scored by warp q % 8,
+// whose lanes hold 4 positions x a quarter of the dimensions; the warp keeps the pair's running maximum and sum.  Values: thread
+// owns 2 dimensions for one half of each chunk's positions.
+static const int AS_NT = 256, AS_TT = 4, AS_CP = 32, AS_KS = 264;  // threads; tokens per pass; positions per chunk; padded key row (halves)
+#define AS_SMEM(NB, HB) ((AS_TT * (HB) * 256 + AS_TT * (HB) * AS_CP + AS_TT * (HB)) * 4 + (NB) * AS_CP * (AS_KS + 256) * 2)
+__device__ __forceinline__ void as_copy16(void* s, const void* g) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((u32) __cvta_generic_to_shared(s)), "l"(g) : "memory");
+#else
+    *(uint4*) s = *(const uint4*) g;
+#endif
+}
+__device__ __forceinline__ void as_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;" ::: "memory");
+#endif
+}
+template <int N> __device__ __forceinline__ void as_wait() {        // all but the N most recent groups complete
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;" :: "n"(N) : "memory");
+#endif
+}
+__device__ __forceinline__ void h8_to_f(const uint4 w, float (&f)[8]) {
+    float2 t = __half22float2(*(const __half2*) &w.x); f[0] = t.x; f[1] = t.y;
+    t = __half22float2(*(const __half2*) &w.y); f[2] = t.x; f[3] = t.y;
+    t = __half22float2(*(const __half2*) &w.z); f[4] = t.x; f[5] = t.y;
+    t = __half22float2(*(const __half2*) &w.w); f[6] = t.x; f[7] = t.y;
+}
+template <int NB, int AS_HB>
+__global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
+                                                           float* part, float2* ml, const int* posd, int pos) {
+    constexpr int NU = (AS_TT * AS_HB + 7) / 8;                 // pairs per warp
+    extern __shared__ __align__(16) float as_smem[];
+    float* sQ = as_smem;                                        // [pair][256]: queries, pair = token * 6 + head of this kv head
+    float* sS = sQ + AS_TT * AS_HB * 256;                       // [pair][AS_CP]: exponentials of the chunk
+    float* sC = sS + AS_TT * AS_HB * AS_CP;                     // [pair]: rescale of the running output for this chunk
+    half* sK0 = (half*) (sC + AS_TT * AS_HB);                   // NB x [AS_CP][AS_KS] keys, then NB x [AS_CP][256] values
+    half* sV0 = sK0 + NB * AS_CP * AS_KS;
+    pdl_launch();
+    if (posd) pos = *posd;                                      // uploaded before the step: no kernel of the step writes it
+    constexpr int AS_NH = 6 / AS_HB;
+    const int g = blockIdx.x / AS_NH, hb = g * 6 + (blockIdx.x % AS_NH) * AS_HB, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int Lmax = pos + K, p0 = s * SP;                      // positions 0..Lmax-1 hold keys and values
+    if (p0 >= Lmax) return;
+    const int pend = min(p0 + SP, Lmax), nch = (pend - p0 + AS_CP - 1) / AS_CP;
+    const half* Kp = kc + (size_t) g * ctx * 256;
+    const half* Vp = vc + (size_t) g * ctx * 256;
+    // chunk c into buffer b, positions lo <= p < hi: 16-byte pieces; values past the step are zeroed (their exponentials are 0, and
+    // 0 * 0 adds nothing).  Positions before the step's are final, so the first chunks request them before waiting for attn_prep.
+#define AS_LOADR(c, b, lo, hi) for (int i = tid; i < AS_CP * 32; i += AS_NT) { const int r = i >> 5, q = i & 31, p = p0 + (c) * AS_CP + r; \
+        half* sk = sK0 + (b) * AS_CP * AS_KS + r * AS_KS + q * 8; half* sv = sV0 + (b) * AS_CP * 256 + r * 256 + q * 8; \
+        if (p >= (lo) && p < (hi)) { if (p < pend) { as_copy16(sk, Kp + (size_t) p * 256 + q * 8); as_copy16(sv, Vp + (size_t) p * 256 + q * 8); } \
+        else *(uint4*) sv = make_uint4(0, 0, 0, 0); } }
+#define AS_LOAD(c, b) AS_LOADR(c, b, 0, 1 << 30)
+    AS_LOADR(0, 0, 0, pos)
+    if (NB == 2 && nch > 1) AS_LOADR(1, 1, 0, pos)
+    pdl_wait();
+    const int pg = lane & 7, dq = lane >> 3;                    // scores: positions pg + 8 i, dimensions 64 dq ..
+    const int vd = 2 * (tid & 127), vh = tid >> 7;              // values: dimensions vd, vd + 1; positions 16 vh .. 16 vh + 15
+    for (int t0 = 0; t0 < K; t0 += AS_TT) {
+        const int nt = min(AS_TT, K - t0), np = nt * AS_HB;
+        __syncthreads();                                        // the previous pass is done with shared memory
+        const int lo = t0 ? 0 : pos;                            // the first pass requested the earlier positions already
+        AS_LOADR(0, 0, lo, 1 << 30) as_commit();
+        if (NB == 2) { if (nch > 1) AS_LOADR(1, 1, lo, 1 << 30) as_commit(); }
+        for (int i = tid; i < np * 64; i += AS_NT) ((float4*) sQ)[i] = ((const float4*) Q)[((size_t) (t0 + i / (AS_HB * 64)) * 24 + hb) * 64 + i % (AS_HB * 64)];
+        float mrun[NU], lrun[NU], acc[AS_TT * AS_HB][2];
+#pragma unroll
+        for (int u = 0; u < NU; ++u) { mrun[u] = -1e30f; lrun[u] = 0.0f; }
+#pragma unroll
+        for (int q = 0; q < AS_TT * AS_HB; ++q) acc[q][0] = acc[q][1] = 0.0f;
+        for (int c = 0; c < nch; ++c) {
+            const int b = NB == 2 ? (c & 1) : 0, pc = p0 + c * AS_CP;
+            const half* sK = sK0 + b * AS_CP * AS_KS;
+            const half* sV = sV0 + b * AS_CP * 256;
+            if (NB == 2) as_wait<1>(); else as_wait<0>();
+            __syncthreads();                                    // chunk c (and the queries) are in shared memory
+            {                                                   // scores and the online softmax of this warp's pairs
+                float sc[NU][4];
+#pragma unroll
+                for (int u = 0; u < NU; ++u) sc[u][0] = sc[u][1] = sc[u][2] = sc[u][3] = 0.0f;
+#pragma unroll 2
+                for (int d8 = 0; d8 < 8; ++d8) {
+                    const int d = dq * 64 + d8 * 8;
+                    float kf[4][8];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) h8_to_f(*(const uint4*) (sK + (pg + 8 * i) * AS_KS + d), kf[i]);
+#pragma unroll
+                    for (int u = 0; u < NU; ++u) {
+                        const int q = warp + 8 * u;
+                        if (q < np) {
+                            const float4 qa = *(const float4*) &sQ[q * 256 + d], qb = *(const float4*) &sQ[q * 256 + d + 4];
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                float x = sc[u][i];
+                                x = fmaf(qa.x, kf[i][0], x); x = fmaf(qa.y, kf[i][1], x); x = fmaf(qa.z, kf[i][2], x); x = fmaf(qa.w, kf[i][3], x);
+                                x = fmaf(qb.x, kf[i][4], x); x = fmaf(qb.y, kf[i][5], x); x = fmaf(qb.z, kf[i][6], x); x = fmaf(qb.w, kf[i][7], x);
+                                sc[u][i] = x;
+                            }
+                        }
+                    }
+                }
+#pragma unroll
+                for (int u = 0; u < NU; ++u) {
+                    const int q = warp + 8 * u;
+                    if (q < np) {
+                        float x[4], cm = -1e30f;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {           // quarters: (dq 0 + dq 1) + (dq 2 + dq 3), the same in every lane
+                            float y = sc[u][i];
+                            y += __shfl_xor_sync(0xFFFFFFFFu, y, 8);
+                            y += __shfl_xor_sync(0xFFFFFFFFu, y, 16);
+                            const int p = pc + pg + 8 * i;
+                            x[i] = (p < pend && p <= pos + t0 + q / AS_HB) ? y * 0.0625f : -1e30f;
+                            cm = fmaxf(cm, x[i]);
+                        }
+#pragma unroll
+                        for (int o = 1; o < 8; o <<= 1) cm = fmaxf(cm, __shfl_xor_sync(0xFFFFFFFFu, cm, o));
+                        const float mn = fmaxf(mrun[u], cm), r = expf(mrun[u] - mn);
+                        float l = 0.0f;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float e = x[i] > -1e29f ? expf(x[i] - mn) : 0.0f;
+                            l += e;
+                            if (dq == 0) sS[q * AS_CP + pg + 8 * i] = e;
+                        }
+#pragma unroll
+                        for (int o = 1; o < 8; o <<= 1) l += __shfl_xor_sync(0xFFFFFFFFu, l, o);
+                        mrun[u] = mn; lrun[u] = lrun[u] * r + l;
+                        if (lane == 0) sC[q] = r;
+                    }
+                }
+            }
+            __syncthreads();                                    // exponentials and rescales visible
+#pragma unroll
+            for (int q = 0; q < AS_TT * AS_HB; ++q) if (q < np) { const float r = sC[q]; acc[q][0] *= r; acc[q][1] *= r; }
+#pragma unroll 2
+            for (int pp = 16 * vh; pp < 16 * vh + 16; pp += 4) {
+                float2 v[4];
+#pragma unroll
+                for (int u = 0; u < 4; ++u) v[u] = __half22float2(*(const __half2*) &sV[(pp + u) * 256 + vd]);
+#pragma unroll
+                for (int q = 0; q < AS_TT * AS_HB; ++q) if (q < np) {
+                    const float4 e = *(const float4*) &sS[q * AS_CP + pp];
+                    float x0 = acc[q][0], x1 = acc[q][1];
+                    x0 = fmaf(e.x, v[0].x, x0); x1 = fmaf(e.x, v[0].y, x1);
+                    x0 = fmaf(e.y, v[1].x, x0); x1 = fmaf(e.y, v[1].y, x1);
+                    x0 = fmaf(e.z, v[2].x, x0); x1 = fmaf(e.z, v[2].y, x1);
+                    x0 = fmaf(e.w, v[3].x, x0); x1 = fmaf(e.w, v[3].y, x1);
+                    acc[q][0] = x0; acc[q][1] = x1;
+                }
+            }
+            __syncthreads();                                    // buffer b, the exponentials and the rescales are free
+            if (NB == 2) { if (c + 2 < nch) AS_LOAD(c + 2, b) as_commit(); }
+            else if (c + 1 < nch) { AS_LOAD(c + 1, 0) as_commit(); }
+        }
+        // results: the second half of the positions is added to the first through shared memory (the tile buffers are free)
+        as_wait<0>();
+        float* sH = (float*) sK0;                               // [pair][256]
+        if (vh == 1) {
+#pragma unroll
+            for (int q = 0; q < AS_TT * AS_HB; ++q) if (q < np) *(float2*) &sH[q * 256 + vd] = make_float2(acc[q][0], acc[q][1]);
+        }
+#pragma unroll
+        for (int u = 0; u < NU; ++u) { const int q = warp + 8 * u; if (q < np && lane == 0) ml[((size_t) (t0 + q / AS_HB) * 24 + hb + q % AS_HB) * smax + s] = make_float2(mrun[u], lrun[u]); }
+        __syncthreads();
+        if (vh == 0) {
+#pragma unroll
+            for (int q = 0; q < AS_TT * AS_HB; ++q) if (q < np) {
+                const float2 h = *(const float2*) &sH[q * 256 + vd];
+                *(float2*) &part[(((size_t) (t0 + q / AS_HB) * 24 + hb + q % AS_HB) * smax + s) * 256 + vd] = make_float2(acc[q][0] + h.x, acc[q][1] + h.y);
+            }
+        }
+    }
+#undef AS_LOAD
+#undef AS_LOADR
+}
+
+// L2 prefetch of the start of the next matrix of a narrow step, launched on a side branch of the step's graph as soon as the
+// previous matrix is done, so that the memory streams weights while the small kernels between the two run.  Order: the j-th group
+// of every column partition of the first wave of blocks, for all row chunks (28 KB each: the 7 words of 1024 rows), j = 0, 1, ...
+struct L2Pf { const char* w; int chunks, G, parts, P1, nseg, j0; };      // j0: first group (narrow K <= 2 matmuls load group 0 themselves)
+__global__ void l2pf_kernel(const L2Pf f) {
+    const int n = gridDim.x * blockDim.x;
+    for (int s = blockIdx.x * blockDim.x + threadIdx.x; s < f.nseg; s += n) {
+        const int c = s % f.chunks, p = (s / f.chunks) % f.P1, j = f.j0 + s / (f.chunks * f.P1);
+        const int g0 = (int) ((long long) p * f.G / f.parts), g1 = (int) ((long long) (p + 1) * f.G / f.parts);
+        if (g0 + j >= g1) continue;
+        const char* a = f.w + ((size_t) c * f.G + g0 + j) * 7 * CH * 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(a), "r"(7 * CH * 4) : "memory");
+#else
+        for (int o = 0; o < 7 * CH * 4; o += 128) asm volatile("prefetch.global.L2 [%0];" :: "l"(a + o));
+#endif
+    }
+}
+
 // packed argmax: key = (order-preserving value bits) << 32 | (~index), so ties keep the lowest index; one atomic per warp
 __global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out) {
     const int k = blockIdx.y;
     float bv = -1e38f; int bi = 0x7fffffff;
+    pdl_launch();
+    pdl_wait();
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
         const float v = y[(size_t) k * yrows + i];
         if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
@@ -980,6 +1311,8 @@ __global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out) {
 // ---------------------------------------------------------------------------------------------
 __global__ void norm_store_kernel(const float* x, const ssq_t* ssq, const float* w, float* dst, int n, int stride) {
     const int k = blockIdx.y;
+    pdl_launch();
+    pdl_wait();
     const float ir = ssq_rms_inv(ssq[k], n);
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) dst[(size_t) k * stride + i] = x[(size_t) k * n + i] * ir * w[i];
@@ -1178,6 +1511,17 @@ __global__ __launch_bounds__(512, 1) void q4mv_kernel(const u32* nib, const half
 // ---------------------------------------------------------------------------------------------
 // host engine
 // ---------------------------------------------------------------------------------------------
+// kernel launch, with programmatic dependent launch if pdl (only for kernels that call pdl_wait before touching data of the step)
+static bool g_pdl = false;                               // sm_90+ and TR_NOPDL unset; decided at load
+template <typename... P, typename... A>
+static void klaunch(bool pdl, void (*kern)(P...), dim3 grid, dim3 block, size_t smem, cudaStream_t s, A... args) {
+    if (!(pdl && g_pdl)) { kern<<<grid, block, smem, s>>>(args...); return; }
+    cudaLaunchConfig_t c = {}; c.gridDim = grid; c.blockDim = block; c.dynamicSmemBytes = smem; c.stream = s;
+    cudaLaunchAttribute at[1]; at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization; at[0].val.programmaticStreamSerializationAllowed = 1;
+    c.attrs = at; c.numAttrs = 1;
+    CK(cudaLaunchKernelEx(&c, kern, args...));
+}
+
 struct Mvm { u32* w = nullptr; int rows = 0, cols = 0, chunks = 0, parts = 1, yrows = 0; size_t bytes = 0; };
 
 // device allocator: one exactly-sized arena for the weights and 8 MB slabs for the rest, because many separate
@@ -1259,14 +1603,20 @@ struct Engine {
     float* out_norm = nullptr; float* signs[3] = {nullptr, nullptr, nullptr};   // 5120, 6144, 17408
     std::vector<float> sign_host[3];
     float* rx = nullptr; float* irms = nullptr; signed char* A = nullptr; float* d8 = nullptr; int* sa = nullptr;
+    float* zsum = nullptr;                           // narrow steps: z-gate rows of the DeltaNet input matmul, summed [8][QKV + D_INNER]
     float* ybuf = nullptr; float* y_logits = nullptr; float* qkv = nullptr; float* gout = nullptr; float* gated = nullptr; float* Q = nullptr; float* gate = nullptr; float* attn_out = nullptr;
     float* hlast = nullptr;                          // [KMAX][5120] final-normed hidden of the last step (MTP input)
     ssq_t* am = nullptr; ssq_t* am_host = nullptr;    // argmax keys
     float* emb_host = nullptr; float* logits_host = nullptr;
     cudaStream_t st = nullptr;
+    cudaStream_t st2 = nullptr; cudaEvent_t ev_main = nullptr, ev_side = nullptr;   // side branch of narrow steps: L2 prefetch of the next matrix
+    int pf_on = 1, mvm_res[4] = { 0, 0, 0, 0 };     // resident narrow-matmul blocks per SM for K = 1, 2, 4, 8
+    double pf_frac[4] = { 0.2, 1.0, 0.2, 0.2 };      // bytes prefetched before matrix A, B, C, D of a layer, as a fraction of it
+    size_t pf_cap = 0;                               // and at most this many (a third of L2); off below 64 MB of L2 (T4, A10, L4: lost or even)
     ssq_t* ssq = nullptr;                            // [2*64+2][KMAX] sums of squares, one slot per norm input
     ssq_t* slot(int s) { return ssq + (size_t) s * KMAX; }
     float rope_base = 1e7f;
+    int asp = 128, asmax = 32, as_nb = 1, as_hb = 3, cc_major = 0; float2* aml = nullptr;  // narrow-step attention: positions per split, splits for the whole context, (max, sum) per split
     int cur = 0;                                     // active recurrent-state copy
     size_t dev_bytes = 0;
 
@@ -1330,7 +1680,7 @@ struct Engine {
     void load(const char* path, int ctx_, bool with_mtp) {
         f.open(path);
         ctx = ctx_;
-        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; }
+        { cudaDeviceProp pr; int dev; CK(cudaGetDevice(&dev)); CK(cudaGetDeviceProperties(&pr, dev)); n_sm = pr.multiProcessorCount; cc_major = pr.major; g_pdl = pr.major >= 9 && !getenv("TR_NOPDL"); pf_cap = (size_t) pr.l2CacheSize / 3; pf_on = pr.l2CacheSize >= (64 << 20); }
         rope_base = (float) f.num("qwen35.rope.freq_base", 1e7);
         const auto& vw = f.kv.at("prism.hadamard.sign_widths").nums; const auto& sv = f.kv.at("prism.hadamard.sign_values").nums;
         size_t o = 0;
@@ -1340,6 +1690,15 @@ struct Engine {
             sign_host[idx] = s; signs[idx] = upload_f32(s.data(), w);
         }
         CK(cudaStreamCreate(&st));
+        CK(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking)); CK(cudaEventCreateWithFlags(&ev_main, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&ev_side, cudaEventDisableTiming));
+        {
+            const char* e = getenv("TR_PF");                                     // TR_PF=0: off; TR_PF=a,b,c,d: on, with these fractions
+            if (e) { pf_on = strcmp(e, "0") != 0; if (pf_on) sscanf(e, "%lf,%lf,%lf,%lf", &pf_frac[0], &pf_frac[1], &pf_frac[2], &pf_frac[3]); }
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[0], mvm_kernel<1, 256, 1, true, false>, 256, MVM_SMEM(1, 40, 5)));
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[1], mvm_kernel<2, 256, 1, true, false>, 256, MVM_SMEM(2, 40, 5)));
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[2], mvm_kernel<4, 128, 4, false, false>, 128, MVM_SMEM(4, 40, 5)));
+            CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&mvm_res[3], mvm_kernel<8, 256, 4, false, false>, 256, MVM_SMEM(8, 40, 5)));
+        }
         const int NL = 64;
         L.resize(NL);
         {
@@ -1396,9 +1755,22 @@ struct Engine {
         rx = dalloc((size_t) KMAX * D_MODEL); irms = dalloc(KMAX); CK(cudaMalloc(&ssq, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t)));
         CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 128)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16));
         wide_cap = 0; for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) wide_cap = std::max(wide_cap, m->yrows);
-        { size_t mx = 0; for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, KMAX }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); }
+        asp = AS_CP * ((ctx + 64 * AS_CP - 1) / (64 * AS_CP)); asmax = (ctx + asp - 1) / asp;     // at most 64 splits
+        as_nb = cc_major >= 8 ? 2 : 1;                     // cp.async double buffering from sm_80
+        as_hb = ctx <= 8192 ? 3 : 6;                       // query heads per block: more blocks at short contexts, less L2 traffic at long ones
+        if (as_nb == 2) {
+            CK(cudaFuncSetAttribute(attn_split_kernel<2, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2, 3)));
+            CK(cudaFuncSetAttribute(attn_split_kernel<2, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(2, 6)));
+        } else {
+            CK(cudaFuncSetAttribute(attn_split_kernel<1, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1, 3)));
+            CK(cudaFuncSetAttribute(attn_split_kernel<1, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, AS_SMEM(1, 6)));
+        }
+        CK(cudaMalloc(&aml, (size_t) 8 * 24 * asmax * sizeof(float2)));
+        { size_t mx = (size_t) 8 * 24 * asmax * 256;        // also holds the split attention's partial outputs
+          for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, KMAX }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); }
         y_logits = dalloc((size_t) KLOG * out.yrows);
         qkv = dalloc((size_t) KMAX * QKV); gout = dalloc((size_t) KMAX * D_INNER); gated = dalloc((size_t) KMAX * D_INNER);
+        zsum = dalloc((size_t) 8 * (QKV + D_INNER));
         // attention layers use the recurrent layers' scratch (24 x 256 = 6144 = D_INNER values per token each)
         Q = gout; gate = gated; attn_out = qkv;
         hlast = dalloc((size_t) KMAX * D_MODEL);
@@ -1466,11 +1838,17 @@ struct Engine {
     }
     // --- launches ---
     void prep(int mode, const float* src, int n, int ncols, int parts, int yrows, const float* sgn, const float* w, int upoff, const float* yp, int K, ssq_t* ss = nullptr) {
-        PrepArgs a; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8; a.A = A; a.d8 = d8; a.sa = sa;
-        prep_kernel<<<dim3(n / 1024, K), 256, 0, st>>>(a, mode);
+        PrepArgs a{}; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8; a.A = A; a.d8 = d8; a.sa = sa;
+        klaunch(K <= 8, prep_kernel, dim3(n / 1024, K), dim3(256), 0, st, a, mode);
     }
     // residual update + RMS-norm input of the next block: adds the partial results of matrix m (null = nothing pending)
-    void prep_norm(const Mvm* m, const float* w, int K, ssq_t* ss) { prep(0, rx, D_MODEL, D_MODEL, m ? eff_parts(*m, K) : 0, m ? m->yrows : 0, signs[0], w, 0, ybuf, K, ss); }
+    void prep_norm(const Mvm* m, const float* w, int K, ssq_t* ss) {
+        const int parts = m ? eff_parts(*m, K) : 0;
+        if (K <= 8 && parts >= PS_SPLIT) {                       // many partitions: summed by many blocks first (the same order)
+            klaunch(true, sumres_kernel, dim3(D_MODEL / 256, K), dim3(256), 0, st, rx, (const float*) ybuf, (int) D_MODEL, parts, m->yrows);
+            prep(0, rx, D_MODEL, D_MODEL, 0, 0, signs[0], w, 0, ybuf, K, ss);
+        } else prep(0, rx, D_MODEL, D_MODEL, parts, m ? m->yrows : 0, signs[0], w, 0, ybuf, K, ss);
+    }
     // column partitions used for K tokens (wider steps allow fewer groups per block because shared memory holds K activation records)
     // wide steps: column partitions that fill the SMs best (a block per SM at a time), without more partial rows than the largest matrix has
     int wide_parts(const Mvm& m, int K) const {
@@ -1485,8 +1863,9 @@ struct Engine {
     int eff_parts(const Mvm& m, int K) const { if (K > 8) return wide_parts(m, K); const int G = m.cols / 128; const int lim = K > 4 ? 20 : 40; return std::min(G, std::max(m.parts, (G + lim - 1) / lim)); }
     void launch_mvm(const u32* w, float* y, int K, int G, int parts, int yrows, const ssq_t* ss, GateArgs ga = GateArgs{}) {
 #define MVM_GO(KK, NT, RPT, PF) { const int nb = yrows / ((NT) * (RPT)); ga.gy = ga.out ? (GATE96 + nb - 1) / nb : 0; \
-        if (ga.gy) mvm_kernel<KK, NT, RPT, PF, true><<<dim3(nb, parts + ga.gy), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); \
-        else mvm_kernel<KK, NT, RPT, PF, false><<<dim3(nb, parts), NT, MVM_SMEM(KK, G, parts), st>>>(w, A, d8, sa, y, G, parts, yrows, ss, ga); }
+        const signed char* A_ = A; const float* d8_ = d8; const int* sa_ = sa; \
+        if (ga.gy) klaunch(true, mvm_kernel<KK, NT, RPT, PF, true>, dim3(nb, parts + ga.gy), dim3(NT), MVM_SMEM(KK, G, parts), st, w, A_, d8_, sa_, y, G, parts, yrows, ss, ga); \
+        else klaunch(true, mvm_kernel<KK, NT, RPT, PF, false>, dim3(nb, parts), dim3(NT), MVM_SMEM(KK, G, parts), st, w, A_, d8_, sa_, y, G, parts, yrows, ss, ga); }
         if (K == 1) MVM_GO(1, 256, 1, true)
         else if (K == 2) MVM_GO(2, 256, 1, true)
         else if (K <= 4) MVM_GO(4, 128, 4, false)     // small blocks: many fit on an SM
@@ -1496,19 +1875,51 @@ struct Engine {
         else mvm_tile_kernel<128><<<dim3(yrows / tile_rows(128), parts), TILE_NT, 0, st>>>(w, A, d8, sa, y, G, yrows, K, ss, parts);
     }
     void mvm(Mvm& m, int K, const ssq_t* ss = nullptr, GateArgs ga = GateArgs{}) { launch_mvm(m.w, ybuf, K, m.cols / 128, eff_parts(m, K), m.yrows, ss, ga); }
+    // narrow steps: once the matrix just launched is done, a kernel on a side branch prefetches the first `frac` of matrix m into
+    // L2 (the groups that its first wave of blocks reads first), while the small kernels between the two matrices run
+    void prefetch_next(const Mvm& m, int K, double frac) {
+        if (!pf_on || K > 8 || frac <= 0) return;
+        const int rows_blk = K <= 2 ? 256 : (K <= 4 ? 512 : 1024), nb = m.yrows / rows_blk, parts = eff_parts(m, K), G = m.cols / 128;
+        const int res = mvm_res[K <= 1 ? 0 : (K <= 2 ? 1 : (K <= 4 ? 2 : 3))] * n_sm;
+        L2Pf f; f.w = (const char*) m.w; f.chunks = m.chunks; f.G = G; f.parts = parts; f.P1 = std::min(parts, (res + nb - 1) / nb);
+        f.j0 = K <= 2 ? 1 : 0;                       // K <= 2: the matmul's blocks load their first group themselves before waiting
+        const double bytes = std::min(frac * m.bytes, (double) pf_cap);
+        f.nseg = std::min(f.P1 * m.chunks * ((G + parts - 1) / parts - f.j0), (int) (bytes / (7.0 * CH * 4)) + 1);
+        CK(cudaEventRecord(ev_main, st)); CK(cudaStreamWaitEvent(st2, ev_main, 0));
+        static const int pfb = getenv("TR_PFB") ? atoi(getenv("TR_PFB")) : 64, pft = getenv("TR_PFT") ? atoi(getenv("TR_PFT")) : 32;
+        l2pf_kernel<<<pfb, pft, 0, st2>>>(f);         // many small blocks: a block's bulk prefetches are issued one after another
+    }
     void lm_head(int K, const ssq_t* ss, float* y) { launch_mvm(out.w, y, K, 40, eff_parts(out, K), out.yrows, ss); }
-    void addres(Mvm& m, int K, ssq_t* ss) { addres_kernel<<<dim3((D_MODEL + 1023) / 1024, K), 256, 0, st>>>(rx, ybuf, D_MODEL, eff_parts(m, K), m.yrows, 0, ss); }
+    void addres(Mvm& m, int K, ssq_t* ss) { klaunch(K <= 8, addres_kernel, dim3((D_MODEL + 1023) / 1024, K), dim3(256), 0, st, rx, (const float*) ybuf, (int) D_MODEL, eff_parts(m, K), m.yrows, 0, ss); }
+    // narrow steps: conv + gated delta net of layer y, reading conv/gdn from copy `cur`, writing copy cur^1
+    void conv_gdn(Layer& y, int K, const float* raw_in, float* rec_out, bool pdl) {
+#define CG_GO(KT) { klaunch(pdl, convqk_kernel<KT>, dim3(80), dim3(128), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.conv_k, (const float*) y.conv[cur], y.conv[cur ^ 1], qkv, raw_in, rec_out, K, raw_in ? nullptr : zsum); \
+        klaunch(pdl, gdn_kernel<KT>, dim3(48, 16), dim3(256), 0, st, (const float*) qkv, (const float*) y.g_raw, (const float*) y.dt_bias, (const float*) y.ssm_a, (const float*) y.gdn[cur], y.gdn[cur ^ 1], gout, K); }
+        if (K == 1) CG_GO(1) else if (K <= 4) CG_GO(4) else CG_GO(8)
+#undef CG_GO
+    }
     void gdn_part(int il, int K, const float* raw_in) {          // conv + gated delta net, reading conv/gdn from copy `cur`, writing copy cur^1
         Layer& y = L[il];
-        convqk_kernel<<<80, 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, raw_in, (raw_in || K > KREC) ? nullptr : y.rec_conv, K);
-        gdn_kernel<<<dim3(48, 16), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K);
+        conv_gdn(y, K, raw_in, (raw_in || K > KREC) ? nullptr : y.rec_conv, false);
     }
 
 #define P(name, ...) { PROF_BEGIN(st); for (int _i = 0; _i < (g_prof ? g_rep : 1); ++_i) { __VA_ARGS__; } PROF_END(st, name); }
-    void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr) {
-        if (K == 1) attn_kernel<1><<<dim3(24, 1), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
-        else if (K <= 4) attn_kernel<4><<<dim3(24, 1), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
-        else if (K <= 8 || pstart) attn_kernel<8><<<dim3(24, (K + 7) / 8), 256, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
+    // narrow-step attention of layer y: split partials into ybuf (free between attn_prep and mvmB), then prep mode 4 combines them
+    void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl) {
+#define AS_GO(NB, HB) klaunch(pdl, attn_split_kernel<NB, HB>, dim3(4 * 6 / (HB), asmax), dim3(AS_NT), (size_t) AS_SMEM(NB, HB), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos)
+        if (as_nb == 2) { if (as_hb == 3) AS_GO(2, 3); else AS_GO(2, 6); }
+        else { if (as_hb == 3) AS_GO(1, 3); else AS_GO(1, 6); }
+#undef AS_GO
+    }
+    void prep_attn(int K, bool pdl) {
+        PrepArgs a{}; a.signs = signs[1]; a.n = D_INNER; a.G = D_INNER / 128; a.A = A; a.d8 = d8; a.sa = sa;
+        a.apart = ybuf; a.aml = aml; a.agate = gate; a.aposd = d_pos; a.asp = asp; a.asmax = asmax; a.ak = K;
+        klaunch(pdl, prep_kernel, dim3(D_INNER / 1024, K), dim3(256), 0, st, a, 4);
+    }
+    void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr, bool pdl = false) {
+        if (K == 1) klaunch(pdl, attn_kernel<1>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
+        else if (K <= 4) klaunch(pdl, attn_kernel<4>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
+        else if (K <= 8 || pstart) klaunch(pdl, attn_kernel<8>, dim3(24, (K + 7) / 8), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
         else attn_wide_kernel<<<dim3(24, (K + AW_T - 1) / AW_T), 128, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K);
     }
     void layer(int il, int K, int pos) {
@@ -1520,27 +1931,36 @@ struct Engine {
 
         if (gfuse) { ga.x = rx; ga.nw = y.attn_norm; ga.wb = y.wb; ga.wa = y.wa; ga.out = y.g_raw; }
         P("mvmA", mvm(y.A, K, sA, ga));
+        prefetch_next(y.B, K, pf_frac[1]);
         if (y.recr) {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
                 P("gate", (gate_wide_kernel<<<dim3(12, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
                 P("conv", (convqk_wide_kernel<<<dim3(80, K), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
                 P("gdn", (gdn_wide_kernel<16><<<dim3(48, 4), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
             } else {
-                if (!gfuse) P("gate", (gate_kernel<<<dim3(96, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
-                P("conv", (convqk_kernel<<<80, 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, nullptr, K > KREC ? nullptr : y.rec_conv, K)));
-                P("gdn", (gdn_kernel<<<dim3(48, 16), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
+                if (!gfuse) P("gate", klaunch(true, gate_kernel, dim3(96, (K + 7) / 8), dim3(256), 0, st, (const float*) rx, (const ssq_t*) sA, (const float*) y.attn_norm, (const half*) y.wb, (const half*) y.wa, y.g_raw, K));
+                P("conv+gdn", conv_gdn(y, K, nullptr, K > KREC ? nullptr : y.rec_conv, true));
             }
-            P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
+            if (K <= 8) P("prep_ssm", prep(2, gout, D_INNER, D_INNER, 1, QKV + D_INNER, signs[1], y.ssm_norm, 0, zsum, K))   // z summed by conv
+            else P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
         } else {
-            P("attn_prep", (attn_prep_kernel<<<dim3(32, K), 256, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.qnorm, y.knorm, Q, gate, y.kc, y.vc, ctx, pos, rope_base, 0, d_pos)));
-            P("attn", attn(Q, gate, y.kc, y.vc, pos, attn_out, K, 0, d_pos));
-            P("prep_wo", prep(3, attn_out, D_INNER, D_INNER, 0, 0, signs[1], nullptr, 0, nullptr, K));
+            P("attn_prep", klaunch(K <= 8, attn_prep_kernel, dim3(32, K), dim3(256), 0, st, (const float*) ybuf, eff_parts(y.A, K), y.A.yrows, (const float*) y.qnorm, (const float*) y.knorm, Q, gate, y.kc, y.vc, ctx, pos, rope_base, 0, (const int*) d_pos));
+            if (K <= 8) {
+                P("attn", attn_split(y.kc, y.vc, K, d_pos, pos, true));
+                P("prep_wo", prep_attn(K, true));
+            } else {
+                P("attn", attn(Q, gate, y.kc, y.vc, pos, attn_out, K, 0, d_pos));
+                P("prep_wo", prep(3, attn_out, D_INNER, D_INNER, 0, 0, signs[1], nullptr, 0, nullptr, K));
+            }
         }
         P("mvmB", mvm(y.B, K));
+        prefetch_next(y.C, K, pf_frac[2]);
         P("prep_norm", prep_norm(&y.B, y.post_norm, K, sP));
         P("mvmC", mvm(y.C, K, sP));
+        prefetch_next(y.D, K, pf_frac[3]);
         P("prep_swiglu", prep(1, nullptr, D_FF, D_FF, eff_parts(y.C, K), y.C.yrows, signs[2], nullptr, D_FF, ybuf, K));
         P("mvmD", mvm(y.D, K));
+        if (il + 1 < 64) prefetch_next(L[il + 1].A, K, pf_frac[0]);
     }
 
     // runs K tokens at positions pos..; fills hlast, and logits_host if want_logits.  State written into copy cur^1 (not committed)
@@ -1564,18 +1984,24 @@ struct Engine {
         CK(cudaGraphLaunch(it->second, st));
     }
     void step_body(int K, int pos, int want_logits) {
-        embed_kernel<<<dim3(5, K), 256, 0, st>>>(tok_rows, signs[0], rx);
+        // the memsets come first, so that every later kernel of the step follows a kernel (programmatic dependent launch)
         CK(cudaMemsetAsync(ssq, 0, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t), st));
+        if (want_logits == 2) CK(cudaMemsetAsync(am, 0, (size_t) KMAX * sizeof(ssq_t), st));
+        embed_kernel<<<dim3(5, K), 256, 0, st>>>(tok_rows, signs[0], rx);
         for (int il = 0; il < 64; ++il) layer(il, K, pos);
         addres(L[63].D, K, slot(128));
-        norm_store_kernel<<<dim3((D_MODEL + 255) / 256, K), 256, 0, st>>>(rx, slot(128), out_norm, hlast, D_MODEL, D_MODEL);
+        klaunch(K <= 8, norm_store_kernel, dim3((D_MODEL + 255) / 256, K), dim3(256), 0, st, (const float*) rx, (const ssq_t*) slot(128), (const float*) out_norm, hlast, (int) D_MODEL, (int) D_MODEL);
         if (want_logits) {
             const int L0 = K > 4 ? K - 1 : 0, Kl = K - L0;          // wide (prefill) steps only need the last token's logits
             prep(0, rx + (size_t) L0 * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, Kl);
             lm_head(Kl, slot(128) + L0, y_logits);
-            if (want_logits == 2) argmax_gpu(y_logits, Kl, out.yrows);
+            if (want_logits == 2) {
+                klaunch(true, argmax_kernel, dim3(128, Kl), dim3(256), 0, st, (const float*) y_logits, out.yrows, n_vocab, am);
+                CK(cudaMemcpyAsync(am_host, am, (size_t) Kl * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));
+            }
             else for (int k = 0; k < Kl; ++k) CK(cudaMemcpyAsync(logits_host + (size_t) k * n_vocab, y_logits + (size_t) k * out.yrows, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, st));
         }
+        if (pf_on && K <= 8) { CK(cudaEventRecord(ev_side, st2)); CK(cudaStreamWaitEvent(st, ev_side, 0)); }   // join the prefetch branch
     }
     void sync() { CK(cudaStreamSynchronize(st)); }
     // GPU argmax of K logit rows; result rows in am_host after sync()
@@ -1751,8 +2177,22 @@ double tr_test_attn(void* p, int il, int L, int K) {
     for (size_t i = 0; i < nk; ++i) { kh[i] = __float2half((rand() % 2000 - 1000) / 1000.0f * 1.5f); vh[i] = __float2half((rand() % 2000 - 1000) / 1000.0f); kf[i] = __half2float(kh[i]); vf[i] = __half2float(vh[i]); }
     CK(cudaMemcpy(e->Q, q.data(), nq * 4, cudaMemcpyHostToDevice)); CK(cudaMemcpy(e->gate, g.data(), nq * 4, cudaMemcpyHostToDevice));
     CK(cudaMemcpy(y.kc, kh.data(), nk * 2, cudaMemcpyHostToDevice)); CK(cudaMemcpy(y.vc, vh.data(), nk * 2, cudaMemcpyHostToDevice));
-    const int ps = L > 0 && K <= 8 ? 1 : 0;               // also exercises the first-visible-position argument (wide steps never use it)
-    e->attn(e->Q, e->gate, y.kc, y.vc, L, e->attn_out, K, ps); e->sync(); CK(cudaMemcpy(a.data(), e->attn_out, nq * 4, cudaMemcpyDeviceToHost));
+    const int ps = 0;                                     // the trunk always attends from position 0
+    if (K <= 8) {                                         // narrow steps: the split kernel, its splits combined here as prep mode 4 does
+        e->attn_split(y.kc, y.vc, K, nullptr, L, false); e->sync();
+        const int S = (L + K + e->asp - 1) / e->asp;
+        std::vector<float> part((size_t) 8 * 24 * e->asmax * 256); std::vector<float2> ml((size_t) 8 * 24 * e->asmax);
+        CK(cudaMemcpy(part.data(), e->ybuf, part.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(ml.data(), e->aml, ml.size() * 8, cudaMemcpyDeviceToHost));
+        for (int k = 0; k < K; ++k) for (int h = 0; h < 24; ++h) {
+            const size_t r = ((size_t) k * 24 + h) * e->asmax; float M = -1e30f;
+            for (int q = 0; q < S; ++q) M = std::max(M, ml[r + q].x);
+            for (int d = 0; d < 256; ++d) {
+                float l = 0, o = 0;
+                for (int q = 0; q < S; ++q) { const float w = std::exp(ml[r + q].x - M); l += ml[r + q].y * w; o += part[(r + q) * 256 + d] * w; }
+                a[(size_t) k * D_INNER + h * 256 + d] = o / l * g[(size_t) k * D_INNER + h * 256 + d];
+            }
+        }
+    } else { e->attn(e->Q, e->gate, y.kc, y.vc, L, e->attn_out, K, ps); e->sync(); CK(cudaMemcpy(a.data(), e->attn_out, nq * 4, cudaMemcpyDeviceToHost)); }
     double worst = 0, scale = 0;
     std::vector<double> ref(nq, 0.0);
     for (int h = 0; h < 24; ++h) for (int k = 0; k < K; ++k) {

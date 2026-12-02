@@ -1,0 +1,54 @@
+# perf/overlap: base = main (c4712a9) vs this branch, built from source and alternated on the same machine
+# (RTX 5090: one rented instance; T4 / L4 / A10: one Modal container each). Decode-only tok/s over the standard
+# prompts (200 new tokens, ctx 4096), medians of 2-3 alternating runs; step = one K-token step at position ~200 (ms).
+
+== RTX 5090 (sm_120, PDL + L2 prefetch branch active)
+SUMMARY base   D=0: median 176.79 all 176.26 176.79 177.18
+SUMMARY branch D=0: median 215.41 all 215.28 215.41 217.64
+SUMMARY base   D=3: median 318.18 all 318.05 318.18 321.72
+SUMMARY branch D=3: median 385.79 all 383.03 385.79 389.63
+steps base:                 K=1 5.628  K=4 6.826
+steps branch:               K=1 4.534  K=4 5.438
+steps branch TR_NOPDL=1:    K=1 4.933  K=4 5.682
+steps branch TR_PF=0:       K=1 4.752  K=4 5.886
+long context (prompt of L tokens, then 64 decoded), D=0 tok/s:  base L=4096 79.00  L=16384 29.45  L=32000 16.37
+                                                                branch       186.47        184.69         157.72
+long context, D=3 tok/s:                                        base        122.02         96.59          46.88
+                                                                branch      199.87        270.63         154.10
+critical path of a K=1 step (nsys, graph replay; end of kernel minus end of previous):
+    matmuls                         3388 us   (C 22.8, B/D 8.4, A 11.1 / 9.7, lm head 167.4 us each)
+    sumres + prep (norm), x128       474 us   (1.80 + 1.90 us)
+    prep ssm / attention combine     160 us   (2.50 us)
+    conv + gdn, x48                  230 us   (3.21 + 1.57 us)
+    prep swiglu, x64                 135 us   (2.11 us)
+    attn_prep + split attention, x16 127 us   (3.17 + 4.77 us)   [base attention: 27.5 us per layer]
+gates: consistency K=1 run-to-run 0.0, K=2/4/8 max|logit diff| 0.000000 same argmax 140/140, 140/140, 17/17;
+       K=9 0.079869, K=33 0.061796, K=64 0.066105, K=128 0.074301
+       spec_test: match first-divergence at 200 of 200 for all prompts and D=1,2,3
+       quality lm (WikiText-2, 10,200 tokens): ppl ours 9.7173 (fork 9.7107, fork ub64 9.7167); nll diff vs fork
+       0.00068 +/- 0.00041 (fork ub64: 0.00062 +/- 0.00036); kl mean 0.00023 (fork ub64 0.00024)
+       validate_long: argmax agreement 32/32 for every prompt and step width
+
+== A10 (sm_86)
+SUMMARY base   D=0: median 69.91   branch 70.61     D=3: base 126.90   branch 131.46
+steps base K=1 14.47 / 14.48  K=4 18.09 / 18.08;  branch K=1 14.18 / 14.19  K=4 17.17 / 17.16
+long D=0: base L=4096 48.37  L=16384 25.18;  branch 66.71  59.51
+long D=3: base L=4096 64.44  L=16384 66.66;  branch 82.43  124.16
+(another A10 container, at commit 6e8c445: long D=0 L=32000 15.49 -> 44.82, D=3 34.89 -> 66.63)
+spec_test: match 200 of 200 (9/9)
+
+== L4 (sm_89)
+SUMMARY base   D=0: median 38.77   branch 38.90     D=3: base 74.03    branch 74.79
+steps base K=1 25.95 / 25.99  K=4 30.14 / 30.25;  branch K=1 25.73 / 25.67  K=4 29.41 / 29.32
+long D=0: base L=4096 31.10  L=16384 20.03;  branch 37.09  33.10
+long D=3: base L=4096 42.75  L=16384 53.30;  branch 49.10  77.30
+consistency: K=1 run-to-run 0.0, K=2/4/8 0.000000 (140/140, 140/140, 17/17); K=9 0.0816, K=33 0.0661, K=64 0.0659, K=128 0.0676
+validate: greedy agreement 24/24, max|dlogprob| per position 0.03-0.07
+
+== T4 (sm_75)
+SUMMARY base   D=0: median 35.98   branch 35.87     D=3: base 61.09    branch 60.37   (within run-to-run noise)
+steps base K=1 27.95 / 28.15  K=4 37.53 / 37.93;  branch K=1 27.92 / 27.84  K=4 37.48 / 37.48
+long D=0: base L=4096 28.91  L=16384 18.34;  branch 32.46  27.51
+long D=3: base L=4096 35.09  L=16384 44.94;  branch 34.90  57.90
+consistency: K=1 run-to-run 0.0, K=2/4/8 0.000000 (140/140, 140/140, 17/17); K=9 0.0798, K=33 0.0541, K=64 0.0987, K=128 0.0667
+quality lm: ppl ours 9.7161 (fork 9.7154, fork ub64 9.7145); nll diff vs fork 0.00008 +/- 0.00028
