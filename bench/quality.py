@@ -1,6 +1,8 @@
 """Quality against the PrismML fork, always with a control arm: the fork at another physical batch size (its own rounding noise).
 
 lm     WikiText-2 test: perplexity, KL divergence and top-1 agreement on identical tokens, from the fork's saved full distributions.
+lmkv   the same at long context (chunks of 4096 tokens, the second half scored in 4-token steps after a wide prefill) for the KV cache
+       formats: fork F16 KV (the reference), fork q8_0 KV, ours F16 and ours with TR_KV8=1 (8-bit cache).
 mmlu   random sample of MMLU test questions, zero-shot, scored on the next-token log-probabilities of A/B/C/D.
 gsm8k  random sample of GSM8K test questions, greedy generation with MTP drafts, scored on the final number.
 
@@ -160,6 +162,84 @@ def lm(chunks=40, n_ctx=512):
     print("LM", json.dumps(res), flush=True)
     return res
 
+# ------------------------------------------------------------------------------------------------ long-context KV formats
+def lmkv(chunks=8, n_ctx=4096):
+    import numpy as np
+    g = gpu_name(); build()
+    text = "".join(r["text"] for r in rows("wikitext"))
+    open("/tmp/wiki.txt", "w", encoding="utf8").write(text)
+    exe = subprocess.check_output("find /opt/prism -name llama-perplexity -type f | head -1", shell=True, text=True).strip()
+    env = {**os.environ, "LD_LIBRARY_PATH": os.path.dirname(exe)}
+    base = f"{exe} -m {WP} -f /tmp/wiki.txt -ngl 99 -fa on -c {n_ctx} -b {n_ctx} -ub 512 --chunks {chunks} --kl-divergence-base /tmp/kb.bin"
+    fork = {}
+    for name, extra in (("fork_f16", ""), ("fork_q8_0", " -ctk q8_0 -ctv q8_0 --kl-divergence")):
+        r = subprocess.run(base + extra, shell=True, capture_output=True, text=True, env=env)
+        out = r.stdout + r.stderr
+        if r.returncode: print(out[-3000:]); raise SystemExit("perplexity")
+        keep = [l.strip() for l in out.splitlines() if any(k in l for k in ("Final estimate", "Mean PPL", "Mean    KLD", "Mean KLD", "Same top", "Maximum KLD", "99.0%   KLD", "Median  KLD"))]
+        print(f"[{g}] {name}:", keep, flush=True)
+        f = {}
+        m = re.findall(r"Final estimate: PPL = ([\d.]+)", out) or re.findall(r"Mean PPL\(Q\)\s*:\s*([\d.]+)", out)
+        if m: f["ppl"] = float(m[-1])
+        m = re.findall(r"Mean\s+KLD:\s*([-\d.]+)", out)
+        if m: f["kl_mean"] = float(m[-1])
+        m = re.findall(r"Same top p:\s*([\d.]+)", out)
+        if m: f["top1_agree"] = float(m[-1]) / 100
+        fork[name] = f
+    # each arm in a process of its own (two engines in one process disagree on 128-token wide steps; one engine per process as in use)
+    import multiprocessing as mp
+    arms = {}
+    for name, kv in (("ours_f16", "0"), ("ours_kv8", "1")):
+        with mp.get_context("spawn").Pool(1) as pool: arms[name] = pool.apply(_lmkv_arm, (kv, n_ctx, chunks))
+        print(f"[{g}] {name}: ppl {math.exp(arms[name]['exact'].mean()):.4f} kl_mean {arms[name]['kl'].mean():.6f}", flush=True)
+    per = n_ctx - 1 - n_ctx // 2
+    res = {"gpu": g, "n_ctx": n_ctx, "chunks": chunks, "tokens": chunks * per, "fork": fork, "ppl_exact": {k: math.exp(v["exact"].mean()) for k, v in arms.items()},
+           "ppl_clamped": {"fork": math.exp(arms["ours_f16"]["nll_fork"].mean()), **{k: math.exp(v["nll"].mean()) for k, v in arms.items()}}}
+    for k, v in arms.items():
+        d = (v["nll"] - v["nll_fork"]).mean(axis=1)
+        res[k] = {"kl_mean": float(v["kl"].mean()), "kl_median": float(np.median(v["kl"])), "kl_p99": float(np.percentile(v["kl"], 99)), "kl_max": float(v["kl"].max()),
+                  "top1_agree": float(v["top"].mean()), "nll_diff_vs_fork": float(d.mean()), "nll_diff_se": float(d.std(ddof=1) / math.sqrt(chunks))}
+    d = (arms["ours_kv8"]["nll"] - arms["ours_f16"]["nll"]).mean(axis=1)
+    res["kv8_vs_f16"] = {"nll_diff": float(d.mean()), "nll_diff_se": float(d.std(ddof=1) / math.sqrt(chunks)), "top1_agree": float((arms["ours_kv8"]["am"] == arms["ours_f16"]["am"]).mean())}
+    print("LMKV", json.dumps(res), flush=True)
+    return res
+
+def _lmkv_arm(kv8, n_ctx, chunks):
+    """one engine (TR_KV8 = kv8) over the chunks of /tmp/kb.bin: per-token nll (clamped as the fork's file), exact nll, KL and top-1 vs the fork"""
+    import numpy as np
+    os.environ["TR_KV8"] = kv8
+    first, per = n_ctx // 2, n_ctx - 1 - n_ctx // 2
+    nv = 2 * ((V + 1) // 2) + 4
+    raw = np.memmap("/tmp/kb.bin", dtype=np.uint8, mode="r")
+    assert bytes(raw[:8]) == b"_logits_", bytes(raw[:8])
+    nc, nvoc, nch = np.frombuffer(bytes(raw[8:20]), dtype=np.int32)
+    assert (nc, nvoc, nch) == (n_ctx, V, chunks), (nc, nvoc, nch)
+    off = 20 + int(nch) * int(nc) * 4
+    toks = np.frombuffer(bytes(raw[20:off]), dtype=np.int32).reshape(nch, nc); b0 = raw[off:].view(np.uint16)
+    def base_row(i):
+        r = np.array(b0[i * nv:(i + 1) * nv])
+        sc, mn = np.frombuffer(r[:4].tobytes(), dtype=np.float32)
+        return r[4:4 + V].astype(np.float32) * sc + mn
+    def clamp(l):
+        l = l.astype(np.float32); m = float(l.max())
+        z = m + math.log(float(np.exp((l - m).astype(np.float64)).sum()))
+        return np.maximum(l, m - 16.0) - z, float(z)
+    def kl(a, b):
+        p = np.exp(a.astype(np.float64)); return float((p * (a - b).astype(np.float64) - p + np.exp(b.astype(np.float64))).sum())
+    e = Ours(n_ctx + 64, 0)
+    out = {k: np.zeros((chunks, per)) for k in ("nll", "nll_fork", "exact", "kl", "top", "am")}
+    for c in range(chunks):
+        t = toks[c].tolist(); e.reset(); lg = []
+        for p in range(0, first, 128): e.eval(t[p:p + min(128, first - p)], p, False)
+        for p in range(first, n_ctx, 4): lg.append(e.eval(t[p:p + 4], p, True).copy())
+        lg = np.concatenate(lg)
+        for i in range(per):
+            row = c * per + i; y = t[first + i + 1]; f = base_row(row)
+            o, z = clamp(lg[i])
+            out["nll_fork"][c, i] = -f[y]; out["nll"][c, i] = -float(o[y]); out["exact"][c, i] = z - float(lg[i][y])
+            out["kl"][c, i] = kl(f, o); out["top"][c, i] = int(o.argmax()) == int(f.argmax()); out["am"][c, i] = int(o.argmax())
+    return out
+
 # ------------------------------------------------------------------------------------------------ multiple choice
 def mmlu(n=1000):
     import numpy as np
@@ -255,7 +335,7 @@ def gsm8k(n=300, max_new=2048):
     print("GSM8K", json.dumps(res), flush=True)
     return res
 
-RUN = {"lm": lm, "mmlu": mmlu, "gsm8k": gsm8k}
+RUN = {"lm": lm, "lmkv": lmkv, "mmlu": mmlu, "gsm8k": gsm8k}
 def go(what, n): return RUN[what](n) if n else RUN[what]()
 OPT = dict(volumes={"/w": VOL}, timeout=7200, cpu=8, memory=32768)
 @app.function(gpu="T4", **OPT)

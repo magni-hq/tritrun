@@ -132,25 +132,27 @@ def _body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=No
             if not line: print(o.stdout[-2000:], o.stderr[-4000:]); raise SystemExit("child failed: " + label)
             allres.setdefault(label, []).append(json.loads(line[0][4:]))
             print(f"rep {rep} {label} done", flush=True)
-    ref = {}                                                    # plain greedy outputs of the first variant
+    ref, own = {}, {}                                           # plain greedy outputs of the first variant / of each variant
     for label, runs in allres.items():
         for r in runs[0]:
-            if r["D"] == 0: ref.setdefault((r["set"], r["p"]), r["seq"])
+            if r["D"] == 0: ref.setdefault((r["set"], r["p"]), r["seq"]); own.setdefault((label, r["set"], r["p"]), r["seq"])
+    SELF = os.environ.get("SPEC_SELF", "1") != "0"              # compare a variant with its own plain greedy (different numerics, e.g. TR_KV8=1)
     def divergence(a, b): return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
     for label, runs in allres.items():
         print(f"===== {gname} variant {label}", flush=True)
         TIMED = "TR_SPEC_PROF" in dict(vs_env).get(label, {})
         for s in sets:
             for D in drafts:
-                bad = []
+                bad = []; other = []
                 tps = []
                 for ri, run in enumerate(runs):
                     rs = [r for r in run if r["D"] == D and r["set"] == s]
                     n = sum(len(r["seq"]) - 1 for r in rs); dec = sum(r["st"][4] for r in rs)
                     tps.append(n / dec)
                     for r in rs:
-                        a, b = r["seq"], ref[(s, r["p"])]
+                        a, b = r["seq"], (own.get((label, s, r["p"])) if SELF else None) or ref[(s, r["p"])]
                         div = divergence(a, b)
+                        if ri == 0 and ref[(s, r["p"])] is not b and divergence(a, ref[(s, r["p"])]) < max(len(a), len(ref[(s, r["p"])])): other.append((r["p"], divergence(a, ref[(s, r["p"])])))
                         if div < max(len(a), len(b)): bad.append((ri, r["p"], div, len(a), len(b)))
                         if ri == 0 and D: print(f"  [{s}] D={D} prompt {r['p']}: match first-divergence at {div} of {len(a)}" + ("" if len(a) == len(b) else f" (plain: {len(b)})"), flush=True)
                 rs = [r for r in runs[0] if r["D"] == D and r["set"] == s]
@@ -167,6 +169,7 @@ def _body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=No
                     toks_all = [x for r in rs for x in r["seq"]]
                     line += "; ids below 8K/16K/32K/64K: " + "/".join(f"{sum(x < n for x in toks_all) / max(1, len(toks_all)):.3f}" for n in (8192, 16384, 32768, 65536))
                 line += "; " + ("all outputs identical to plain greedy" if not bad else f"MISMATCH (run, prompt, first divergence, len, plain len): {bad}")
+                if other: line += f"; differs from the first variant's plain greedy (prompt, first divergence): {other}"
                 print(line, flush=True)
     print(subprocess.run("nvidia-smi --query-gpu=memory.used --format=csv,noheader", shell=True, capture_output=True, text=True).stdout, flush=True)
 

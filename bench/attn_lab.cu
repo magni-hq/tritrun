@@ -3,6 +3,8 @@
 // variant against a double-precision CPU reference and the narrow invariance (token t of a K-token step at pos == a 1-token step at
 // pos + t, bit for bit).  Built and run by bench/attn_lab.py.
 //   lab [L=4096,16384,32000] [K=1,2,4,8] [variants=...] [reps=5] [wide=512,2048,8192]
+// A variant with TR_KV8=1 runs on an 8-bit cache (random int8 + FP16 scales per 32 dims, in the same buffers); its GB/s and '% of read'
+// count the bytes it actually reads (272 per position and kv head instead of 512).
 #include "engine.cu"
 #include <cinttypes>
 
@@ -16,6 +18,31 @@ __global__ void lab_fill_h(half* p, size_t n, u32 seed, float sc) {
         u32 x = (u32) ((i * 0x9E3779B97F4A7C15ull) >> 32) ^ seed; x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
         p[i] = __float2half(((int) (x % 2001) - 1000) / 1000.0f * sc);
     }
+}
+
+// 8-bit cache of one of K, V (layout at attn_prep_kernel): random int8 in [-127, 127], scales sc / 127 * (0.5 .. 1.5)
+__global__ void lab_fill_q8(half* p, int ctx, u32 seed, float sc) {
+    signed char* q = (signed char*) p; half* s = (half*) (q + (size_t) 4 * ctx * 256);
+    const size_t n = (size_t) 4 * ctx * 256;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n + n / 32; i += (size_t) gridDim.x * blockDim.x) {
+        u32 x = (u32) ((i * 0x9E3779B97F4A7C15ull) >> 32) ^ seed; x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
+        if (i < n) q[i] = (signed char) ((int) (x % 255) - 127);
+        else s[i - n] = __float2half(sc / 127.0f * (0.5f + (x % 1001) / 1000.0f));
+    }
+}
+static void lab_fill(Engine* e, half* k, half* v, int ctx, int i) {
+    if (e->kv8) { lab_fill_q8<<<1024, 256, 0, e->st>>>(k, ctx, 11u + i, 1.5f); lab_fill_q8<<<1024, 256, 0, e->st>>>(v, ctx, 777u + i, 1.0f); }
+    else { const size_t n = (size_t) 4 * ctx * 256; lab_fill_h<<<1024, 256, 0, e->st>>>(k, n, 11u + i, 1.5f); lab_fill_h<<<1024, 256, 0, e->st>>>(v, n, 777u + i, 1.0f); }
+}
+// one of K, V of a layer as floats [4][ctx][256] (dequantised for the 8-bit cache)
+static std::vector<float> lab_host(Engine* e, const half* d, int ctx) {
+    const size_t n = (size_t) 4 * ctx * 256; std::vector<float> f(n);
+    if (e->kv8) {
+        std::vector<unsigned char> b(n + n / 16); CK(cudaMemcpy(b.data(), d, b.size(), cudaMemcpyDeviceToHost));
+        const signed char* q = (const signed char*) b.data(); const half* s = (const half*) (b.data() + n);
+        for (size_t i = 0; i < n; ++i) f[i] = __half2float(__float2half((float) q[i] * __half2float(s[i / 32])));
+    } else { std::vector<half> h(n); CK(cudaMemcpy(h.data(), d, n * 2, cudaMemcpyDeviceToHost)); for (size_t i = 0; i < n; ++i) f[i] = __half2float(h[i]); }
+    return f;
 }
 
 // variant: environment-like settings applied to the engine before attn_setup()
@@ -108,6 +135,9 @@ int main(int argc, char** argv) {
         printf("\n== L=%d (ctx %d, %d layer copies): %.1f MB per layer; 8 read kernels %.1f us = %.0f GB/s (%.0f%% of ceiling)\n", L, ctx, NL, lbytes / 1e6, rd_us, lbytes / rd_us / 1e3, 100 * lbytes / rd_us / 1e3 / ceil_gbs);
         for (auto& v : vars) {
             set_env(v.env); e->ctx = ctx; e->attn_setup(); clear_env(v.env); ensure_ybuf();
+            for (int i = 0; i < NL; ++i) lab_fill(e, kc[i], vc[i], ctx, i);
+            CK(cudaStreamSynchronize(e->st));
+            const double vbytes = e->kv8 ? (double) L * 4 * 2 * 272 : lbytes, rd_eq = rd_us * vbytes / lbytes;   // bytes read; a read of them at the F16 read's rate
             for (int K : Kv) {
                 const int pos = L - K;
                 CK(cudaMemcpy(e->d_pos, &pos, 4, cudaMemcpyHostToDevice));
@@ -126,8 +156,8 @@ int main(int argc, char** argv) {
                     CK(cudaEventRecord(e1, e->st)); CK(cudaEventSynchronize(e1)); float ms; CK(cudaEventElapsedTime(&ms, e0, e1)); if (r) t2.push_back(ms * 1e3f / N);
                 }
                 std::sort(t2.begin(), t2.end()); const double us2 = t2[t2.size() / 2];
-                printf("  %-10s K=%d  split+combine %8.1f us = %5.0f GB/s (%3.0f%% of read)   split alone %8.1f us (%3.0f%%)   [%s]\n", v.name.c_str(), K, us, lbytes / us / 1e3,
-                       100 * rd_us / us, us2, 100 * rd_us / us2, e->attn_desc().c_str());
+                printf("  %-10s K=%d  split+combine %8.1f us = %5.0f GB/s (%3.0f%% of read)   split alone %8.1f us (%3.0f%%)   [%s]\n", v.name.c_str(), K, us, vbytes / us / 1e3,
+                       100 * rd_eq / us, us2, 100 * rd_eq / us2, e->attn_desc().c_str());
             }
             if (check) {
                 // accuracy vs CPU (heads of kv head 0 and 3, last position of a K-token step) and narrow invariance vs K = 1
@@ -152,18 +182,17 @@ int main(int argc, char** argv) {
                 };
                 std::vector<float> q8((size_t) 8 * D_INNER); CK(cudaMemcpy(q8.data(), Q, q8.size() * 4, cudaMemcpyDeviceToHost));
                 std::vector<float> g8((size_t) 8 * D_INNER); CK(cudaMemcpy(g8.data(), G, g8.size() * 4, cudaMemcpyDeviceToHost));
-                std::vector<half> kh((size_t) 4 * ctx * 256), vh((size_t) 4 * ctx * 256);
-                CK(cudaMemcpy(kh.data(), kc[0], kh.size() * 2, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(vh.data(), vc[0], vh.size() * 2, cudaMemcpyDeviceToHost));
+                const std::vector<float> kh = lab_host(e, kc[0], ctx), vh = lab_host(e, vc[0], ctx);
                 std::vector<float> o8; run(8, pos0, o8);
                 double worst = 0, scale = 0;
                 for (int h : { 0, 5, 18, 23 }) for (int k : { 0, 7 }) {
                     const float* qv = &q8[((size_t) k * 24 + h) * 256];
-                    const half* kb = &kh[(size_t) (h / 6) * ctx * 256]; const half* vb = &vh[(size_t) (h / 6) * ctx * 256];
+                    const float* kb = &kh[(size_t) (h / 6) * ctx * 256]; const float* vb = &vh[(size_t) (h / 6) * ctx * 256];
                     const int n = pos0 + k + 1; std::vector<double> sc(n); double m = -1e300, su = 0;
-                    for (int t = 0; t < n; ++t) { double d = 0; for (int i = 0; i < 256; ++i) d += (double) qv[i] * __half2float(kb[(size_t) t * 256 + i]); sc[t] = d / 16.0; m = std::max(m, sc[t]); }
+                    for (int t = 0; t < n; ++t) { double d = 0; for (int i = 0; i < 256; ++i) d += (double) qv[i] * kb[(size_t) t * 256 + i]; sc[t] = d / 16.0; m = std::max(m, sc[t]); }
                     for (int t = 0; t < n; ++t) { sc[t] = std::exp(sc[t] - m); su += sc[t]; }
                     std::vector<double> ref(256, 0.0);
-                    for (int t = 0; t < n; ++t) for (int i = 0; i < 256; ++i) ref[i] += sc[t] / su * __half2float(vb[(size_t) t * 256 + i]);
+                    for (int t = 0; t < n; ++t) for (int i = 0; i < 256; ++i) ref[i] += sc[t] / su * vb[(size_t) t * 256 + i];
                     for (int i = 0; i < 256; ++i) { ref[i] *= g8[(size_t) k * D_INNER + h * 256 + i]; scale = std::max(scale, std::fabs(ref[i]));
                         worst = std::max(worst, std::fabs(ref[i] - o8[(size_t) k * D_INNER + h * 256 + i])); }
                 }
@@ -198,6 +227,8 @@ int main(int argc, char** argv) {
         printf("\n== wide: prefill of %d tokens in steps of %d (%d layer copies)\n", N, KMAX, NL);
         for (auto& v : vars) {
             set_env(v.env); e->ctx = ctx; e->attn_setup(); clear_env(v.env); ensure_ybuf();
+            for (int i = 0; i < NL; ++i) lab_fill(e, kc[i], vc[i], ctx, i);
+            CK(cudaStreamSynchronize(e->st));
             std::vector<double> per;                 // per step position, us
             double tot = 0;
             for (int pos = 0; pos < N; pos += KMAX) {
@@ -217,18 +248,17 @@ int main(int argc, char** argv) {
                 std::vector<float> o((size_t) KWd * D_INNER); CK(cudaMemcpy(o.data(), O, o.size() * 4, cudaMemcpyDeviceToHost));
                 std::vector<float> q((size_t) KWd * D_INNER), g((size_t) KWd * D_INNER);
                 CK(cudaMemcpy(q.data(), Q, q.size() * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(g.data(), G, g.size() * 4, cudaMemcpyDeviceToHost));
-                std::vector<half> kh(kvh), vh(kvh);
-                CK(cudaMemcpy(kh.data(), kc[NL - 1], kvb, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(vh.data(), vc[NL - 1], kvb, cudaMemcpyDeviceToHost));
+                const std::vector<float> kh = lab_host(e, kc[NL - 1], ctx), vh = lab_host(e, vc[NL - 1], ctx);
                 double worst = 0, scale = 0; unsigned long long hs = 1469598103934665603ull;
                 for (size_t i = 0; i < o.size(); ++i) { u32 b; memcpy(&b, &o[i], 4); hs = (hs ^ b) * 1099511628211ull; }
                 for (int h : { 0, 7, 23 }) for (int k : { 0, 37, KWd / 2, KWd - 1 }) {
                     const float* qv = &q[((size_t) k * 24 + h) * 256];
-                    const half* kb = &kh[(size_t) (h / 6) * ctx * 256]; const half* vb = &vh[(size_t) (h / 6) * ctx * 256];
+                    const float* kb = &kh[(size_t) (h / 6) * ctx * 256]; const float* vb = &vh[(size_t) (h / 6) * ctx * 256];
                     const int n = pos + k + 1; std::vector<double> sc(n); double m = -1e300, su = 0;
-                    for (int tt = 0; tt < n; ++tt) { double d = 0; for (int i = 0; i < 256; ++i) d += (double) qv[i] * __half2float(kb[(size_t) tt * 256 + i]); sc[tt] = d / 16.0; m = std::max(m, sc[tt]); }
+                    for (int tt = 0; tt < n; ++tt) { double d = 0; for (int i = 0; i < 256; ++i) d += (double) qv[i] * kb[(size_t) tt * 256 + i]; sc[tt] = d / 16.0; m = std::max(m, sc[tt]); }
                     for (int tt = 0; tt < n; ++tt) { sc[tt] = std::exp(sc[tt] - m); su += sc[tt]; }
                     std::vector<double> ref(256, 0.0);
-                    for (int tt = 0; tt < n; ++tt) for (int i = 0; i < 256; ++i) ref[i] += sc[tt] / su * __half2float(vb[(size_t) tt * 256 + i]);
+                    for (int tt = 0; tt < n; ++tt) for (int i = 0; i < 256; ++i) ref[i] += sc[tt] / su * vb[(size_t) tt * 256 + i];
                     for (int i = 0; i < 256; ++i) { ref[i] *= g[(size_t) k * D_INNER + h * 256 + i]; scale = std::max(scale, std::fabs(ref[i]));
                         worst = std::max(worst, std::fabs(ref[i] - o[(size_t) k * D_INNER + h * 256 + i])); }
                 }
