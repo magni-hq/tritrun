@@ -3328,9 +3328,13 @@ struct Engine {
     unsigned char* tok_rows = nullptr; unsigned char* tok_ring = nullptr; unsigned ring_n = 0; int* d_pos = nullptr;
     // upload the PTQ1_0 rows of K tokens (and, if pos >= 0, the step position to d_pos); the pinned ring has 8 slots and is drained
     // by a sync every 4 uses
+    void tok_alloc() {                               // token rows and the step position on the device, their pinned upload ring
+        const size_t rows = (size_t) KMAX * 1120;
+        if (!tok_rows) { CK(cudaMalloc(&tok_rows, rows + 16)); d_pos = (int*) (tok_rows + rows); CK(cudaHostAlloc(&tok_ring, 8 * (rows + 16), cudaHostAllocDefault)); }
+    }
     void embed_upload(const int* toks, int K, int pos) {
         const size_t rb = 1120, rows = (size_t) KMAX * rb, slotb = rows + 16;
-        if (!tok_rows) { CK(cudaMalloc(&tok_rows, rows + 16)); d_pos = (int*) (tok_rows + rows); CK(cudaHostAlloc(&tok_ring, 8 * slotb, cudaHostAllocDefault)); }
+        tok_alloc();
         if ((ring_n & 3) == 0) CK(cudaStreamSynchronize(st));
         unsigned char* h = tok_ring + (size_t) (ring_n++ & 7) * slotb;
         const gguf::Tensor& t = f.get("token_embd.weight");
@@ -3839,7 +3843,7 @@ struct Engine {
     int spec_leaves() const { const char* v = getenv("TR_SPEC_SIB"); return std::max(0, v ? atoi(v) : (cc >= 80 ? 1 : 0)); }
     void prewarm(bool spec, int leaves) {
         if (!use_graphs || g_prof || getenv("TR_NOPREWARM")) return;
-        sync();
+        tok_alloc(); sync();                        // (graphs bake the token rows' address in)
         const int c0 = cur; cap_only = true;
         for (int c = 0; c < 2; ++c) {
             cur = c;
