@@ -2004,10 +2004,11 @@ __device__ __forceinline__ void bar_team(int id) { asm volatile("bar.sync %0, 64
 // a chunk of keys and values into shared memory (swizzled rows): positions lo <= p < hi of pc .. pc + AD_CP - 1, zero from pend.
 // cp.async from sm_80; before, each thread issues all its loads before its stores, so the whole chunk is requested at once.
 // (rp, rs): position rp is read from slot rs (draft-tree leaves: a leaf's own key and value lie after the chain's)
+template <bool TREE = false>
 __device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, const half* Vp, int pc, int pend, int lo, int hi, int tid, int rp = -1, int rs = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     for (int i = tid; i < AD_CP * 32; i += AD_NT) {
-        const int r = i >> 5, q = i & 31, p = pc + r, o = sw_off(r, q), ps = p == rp ? rs : p;
+        const int r = i >> 5, q = i & 31, p = pc + r, o = sw_off(r, q), ps = TREE && p == rp ? rs : p;
         if (p >= lo && p < hi) {
             if (p < pend) { as_copy16(sK + o, Kp + (size_t) ps * 256 + q * 8); as_copy16(sV + o, Vp + (size_t) ps * 256 + q * 8); }
             else { *(uint4*) (sK + o) = make_uint4(0, 0, 0, 0); *(uint4*) (sV + o) = make_uint4(0, 0, 0, 0); }
@@ -2018,7 +2019,7 @@ __device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, cons
     uint4 rk[U], rv[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) {
-        const int i = tid + u * AD_NT, r = i >> 5, q = i & 31, p = pc + r, ps = p == rp ? rs : p;
+        const int i = tid + u * AD_NT, r = i >> 5, q = i & 31, p = pc + r, ps = TREE && p == rp ? rs : p;
         rk[u] = rv[u] = make_uint4(0, 0, 0, 0);
         if (p >= lo && p < hi && p < pend) { rk[u] = __ldg((const uint4*) (Kp + (size_t) ps * 256 + q * 8)); rv[u] = __ldg((const uint4*) (Vp + (size_t) ps * 256 + q * 8)); }
     }
@@ -2029,7 +2030,7 @@ __device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, cons
     }
 #endif
 }
-template <int NTP, int NB>
+template <int NTP, int NB, bool TREE = false>               // TREE: draft-tree steps (leaves from row nc on)
 __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
                                                          float* part, float2* ml, const int* posd, int pos, int pstart, int nc = 1 << 30) {
     constexpr int TT = NTP == 3 ? 4 : NTP, NPP = 8 * NTP;      // tokens per pass, padded pairs
@@ -2049,7 +2050,8 @@ __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const h
     const int pend = min(p0 + SP, Lmax), nch = (pend - p0 + AD_CP - 1) / AD_CP;
     const half* Kp = kc + (size_t) g * ctx * 256;
     const half* Vp = vc + (size_t) g * ctx * 256;
-#define AD_LOADR(c, b, lo, hi) ad_load(sK0 + (b) * AD_CP * 256, sV0 + (b) * AD_CP * 256, Kp, Vp, p0 + (c) * AD_CP, pend, lo, hi, tid, rp, rs);
+#define AD_LOADR(c, b, lo, hi) ad_load<TREE>(sK0 + (b) * AD_CP * 256, sV0 + (b) * AD_CP * 256, Kp, Vp, p0 + (c) * AD_CP, pend, lo, hi, tid, rp, rs);
+    if (!TREE) nc = 1 << 30;
     int rp = -1, rs = 0;
     AD_LOADR(0, 0, 0, pos)                                      // positions before the step's are final: requested before waiting
     if (NB == 2 && nch > 1) AD_LOADR(1, 1, 0, pos)
@@ -3504,7 +3506,9 @@ struct Engine {
             CK(cudaFuncSetAttribute(attn_dec_kernel<1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(1, 1)));
             CK(cudaFuncSetAttribute(attn_dec_kernel<2, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(2, 1)));
             CK(cudaFuncSetAttribute(attn_dec_kernel<3, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(3, 1)));
+            CK(cudaFuncSetAttribute(attn_dec_kernel<3, 1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(3, 1)));
             if (as_nb == 2) {
+                CK(cudaFuncSetAttribute(attn_dec_kernel<3, 2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(3, 2)));
                 CK(cudaFuncSetAttribute(attn_dec_kernel<1, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(1, 2)));
                 CK(cudaFuncSetAttribute(attn_dec_kernel<2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(2, 2)));
                 CK(cudaFuncSetAttribute(attn_dec_kernel<3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, AD_SMEM(3, 2)));
@@ -3538,9 +3542,12 @@ struct Engine {
     void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl, const float* q_ = nullptr, float* part_ = nullptr, float2* ml_ = nullptr, int pstart = 0) {
         if (!q_) { q_ = Q; part_ = ybuf; ml_ = aml; }
         if (as_ver == 2) {
-#define AD_GO(NTP, NB) klaunch(pdl, attn_dec_kernel<NTP, NB>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(NTP, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart, q_ == Q && tns ? K - tns : 1 << 30)
-            if (as_nb == 2) { if (K == 1) AD_GO(1, 2); else if (K == 2) AD_GO(2, 2); else AD_GO(3, 2); }
+#define AD_GO(NTP, NB) klaunch(pdl, attn_dec_kernel<NTP, NB>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(NTP, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart, 1 << 30)
+#define AD_GT(NB) klaunch(pdl, attn_dec_kernel<3, NB, true>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(3, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart, K - tns)
+            if (q_ == Q && tns) { if (as_nb == 2) AD_GT(2); else AD_GT(1); }       // draft-tree step (K >= 3)
+            else if (as_nb == 2) { if (K == 1) AD_GO(1, 2); else if (K == 2) AD_GO(2, 2); else AD_GO(3, 2); }
             else { if (K == 1) AD_GO(1, 1); else if (K == 2) AD_GO(2, 1); else AD_GO(3, 1); }
+#undef AD_GT
 #undef AD_GO
             return;
         }
@@ -3652,7 +3659,7 @@ struct Engine {
             it = graphs.emplace(key, ex).first;
             cap_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count(); ++cap_n;
         }
-        CK(cudaGraphLaunch(it->second, st));
+        if (!cap_only) CK(cudaGraphLaunch(it->second, st));
     }
     void step_body(int K, int pos, int want_logits) {
         // the memsets come first, so that every later kernel of the step follows a kernel (programmatic dependent launch)
@@ -3708,6 +3715,7 @@ struct Engine {
                     it = rgraphs.emplace(key, ex).first;
                     cap_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count(); ++cap_n;
                 }
+                if (cap_only) return;
                 CK(cudaGraphLaunch(it->second, st));
             }
         }
@@ -3820,7 +3828,29 @@ struct Engine {
             it = dgraphs.emplace(D + 16 * S, ex).first;
             cap_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count(); ++cap_n;
         }
-        CK(cudaGraphLaunch(it->second, st));
+        if (!cap_only) CK(cudaGraphLaunch(it->second, st));
+    }
+    // CUDA graphs of the decode steps, rollback replays and draft chains captured at load (TR_NOPREWARM=1: on first use, as before), so
+    // that neither the first tokens of a process nor a draft count or leaf count tried first in a round pay for a capture.  Only
+    // captured here, never launched.  leaves: graphs of tree steps with up to that many leaves too
+    bool cap_only = false;
+    // draft-tree leaves allowed per round (TR_SPEC_SIB): 1 from sm_80; none on sm_75, where steps wide enough for a leaf next to three
+    // drafts switch to the emulated tensor-core kernel and cost more than the leaf gains
+    int spec_leaves() const { const char* v = getenv("TR_SPEC_SIB"); return std::max(0, v ? atoi(v) : (cc >= 80 ? 1 : 0)); }
+    void prewarm(bool spec, int leaves) {
+        if (!use_graphs || g_prof || getenv("TR_NOPREWARM")) return;
+        sync();
+        const int c0 = cur; cap_only = true;
+        for (int c = 0; c < 2; ++c) {
+            cur = c;
+            for (int K = 1; K <= (spec ? 8 : 1); ++K) step(nullptr, K, 0, 2);
+            if (!spec) continue;
+            for (int kept = 1; kept < KREC; ++kept) commit(KREC, kept);
+            for (int ns = 1; ns <= leaves; ++ns)
+                for (int K = 2 * ns + 1; K <= KREC; ++K) if (logit_rows(K) == K) { tns = ns; step(nullptr, K, 0, 2); tns = 0; }
+        }
+        if (spec && nv_draft > 0) for (int D = 1; D < KREC; ++D) for (int S = 0; S <= std::min(D, leaves); ++S) if (1 + D + S <= KREC) draft_chain(D, S);
+        cap_only = false; cur = c0;
     }
     int argmax(const float* l) const { int b = 0; float bv = l[0]; for (int i = 1; i < n_vocab; ++i) if (l[i] > bv) { bv = l[i]; b = i; } return b; }
 };
@@ -3902,7 +3932,11 @@ void tr_prof_dump(int steps) {
     for (auto& kv : g_times) fprintf(stderr, "  %-12s %8.3f ms/step  %6.1f us/call  (%5.1f%%)\n", kv.first.c_str(), kv.second.first / steps * 1e3, kv.second.first / kv.second.second * 1e6, kv.second.first / tot * 100);
     g_times.clear();
 }
-void* tr_load(const char* path, int ctx, int with_mtp) { auto* e = new Engine(); e->load(path, ctx, with_mtp != 0); return e; }
+void* tr_load(const char* path, int ctx, int with_mtp) {
+    auto* e = new Engine(); e->load(path, ctx, with_mtp != 0);
+    e->prewarm(e->mtp.ok, e->mtp.ok ? std::min(3, e->spec_leaves()) : 0);
+    return e;
+}
 int tr_vocab(void* p) { return ((Engine*) p)->n_vocab; }
 long long tr_device_bytes(void* p) { return (long long) ((Engine*) p)->dev_bytes; }
 void tr_embed(void* p, int tok, float* out) { ((Engine*) p)->embed(tok, out); }
@@ -4066,13 +4100,18 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     //   every round, window ~20 rounds, weight n / (n + 8), so a width not chosen lately falls back to the model): which positions fail
     //   depends on the text and on where rounds start, which the per-position rates do not capture (on repetitive text one width can
     //   keep a hard token out of the drafts).
+    // Draft trees: a round may also verify the runner-up drafts of depths 1 .. s as leaves (their rows after the chain's, see tree_row;
+    // exact like every other row).  When the chain fails at depth k <= s and the verified token is the runner-up, the leaf and the token
+    // after it are kept too (the leaf's inputs, key and value move to its depth's row before the rollback replay, tree_gather_kernel).
+    // E(d, s) adds reach_k (1 - alpha_k) gamma_k for k <= s (gamma: decayed leaf successes when the chain fails beside a leaf); T(d, s) is
+    // measured per bucket like T(d), and a (d, s) is chosen only once measured: it is first tried by every other probe.
     // TR_SPEC_NOPLAIN=1: never plain.  TR_SPEC_TRACE=1: one line per round on stderr.
     static const bool adapt = getenv("TR_SPEC_FIXED") == nullptr;
     static const bool plain_ok = getenv("TR_SPEC_NOPLAIN") == nullptr;
     static const bool trace = getenv("TR_SPEC_TRACE") != nullptr;
     // draft trees: the runner-up drafts of depths 1 .. s are verified too (leaves), s chosen with d per round up to TR_SPEC_SIB
     // (TR_SPEC_SIBFIX=s: always s, up to d)
-    static const int sib_n = getenv("TR_SPEC_SIB") ? atoi(getenv("TR_SPEC_SIB")) : 0;
+    const int sib_n = e->spec_leaves();
     static const int sib_fixed = getenv("TR_SPEC_SIBFIX") ? atoi(getenv("TR_SPEC_SIBFIX")) : -1;
     const int sib_max = e->rank_on ? 0 : sib_n; int sib_pick = 0;
     // sm_75 (emulated tensor cores): where small steps use dp4a and wider ones the tensor-core kernel, the cost jumps at the switch and
@@ -4190,7 +4229,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         auto t0 = tnow();
         if (timed) e->sync();
         // draft tree: the runner-ups of draft rows 0 .. ns - 1 verified as leaves (depths 1 .. ns) after the chain's rows
-        int ns = dr > 0 ? std::min(adapt && sib_max > 0 ? sib_pick : sib_n, dr) : 0;
+        int ns = dr > 0 ? std::min(adapt && sib_max > 0 ? sib_pick : 0, dr) : 0;   // TR_SPEC_FIXED: leaves only with TR_SPEC_SIBFIX
         if (sib_fixed >= 0) ns = std::min(sib_fixed, dr);
         while (ns > 0 && (1 + dr + ns > KREC || Engine::logit_rows(1 + dr + ns) != 1 + dr + ns)) --ns;
         e->round_upload(cur_tok, pos, dr);
