@@ -39,12 +39,8 @@ def sample(xs, n):
     return [xs[j] for j in i[:n]]
 
 class Ours:
-    def __init__(self, ctx, mtp, env=None):
-        for k, v in (env or {}).items(): os.environ[k] = v         # read by the engine when it loads
-        lib = "/tmp/l.so"
-        if env:                                                     # a second engine: its own copy of the library (separate globals)
-            lib = "/tmp/l_%d.so" % abs(hash(tuple(sorted(env.items())))); subprocess.run(f"cp /tmp/l.so {lib}", shell=True, check=True)
-        L = self.L = ctypes.CDLL(lib)
+    def __init__(self, ctx, mtp):
+        L = self.L = ctypes.CDLL("/tmp/l.so")
         L.tr_load.restype = ctypes.c_void_p; L.tr_load.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
         L.tr_eval.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
         L.tr_reset.argtypes = [ctypes.c_void_p]
@@ -52,7 +48,6 @@ class Ours:
         L.tr_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int,
                                   ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double)]
         self.e = L.tr_load(W.encode(), ctx, mtp); self.buf = (ctypes.c_float * (V * 4))()
-        for k in (env or {}): os.environ.pop(k, None)
     def reset(self): self.L.tr_reset(self.e)
     def eval(self, toks, pos, want):
         """logits of the last token (steps wider than 4) or of every token"""
@@ -191,6 +186,28 @@ def lmkv(chunks=8, n_ctx=4096):
         m = re.findall(r"Same top p:\s*([\d.]+)", out)
         if m: f["top1_agree"] = float(m[-1]) / 100
         fork[name] = f
+    # each arm in a process of its own (two engines in one process disagree on 128-token wide steps; one engine per process as in use)
+    import multiprocessing as mp
+    arms = {}
+    for name, kv in (("ours_f16", "0"), ("ours_kv8", "1")):
+        with mp.get_context("spawn").Pool(1) as pool: arms[name] = pool.apply(_lmkv_arm, (kv, n_ctx, chunks))
+        print(f"[{g}] {name}: ppl {math.exp(arms[name]['exact'].mean()):.4f} kl_mean {arms[name]['kl'].mean():.6f}", flush=True)
+    per = n_ctx - 1 - n_ctx // 2
+    res = {"gpu": g, "n_ctx": n_ctx, "chunks": chunks, "tokens": chunks * per, "fork": fork, "ppl_exact": {k: math.exp(v["exact"].mean()) for k, v in arms.items()},
+           "ppl_clamped": {"fork": math.exp(arms["ours_f16"]["nll_fork"].mean()), **{k: math.exp(v["nll"].mean()) for k, v in arms.items()}}}
+    for k, v in arms.items():
+        d = (v["nll"] - v["nll_fork"]).mean(axis=1)
+        res[k] = {"kl_mean": float(v["kl"].mean()), "kl_median": float(np.median(v["kl"])), "kl_p99": float(np.percentile(v["kl"], 99)), "kl_max": float(v["kl"].max()),
+                  "top1_agree": float(v["top"].mean()), "nll_diff_vs_fork": float(d.mean()), "nll_diff_se": float(d.std(ddof=1) / math.sqrt(chunks))}
+    d = (arms["ours_kv8"]["nll"] - arms["ours_f16"]["nll"]).mean(axis=1)
+    res["kv8_vs_f16"] = {"nll_diff": float(d.mean()), "nll_diff_se": float(d.std(ddof=1) / math.sqrt(chunks)), "top1_agree": float((arms["ours_kv8"]["am"] == arms["ours_f16"]["am"]).mean())}
+    print("LMKV", json.dumps(res), flush=True)
+    return res
+
+def _lmkv_arm(kv8, n_ctx, chunks):
+    """one engine (TR_KV8 = kv8) over the chunks of /tmp/kb.bin: per-token nll (clamped as the fork's file), exact nll, KL and top-1 vs the fork"""
+    import numpy as np
+    os.environ["TR_KV8"] = kv8
     first, per = n_ctx // 2, n_ctx - 1 - n_ctx // 2
     nv = 2 * ((V + 1) // 2) + 4
     raw = np.memmap("/tmp/kb.bin", dtype=np.uint8, mode="r")
@@ -209,39 +226,19 @@ def lmkv(chunks=8, n_ctx=4096):
         return np.maximum(l, m - 16.0) - z, float(z)
     def kl(a, b):
         p = np.exp(a.astype(np.float64)); return float((p * (a - b).astype(np.float64) - p + np.exp(b.astype(np.float64))).sum())
-    arms = {"ours_f16": Ours(n_ctx + 64, 0), "ours_kv8": Ours(n_ctx + 64, 0, {"TR_KV8": "1"})}
-    nll = {k: np.zeros((chunks, per)) for k in ("fork", *arms)}
-    exact = {k: np.zeros((chunks, per)) for k in arms}
-    kls = {k: np.zeros((chunks, per)) for k in (*arms, "kv8_vs_f16")}
-    top = {k: np.zeros((chunks, per)) for k in (*arms, "kv8_vs_f16")}
+    e = Ours(n_ctx + 64, 0)
+    out = {k: np.zeros((chunks, per)) for k in ("nll", "nll_fork", "exact", "kl", "top", "am")}
     for c in range(chunks):
-        t = toks[c].tolist(); lg = {}
-        for k, e in arms.items():
-            e.reset(); out = []
-            for p in range(0, first, 128): e.eval(t[p:p + min(128, first - p)], p, False)
-            for p in range(first, n_ctx, 4): out.append(e.eval(t[p:p + 4], p, True).copy())
-            lg[k] = np.concatenate(out)
+        t = toks[c].tolist(); e.reset(); lg = []
+        for p in range(0, first, 128): e.eval(t[p:p + min(128, first - p)], p, False)
+        for p in range(first, n_ctx, 4): lg.append(e.eval(t[p:p + 4], p, True).copy())
+        lg = np.concatenate(lg)
         for i in range(per):
-            row = c * per + i; y = t[first + i + 1]; f = base_row(row); nll["fork"][c, i] = -f[y]
-            cl = {}
-            for k in arms:
-                o, z = clamp(lg[k][i]); cl[k] = o
-                nll[k][c, i] = -float(o[y]); exact[k][c, i] = z - float(lg[k][i][y])
-                kls[k][c, i] = kl(f, o); top[k][c, i] = int(o.argmax()) == int(f.argmax())
-            kls["kv8_vs_f16"][c, i] = kl(cl["ours_f16"], cl["ours_kv8"]); top["kv8_vs_f16"][c, i] = int(cl["ours_f16"].argmax()) == int(cl["ours_kv8"].argmax())
-        print(f"[{g}] chunk {c + 1}: ppl so far", {k: round(math.exp(v[:c + 1].mean()), 4) for k, v in nll.items()},
-              "kl so far", {k: round(float(v[:c + 1].mean()), 6) for k, v in kls.items()}, flush=True)
-    res = {"gpu": g, "n_ctx": n_ctx, "chunks": chunks, "tokens": chunks * per, "fork": fork, "ppl_exact": {k: math.exp(v.mean()) for k, v in exact.items()},
-           "ppl_clamped": {k: math.exp(v.mean()) for k, v in nll.items()}}
-    for k in (*arms, "kv8_vs_f16"):
-        r = {"kl_mean": float(kls[k].mean()), "kl_median": float(np.median(kls[k])), "kl_p99": float(np.percentile(kls[k], 99)), "kl_max": float(kls[k].max()), "top1_agree": float(top[k].mean())}
-        if k in arms:
-            d = (nll[k] - nll["fork"]).mean(axis=1); r["nll_diff_vs_fork"] = float(d.mean()); r["nll_diff_se"] = float(d.std(ddof=1) / math.sqrt(chunks))
-        else:
-            d = (nll["ours_kv8"] - nll["ours_f16"]).mean(axis=1); r["nll_diff"] = float(d.mean()); r["nll_diff_se"] = float(d.std(ddof=1) / math.sqrt(chunks))
-        res[k] = r
-    print("LMKV", json.dumps(res), flush=True)
-    return res
+            row = c * per + i; y = t[first + i + 1]; f = base_row(row)
+            o, z = clamp(lg[i])
+            out["nll_fork"][c, i] = -f[y]; out["nll"][c, i] = -float(o[y]); out["exact"][c, i] = z - float(lg[i][y])
+            out["kl"][c, i] = kl(f, o); out["top"][c, i] = int(o.argmax()) == int(f.argmax()); out["am"][c, i] = int(o.argmax())
+    return out
 
 # ------------------------------------------------------------------------------------------------ multiple choice
 def mmlu(n=1000):

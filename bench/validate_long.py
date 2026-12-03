@@ -99,7 +99,6 @@ def run_kv(n_gen=32):
     import numpy as np, requests, glob
     r = subprocess.run(f"nvcc -O3 -std=c++17 -arch={gpu_arch()} --use_fast_math -shared -Xcompiler -fPIC -o /tmp/l.so /src/engine.cu", shell=True, capture_output=True, text=True)
     if r.returncode: print(r.stderr[-2000:]); raise SystemExit("build")
-    subprocess.run("cp /tmp/l.so /tmp/l8.so", shell=True, check=True)
     ls = subprocess.check_output("find /opt/prism -name llama-server -type f | head -1", shell=True, text=True).strip()
     env = {**os.environ, "LD_LIBRARY_PATH": os.path.dirname(ls)}
     text = ""
@@ -127,34 +126,40 @@ def run_kv(n_gen=32):
         for i in range(min(ag + 1, n_gen)):
             m = dict(pr1[i]); d += [abs(m[t] - v) for t, v in pr0[i] if t in m]
         print(f"fork q8_0 KV vs fork F16 KV, prompt {key[0]}@{key[1]}: same tokens for {ag}/{n_gen}, mean |dlogprob| {np.mean(d):.4f} max {np.max(d):.3f}", flush=True)
-    V = 248320
-    for arm, so, kv in (("ours F16", "/tmp/l.so", None), ("ours KV8", "/tmp/l8.so", "1")):
-        if kv: os.environ["TR_KV8"] = kv
-        lib = ctypes.CDLL(so)
-        lib.tr_load.restype = ctypes.c_void_p; lib.tr_load.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
-        lib.tr_eval.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
-        lib.tr_reset.argtypes = [ctypes.c_void_p]
-        e = lib.tr_load(W.encode(), 16384, 0)
-        os.environ.pop("TR_KV8", None)
-        buf = (ctypes.c_float * (V * 4))()
-        for (n, off) in cases:
-            gen_, probs = refs[(n, off)]; pr = toks[off:off + n]
-            for name, step in (("wide 128-token steps", 128), ("4-token steps", 4)):
-                lib.tr_reset(e); pos = 0
-                while pos < n:
-                    k = min(step, n - pos)
-                    lib.tr_eval(e, (ctypes.c_int * k)(*pr[pos:pos + k]), k, pos, buf if pos + k == n else None)
-                    pos += k
-                arr = np.frombuffer(buf, dtype=np.float32).copy()
-                lg = arr[:V] if k > 4 else arr[(k - 1) * V:k * V]
-                agree = 0; diffs = []
-                for i in range(n_gen):
-                    l = lg - lg.max(); l = l - np.log(np.exp(l).sum())
-                    agree += int(int(lg.argmax()) == gen_[i])
-                    diffs += [abs(float(l[t]) - v) for t, v in probs[i]]
-                    lib.tr_eval(e, (ctypes.c_int * 1)(gen_[i]), 1, pos, buf); pos += 1
-                    lg = np.frombuffer(buf, dtype=np.float32)[:V].copy()
-                print(f"{arm} vs fork F16 KV, prompt {n}@{off}, {name}: argmax agreement {agree}/{n_gen}, mean |dlogprob| {np.mean(diffs):.4f} median {np.median(diffs):.4f} max {np.max(diffs):.3f}", flush=True)
+    import multiprocessing as mp                                # one engine per process (two engines in one process disagree on 128-token wide steps)
+    for arm, kv in (("ours F16", "0"), ("ours KV8", "1")):
+        with mp.get_context("spawn").Pool(1) as pool:
+            for line in pool.apply(_kv_arm, (arm, kv, list(refs.items()), toks, cases, n_gen)): print(line, flush=True)
+
+def _kv_arm(arm, kv, refs, toks, cases, n_gen):
+    import numpy as np
+    os.environ["TR_KV8"] = kv
+    refs = dict(refs); V = 248320; lines = []
+    lib = ctypes.CDLL("/tmp/l.so")
+    lib.tr_load.restype = ctypes.c_void_p; lib.tr_load.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    lib.tr_eval.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float)]
+    lib.tr_reset.argtypes = [ctypes.c_void_p]
+    e = lib.tr_load(W.encode(), 16384, 0)
+    buf = (ctypes.c_float * (V * 4))()
+    for (n, off) in cases:
+        gen_, probs = refs[(n, off)]; pr = toks[off:off + n]
+        for name, step in (("wide 128-token steps", 128), ("4-token steps", 4)):
+            lib.tr_reset(e); pos = 0
+            while pos < n:
+                k = min(step, n - pos)
+                lib.tr_eval(e, (ctypes.c_int * k)(*pr[pos:pos + k]), k, pos, buf if pos + k == n else None)
+                pos += k
+            arr = np.frombuffer(buf, dtype=np.float32).copy()
+            lg = arr[:V] if k > 4 else arr[(k - 1) * V:k * V]
+            agree = 0; diffs = []
+            for i in range(n_gen):
+                l = lg - lg.max(); l = l - np.log(np.exp(l).sum())
+                agree += int(int(lg.argmax()) == gen_[i])
+                diffs += [abs(float(l[t]) - v) for t, v in probs[i]]
+                lib.tr_eval(e, (ctypes.c_int * 1)(gen_[i]), 1, pos, buf); pos += 1
+                lg = np.frombuffer(buf, dtype=np.float32)[:V].copy()
+            lines.append(f"{arm} vs fork F16 KV, prompt {n}@{off}, {name}: argmax agreement {agree}/{n_gen}, mean |dlogprob| {np.mean(diffs):.4f} median {np.median(diffs):.4f} max {np.max(diffs):.3f}")
+    return lines
 
 @app.function(gpu=GPU, volumes={"/w": VOL}, timeout=3600, cpu=8, memory=32768)
 def kv_remote(): run_kv()
