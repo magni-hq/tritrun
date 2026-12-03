@@ -3312,6 +3312,7 @@ struct Engine {
 
     int kmax = KMAX;                                 // widest step (prefill width); below KMAX in the low-VRAM mode
     KvVm kvm;                                        // growable KV caches (see KvVm)
+    const int kv_lead = getenv("TR_KV_LEAD") ? std::max(KMAX, atoi(getenv("TR_KV_LEAD"))) : KMAX;   // positions mapped ahead of a step
     void kv_alloc(half** p, const char* tag) {
         const size_t kvb = kv_bytes(); dev_bytes += kvb;
         if (kvm.on) { *p = kvm.alloc(); return; }
@@ -3956,7 +3957,7 @@ struct Engine {
     const bool use_graphs = getenv("TR_NOGRAPH") == nullptr;
     void step(const int* toks, int K, int pos, int want_logits) {
         if (K > kmax) { fprintf(stderr, "step of %d tokens: wider than this engine's %d (TR_LOWVRAM)\n", K, kmax); abort(); }
-        kv_ensure(pos + K + KMAX);                              // with room for the MTP rows that follow (drafts reach pos + K + 7)
+        kv_ensure(pos + K + kv_lead);                           // with room for the MTP rows that follow (drafts reach pos + K + 7)
         if (toks) embed_upload(toks, K, pos);                   // null: token rows and position are on the device already (GPU drafts)
         if (K > 8 || g_prof || !use_graphs) { step_body(K, pos, want_logits); return; }
         const int key = (K * 2 + cur) * 4 + want_logits + 100 * tns;
@@ -4445,6 +4446,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     static const bool adapt = getenv("TR_SPEC_FIXED") == nullptr;
     static const bool plain_ok = getenv("TR_SPEC_NOPLAIN") == nullptr;
     static const bool trace = getenv("TR_SPEC_TRACE") != nullptr;
+    static const bool spec_cf = !getenv("TR_SPEC_CF") || atoi(getenv("TR_SPEC_CF")) != 0;   // counterfactual credit to narrower widths (below)
     // draft trees: the runner-up drafts of depths 1 .. s are verified too (leaves), s chosen with d per round up to TR_SPEC_SIB
     // (TR_SPEC_SIBFIX=s: always s, up to d)
     const int sib_n = e->spec_leaves();
@@ -4625,6 +4627,13 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         for (int d = 0; d < KREC * KREC; ++d) { e->sp_kk[d] *= 0.95; e->sp_tt[d] *= 0.95; e->sp_nn[d] *= 0.95; }
         for (int d = 0; d < KREC; ++d) { e->sp_s[d] *= 0.97; e->sp_c[d] *= 0.97; e->lf_s[d] *= 0.97; e->lf_c[d] *= 0.97; }
         e->sp_kk[dr + KREC * ns] += kept; e->sp_tt[dr + KREC * ns] += t_round; e->sp_nn[dr + KREC * ns] += 1;
+        // what fewer drafts would have kept is known exactly (a chain of d' < dr drafts keeps min(a_chain, d') + 1 tokens): it is
+        // credited to (d', no leaves) at that width's round time, so the measured rates of narrower widths stay current although they
+        // are not run (on long repetitive text a third draft that is never kept otherwise keeps its share from earlier rounds)
+        if (adapt && spec_cf) for (int d2 = 1; d2 < dr; ++d2) {
+            const double tc = e->sp_n[b][d2] ? e->sp_t[b][d2] : cost(b, d2) / 0.97;
+            if (tc > 0) { e->sp_kk[d2] += std::min(a_chain, d2) + 1; e->sp_tt[d2] += tc; e->sp_nn[d2] += 1; }
+        }
         if (a_chain < ns) { e->lf_c[a_chain] += 1; e->lf_s[a_chain] += leaf >= 0; }
         e->commit(K, kept, leaf, pos);
         rounds++; accepted += a; kept_total += kept;
