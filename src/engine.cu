@@ -1272,9 +1272,18 @@ __global__ void gate_kernel(const float* x, const ssq_t* ssq, const float* nw, c
 // KT >= K: the inputs of all tokens are loaded together (each summed in partition order, as part_sum)
 // zs (optional): the first 48 blocks also sum the z-gate rows of the same matmul (zs[k][QKV + i], 6144 per token), so that the
 // prep of the gated delta net's output reads one partition instead of many with its few blocks
-template <int KT, int GRP>
+// draft trees (TR): the step's last ns rows are leaves, the runner-up drafts of depths 1 .. ns (row K - ns + j is the sibling of chain row
+// j + 1, so its parent is chain row j).  Rows are processed in the order chain 0, leaf 0, chain 1, leaf 1, ...; a leaf is evaluated from
+// the state its chain sibling starts from, with the same arithmetic, and leaves the state as it was (so the state written is the chain's).
+__device__ __forceinline__ int tree_row(int i, int K, int ns, bool& leaf) {
+    leaf = false;
+    if (ns <= 0 || i > 2 * ns) return i - (ns > 0 ? ns : 0);
+    if (i & 1) { leaf = true; return K - ns + (i >> 1); }
+    return i >> 1;
+}
+template <int KT, int GRP, bool TR = false>
 __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv,
-                              const float* raw_in, float* rec_out, int K, float* zs) {
+                              const float* raw_in, float* rec_out, int K, float* zs, int ns) {
     __shared__ float ps[4];
     const int b = blockIdx.x, tid = threadIdx.x, ch = b * 128 + tid;
     pdl_launch();
@@ -1287,24 +1296,27 @@ __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float
         for (int k = 0; k < KT; ++k) vin[k] = k < K ? raw_in[(size_t) k * QKV + ch] : 0.0f;
     } else {
         const float* ys[KT];
+        int rw[KT];                                             // TR: row of the i-th token processed
 #pragma unroll
-        for (int k = 0; k < KT; ++k) ys[k] = yA + (size_t) min(k, K - 1) * parts * yrows + ch;
+        for (int k = 0; k < KT; ++k) { bool lf; rw[k] = TR ? tree_row(min(k, K - 1), K, ns, lf) : min(k, K - 1); ys[k] = yA + (size_t) rw[k] * parts * yrows + ch; }
         if (zs && b < D_INNER / 128) {                          // with the z rows' loads in flight together
             const float* ys2[2 * KT]; float t2[2 * KT];
 #pragma unroll
             for (int k = 0; k < KT; ++k) { ys2[k] = ys[k]; ys2[KT + k] = ys[k] + QKV; }
             part_sum_n<2 * KT, GRP>(ys2, parts, yrows, t2);
 #pragma unroll
-            for (int k = 0; k < KT; ++k) { vin[k] = t2[k]; if (k < K) zs[(size_t) k * (QKV + D_INNER) + QKV + ch] = t2[KT + k]; }
+            for (int k = 0; k < KT; ++k) { vin[k] = t2[k]; if (k < K) zs[(size_t) rw[k] * (QKV + D_INNER) + QKV + ch] = t2[KT + k]; }
         } else part_sum_n<KT, GRP>(ys, parts, yrows, vin);
     }
 #pragma unroll
     for (int k = 0; k < KT; ++k) {
         if (k >= K) break;
+        bool leaf = false;
+        const int row = TR ? tree_row(k, K, ns, leaf) : k;
         const float v = vin[k];
-        if (rec_out) rec_out[(size_t) k * QKV + ch] = v;
+        if (rec_out) rec_out[(size_t) row * QKV + ch] = v;
         float o = silu_f(w0 * c0 + w1 * c1 + w2 * c2 + v * c3);
-        w0 = w1; w1 = w2; w2 = v;
+        if (!leaf) { w0 = w1; w1 = w2; w2 = v; }
         if (b < 32) {
             const float ss = warp_sum(o * o);
             if ((tid & 31) == 0) ps[tid >> 5] = ss;
@@ -1312,16 +1324,16 @@ __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float
             o *= 1.0f / fmaxf(sqrtf(ps[0] + ps[1] + ps[2] + ps[3]), 1e-6f);
             __syncthreads();
         }
-        qkv[(size_t) k * QKV + ch] = o;
+        qkv[(size_t) row * QKV + ch] = o;
     }
     st_out[3 * ch] = w0; st_out[3 * ch + 1] = w1; st_out[3 * ch + 2] = w2;
 }
 
 // gated delta net: 48 v-heads, 128x128 state per head (stored [head][col][row]); tokens are applied sequentially.
 // KT >= K: the inputs of all tokens are loaded before the recurrence starts
-template <int KT>
+template <int KT, bool TR = false>
 __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
-                           const float* S_in, float* S_out, float* out, int K) {
+                           const float* S_in, float* S_out, float* out, int K, int ns) {
     const int h = blockIdx.x, cgrp = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int col = cgrp * 8 + warp;
@@ -1336,14 +1348,17 @@ __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt
     float kr[KT][4], qr[KT][4], vv[KT], gb[KT], ga[KT];
 #pragma unroll
     for (int k = 0; k < KT; ++k) if (k < K) {
-        const float* qk = qkv + (size_t) k * QKV;
+        bool lf; const int row = TR ? tree_row(k, K, ns, lf) : k;
+        const float* qk = qkv + (size_t) row * QKV;
 #pragma unroll
         for (int r = 0; r < 4; ++r) { kr[k][r] = qk[2048 + nk * 128 + r * 32 + lane]; qr[k][r] = qk[nk * 128 + r * 32 + lane]; }
-        vv[k] = qk[4096 + h * 128 + col]; gb[k] = g_raw[k * GATE96 + h]; ga[k] = g_raw[k * GATE96 + 48 + h];
+        vv[k] = qk[4096 + h * 128 + col]; gb[k] = g_raw[row * GATE96 + h]; ga[k] = g_raw[row * GATE96 + 48 + h];
     }
 #pragma unroll
     for (int k = 0; k < KT; ++k) {
         if (k >= K) break;
+        bool leaf = false;
+        const int row = TR ? tree_row(k, K, ns, leaf) : k;
         const float bet = 1.0f / (1.0f + expf(-gb[k]));
         const float gv = expf(sa_h * softplus_f(ga[k] + dtb));
         float kv = 0;
@@ -1351,9 +1366,13 @@ __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt
         kv = warp_sum(kv);
         const float delta = (vv[k] - gv * kv) * bet;
         float acc = 0;
-        for (int r = 0; r < 4; ++r) { s_[r] = gv * s_[r] + kr[k][r] * delta; acc += s_[r] * qr[k][r]; }
+        if (TR) {
+            for (int r = 0; r < 4; ++r) { const float t = gv * s_[r] + kr[k][r] * delta; if (!leaf) s_[r] = t; acc += t * qr[k][r]; }
+        } else {
+            for (int r = 0; r < 4; ++r) { s_[r] = gv * s_[r] + kr[k][r] * delta; acc += s_[r] * qr[k][r]; }
+        }
         acc = warp_sum(acc) * 0.088388347648318447f;        // 1 / sqrt(128)
-        if (lane == 0 && out) out[(size_t) k * D_INNER + h * 128 + col] = acc;
+        if (lane == 0 && out) out[(size_t) row * D_INNER + h * 128 + col] = acc;
     }
     for (int r = 0; r < 4; ++r) Sw[r * 32 + lane] = s_[r];
 }
@@ -1615,7 +1634,7 @@ __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const f
 // ---------------------------------------------------------------------------------------------
 template <int GRP = 1>
 __global__ void attn_prep_kernel(const float* yA, int parts, int yrows, const float* qn, const float* kn,
-                                 float* Q, float* gate, half* kc, half* vc, int ctx, int pos, float theta_base, int hb0, const int* posd = nullptr) {
+                                 float* Q, float* gate, half* kc, half* vc, int ctx, int pos, float theta_base, int hb0, const int* posd = nullptr, int nc = 1 << 30) {
     pdl_launch();
     pdl_wait();
     if (posd) pos = *posd;                                   // graph replay: the position lives in device memory
@@ -1640,7 +1659,7 @@ __global__ void attn_prep_kernel(const float* yA, int parts, int yrows, const fl
         __syncthreads();
         if (tid < 64) {                         // rope on the first 64 dims: pairs (i, i + 32)
             const int i = tid & 31;
-            const float th = (float) (pos + k) * powf(theta_base, -2.0f * i / 64.0f);
+            const float th = (float) (pos + (k < nc ? k : k - nc + 1)) * powf(theta_base, -2.0f * i / 64.0f);   // tree leaves: their depth
             const float c = cosf(th), s = sinf(th);
             const float x0 = sh[i], x1 = sh[i + 32];
             v = tid < 32 ? x0 * c - x1 * s : x0 * s + x1 * c;
@@ -1984,12 +2003,13 @@ __device__ __forceinline__ int sw_off(int r, int q) { return r * 256 + ((q ^ (r 
 __device__ __forceinline__ void bar_team(int id) { asm volatile("bar.sync %0, 64;" :: "r"(id) : "memory"); }
 // a chunk of keys and values into shared memory (swizzled rows): positions lo <= p < hi of pc .. pc + AD_CP - 1, zero from pend.
 // cp.async from sm_80; before, each thread issues all its loads before its stores, so the whole chunk is requested at once.
-__device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, const half* Vp, int pc, int pend, int lo, int hi, int tid) {
+// (rp, rs): position rp is read from slot rs (draft-tree leaves: a leaf's own key and value lie after the chain's)
+__device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, const half* Vp, int pc, int pend, int lo, int hi, int tid, int rp = -1, int rs = 0) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     for (int i = tid; i < AD_CP * 32; i += AD_NT) {
-        const int r = i >> 5, q = i & 31, p = pc + r, o = sw_off(r, q);
+        const int r = i >> 5, q = i & 31, p = pc + r, o = sw_off(r, q), ps = p == rp ? rs : p;
         if (p >= lo && p < hi) {
-            if (p < pend) { as_copy16(sK + o, Kp + (size_t) p * 256 + q * 8); as_copy16(sV + o, Vp + (size_t) p * 256 + q * 8); }
+            if (p < pend) { as_copy16(sK + o, Kp + (size_t) ps * 256 + q * 8); as_copy16(sV + o, Vp + (size_t) ps * 256 + q * 8); }
             else { *(uint4*) (sK + o) = make_uint4(0, 0, 0, 0); *(uint4*) (sV + o) = make_uint4(0, 0, 0, 0); }
         }
     }
@@ -1998,9 +2018,9 @@ __device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, cons
     uint4 rk[U], rv[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) {
-        const int i = tid + u * AD_NT, r = i >> 5, q = i & 31, p = pc + r;
+        const int i = tid + u * AD_NT, r = i >> 5, q = i & 31, p = pc + r, ps = p == rp ? rs : p;
         rk[u] = rv[u] = make_uint4(0, 0, 0, 0);
-        if (p >= lo && p < hi && p < pend) { rk[u] = __ldg((const uint4*) (Kp + (size_t) p * 256 + q * 8)); rv[u] = __ldg((const uint4*) (Vp + (size_t) p * 256 + q * 8)); }
+        if (p >= lo && p < hi && p < pend) { rk[u] = __ldg((const uint4*) (Kp + (size_t) ps * 256 + q * 8)); rv[u] = __ldg((const uint4*) (Vp + (size_t) ps * 256 + q * 8)); }
     }
 #pragma unroll
     for (int u = 0; u < U; ++u) {
@@ -2011,7 +2031,7 @@ __device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, cons
 }
 template <int NTP, int NB>
 __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
-                                                         float* part, float2* ml, const int* posd, int pos, int pstart) {
+                                                         float* part, float2* ml, const int* posd, int pos, int pstart, int nc = 1 << 30) {
     constexpr int TT = NTP == 3 ? 4 : NTP, NPP = 8 * NTP;      // tokens per pass, padded pairs
     extern __shared__ __align__(16) half ad_smem[];
     half* sQ = ad_smem;                                         // [hi, lo][NPP][256]
@@ -2029,12 +2049,15 @@ __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const h
     const int pend = min(p0 + SP, Lmax), nch = (pend - p0 + AD_CP - 1) / AD_CP;
     const half* Kp = kc + (size_t) g * ctx * 256;
     const half* Vp = vc + (size_t) g * ctx * 256;
-#define AD_LOADR(c, b, lo, hi) ad_load(sK0 + (b) * AD_CP * 256, sV0 + (b) * AD_CP * 256, Kp, Vp, p0 + (c) * AD_CP, pend, lo, hi, tid);
+#define AD_LOADR(c, b, lo, hi) ad_load(sK0 + (b) * AD_CP * 256, sV0 + (b) * AD_CP * 256, Kp, Vp, p0 + (c) * AD_CP, pend, lo, hi, tid, rp, rs);
+    int rp = -1, rs = 0;
     AD_LOADR(0, 0, 0, pos)                                      // positions before the step's are final: requested before waiting
     if (NB == 2 && nch > 1) AD_LOADR(1, 1, 0, pos)
     pdl_wait();
-    for (int t0 = 0; t0 < K; t0 += TT) {
-        const int nt = min(TT, K - t0), np = nt * 6;
+    // draft trees: rows from nc on are leaves, one pass each: leaf j = t0 - nc sits at position pos + j + 1, its key and value in slot pos + t0
+    for (int t0 = 0; t0 < K; t0 = t0 < nc ? min(t0 + TT, min(nc, K)) : t0 + 1) {
+        const int nt = t0 < nc ? min(TT, min(nc, K) - t0) : 1, np = nt * 6;
+        if (t0 >= nc) { rp = pos + t0 - nc + 1; rs = pos + t0; }
         __syncthreads();                                        // the previous pass is done with shared memory
         const int lo = t0 ? 0 : pos;
         AD_LOADR(0, 0, lo, 1 << 30)
@@ -2111,7 +2134,7 @@ __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const h
                     const float xs[4] = { x2.x, x2.y, x2.z, x2.w };
 #pragma unroll
                     for (int e = 0; e < 2; ++e) {               // pair j = 8 n + 2 t4 + e; positions pc + gq, pc + gq + 8
-                        const int j = 8 * n + 2 * t4 + e, last = pos + t0 + j / 6;
+                        const int j = 8 * n + 2 * t4 + e, last = t0 < nc ? pos + t0 + j / 6 : rp;
                         float x[2];
 #pragma unroll
                         for (int u = 0; u < 2; ++u) {
@@ -2827,6 +2850,54 @@ __global__ void argmax_parts_kernel(const float* y, int parts, int yrows, int n,
         atomicMax(out, ((ssq_t) ord << 32) | (ssq_t) (u32) (~(u32) bi));
     }
 }
+// draft trees: the runner-up of a draft row (the best id other than the top-1 in key[0]) into key[1]
+__global__ void argmax2_parts_kernel(const float* y, int parts, int yrows, int n, ssq_t* key) {
+    const int ex = (int) (u32) ~(u32) (key[0] & 0xFFFFFFFFu);
+    float bv = -1e38f; int bi = 0x7fffffff;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
+        if (i == ex) continue;
+        float v = 0;
+        for (int p = 0; p < parts; ++p) v += y[(size_t) p * yrows + i];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float v2 = __shfl_xor_sync(0xFFFFFFFFu, bv, o); const int i2 = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+        if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
+    }
+    if ((threadIdx.x & 31) == 0 && bi != 0x7fffffff) {
+        const u32 b = (u32) __float_as_int(bv);
+        const u32 ord = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+        atomicMax(key + 1, ((ssq_t) ord << 32) | (ssq_t) (u32) (~(u32) bi));
+    }
+}
+// draft trees: an accepted leaf (row src) moves to the row of its depth (dst) before the rollback replay: its recorded conv inputs and
+// gates (recurrent layers), its key and value (attention layers, slots pos + src -> pos + dst), its token row and its hidden state
+struct TreeGather { float* rec[64]; float* g[64]; half* kc[64]; half* vc[64]; };
+__global__ void tree_gather_kernel(const TreeGather t, int ctx, int pos, int src, int dst, uint4* tok_rows, float* hlast) {
+    const int l = blockIdx.x, tid = threadIdx.x;
+    if (l < 64 && t.rec[l]) {
+        for (int i = tid; i < QKV; i += blockDim.x) t.rec[l][(size_t) dst * QKV + i] = t.rec[l][(size_t) src * QKV + i];
+        if (tid < GATE96) t.g[l][dst * GATE96 + tid] = t.g[l][src * GATE96 + tid];
+    } else if (l < 64) {
+        for (int i = tid; i < 4 * 256; i += blockDim.x) {
+            const size_t a = ((size_t) (i >> 8) * ctx) * 256 + (i & 255);
+            t.kc[l][a + (size_t) (pos + dst) * 256] = t.kc[l][a + (size_t) (pos + src) * 256];
+            t.vc[l][a + (size_t) (pos + dst) * 256] = t.vc[l][a + (size_t) (pos + src) * 256];
+        }
+    } else if (l == 64) {
+        if (tid < 70) tok_rows[(size_t) dst * 70 + tid] = tok_rows[(size_t) src * 70 + tid];
+    } else {
+        for (int i = tid; i < D_MODEL; i += blockDim.x) hlast[(size_t) dst * D_MODEL + i] = hlast[(size_t) src * D_MODEL + i];
+    }
+}
+// TR_SPEC_RANK (measurement only): the summed draft logits of draft row d, kept for the host to rank the verified token
+__global__ void sum_parts_kernel(const float* y, int parts, int yrows, int n, float* out) {
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
+        float v = 0;
+        for (int p = 0; p < parts; ++p) v += y[(size_t) p * yrows + i];
+        out[i] = v;
+    }
+}
 // draft d: id -> d_tok[d + 1], embedding row (1120 bytes = 70 x 16) -> rows[d + 1]; the key is cleared for the next draft
 // (a cleared key means the pick was done already: profiling repeats launches).  Rows of ids below ndev come from the device table,
 // the rarer ones from the mapped host table (one PCIe read of 1120 bytes)
@@ -2982,10 +3053,14 @@ struct Engine {
     double spec_hist[16] = {0};                      // rounds of the last tr_generate call by accepted drafts
     // adaptive draft length (tr_generate), kept across calls: measured round time by (context bucket, drafts) with sample counts, and
     // decayed acceptance counts (successes, trials) by draft position; host seconds spent capturing CUDA graphs (out of round times)
-    double sp_t[8][KREC] = {}; int sp_n[8][KREC] = {};
+    // (index d + KREC * s: d drafts and s draft-tree leaves)
+    double sp_t[8][KREC * KREC] = {}; int sp_n[8][KREC * KREC] = {};
+    double lf_s[KREC] = {}, lf_c[KREC] = {};                         // leaves: decayed (kept, tried) by depth
     double sp_s[KREC] = {}, sp_c[KREC] = {};
-    double sp_kk[KREC] = {}, sp_tt[KREC] = {}, sp_nn[KREC] = {};     // by drafts: decayed tokens kept, seconds, rounds
+    double sp_kk[KREC * KREC] = {}, sp_tt[KREC * KREC] = {}, sp_nn[KREC * KREC] = {};     // by (drafts, leaves): decayed tokens kept, seconds, rounds
     double cap_sec = 0; int cap_n = 0;
+    // TR_SPEC_RANK=1 (measurement): per draft position, rank of the verified token among the draft logits and its relation to the top-2 margin
+    const bool rank_on = getenv("TR_SPEC_RANK") != nullptr; float* rank_buf = nullptr; double rank_st[KREC][48] = {};
 
     float* dalloc(size_t n) { float* d; CK(cudaMalloc(&d, n * 4)); dev_bytes += n * 4; return d; }
 
@@ -3156,6 +3231,7 @@ struct Engine {
             load_mvm(y.C, { T("ffn_gate.weight"), T("ffn_up.weight") }, 2);
             load_mvm(y.D, { T("ffn_down.weight") }, 3);
         }
+        for (int il = 0; il < 64; ++il) { tg.rec[il] = L[il].rec_conv; tg.g[il] = L[il].g_raw; tg.kc[il] = L[il].kc; tg.vc[il] = L[il].vc; }
         { auto v = to_f32(f.get("output_norm.weight")); out_norm = upload_f32(v.data(), v.size()); dev_bytes += v.size() * 4; }
         load_mvm(out, { &f.get("output.weight") }, -1);
         n_vocab = out.rows;
@@ -3214,6 +3290,7 @@ struct Engine {
         CK(cudaMalloc(&d_tok, 64 * sizeof(int))); CK(cudaMalloc(&am_d, 8 * sizeof(ssq_t))); CK(cudaMemset(am_d, 0, 8 * sizeof(ssq_t)));
         CK(cudaMalloc(&d_mpos, 64 * sizeof(int))); CK(cudaHostAlloc(&h_tok, 128 * sizeof(int), cudaHostAllocDefault));
         CK(cudaMalloc(&h_last, D_MODEL * 4));
+        if (rank_on && nv_draft > 0) CK(Pool::raw((void**) &rank_buf, (size_t) KREC * draft_yrows * 4));
     }
     // ---- MTP drafts driven by the GPU (nv_draft > 0)
     int nv_draft = 0, draft_yrows = 0, draft_parts = 1, draft_ndev = 0;
@@ -3404,10 +3481,12 @@ struct Engine {
     }
     // narrow steps: conv + gated delta net of layer y, reading conv/gdn from copy `cur`, writing copy cur^1
     void conv_gdn(Layer& y, int K, const float* raw_in, float* rec_out, bool pdl) {
-#define CQ_GO(G_) klaunch(pdl, convqk_kernel<KT_, G_>, dim3(80), dim3(128), 0, st, (const float*) ybuf, out_parts(y.A, K), y.A.yrows, (const float*) y.conv_k, (const float*) y.conv[cur], y.conv[cur ^ 1], qkv, raw_in, rec_out, K, raw_in ? nullptr : zsum)
-#define CG_GO(KT) { constexpr int KT_ = KT; GRP_SW(out_grp(y.A, K), CQ_GO) \
-        klaunch(pdl, gdn_kernel<KT>, dim3(48, 16), dim3(256), 0, st, (const float*) qkv, (const float*) y.g_raw, (const float*) y.dt_bias, (const float*) y.ssm_a, (const float*) y.gdn[cur], y.gdn[cur ^ 1], gout, K); }
-        if (K == 1) CG_GO(1) else if (K <= 4) CG_GO(4) else CG_GO(8)
+        const int ns = raw_in ? 0 : tns;                        // draft-tree leaves of this step (none in a replay)
+#define CQ_GO(G_) klaunch(pdl, convqk_kernel<KT_, G_, TR_>, dim3(80), dim3(128), 0, st, (const float*) ybuf, out_parts(y.A, K), y.A.yrows, (const float*) y.conv_k, (const float*) y.conv[cur], y.conv[cur ^ 1], qkv, raw_in, rec_out, K, raw_in ? nullptr : zsum, ns)
+#define CG_GO(KT, TR) { constexpr int KT_ = KT; constexpr bool TR_ = TR; GRP_SW(out_grp(y.A, K), CQ_GO) \
+        klaunch(pdl, gdn_kernel<KT, TR>, dim3(48, 16), dim3(256), 0, st, (const float*) qkv, (const float*) y.g_raw, (const float*) y.dt_bias, (const float*) y.ssm_a, (const float*) y.gdn[cur], y.gdn[cur ^ 1], gout, K, ns); }
+        if (ns > 0) { if (K <= 4) CG_GO(4, true) else CG_GO(8, true) }
+        else if (K == 1) CG_GO(1, false) else if (K <= 4) CG_GO(4, false) else CG_GO(8, false)
 #undef CG_GO
     }
     void gdn_part(int il, int K, const float* raw_in) {          // conv + gated delta net, reading conv/gdn from copy `cur`, writing copy cur^1
@@ -3459,7 +3538,7 @@ struct Engine {
     void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl, const float* q_ = nullptr, float* part_ = nullptr, float2* ml_ = nullptr, int pstart = 0) {
         if (!q_) { q_ = Q; part_ = ybuf; ml_ = aml; }
         if (as_ver == 2) {
-#define AD_GO(NTP, NB) klaunch(pdl, attn_dec_kernel<NTP, NB>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(NTP, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart)
+#define AD_GO(NTP, NB) klaunch(pdl, attn_dec_kernel<NTP, NB>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(NTP, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart, q_ == Q && tns ? K - tns : 1 << 30)
             if (as_nb == 2) { if (K == 1) AD_GO(1, 2); else if (K == 2) AD_GO(2, 2); else AD_GO(3, 2); }
             else { if (K == 1) AD_GO(1, 1); else if (K == 2) AD_GO(2, 1); else AD_GO(3, 1); }
 #undef AD_GO
@@ -3531,7 +3610,7 @@ struct Engine {
             if (K <= 8) P("prep_ssm", prep(2, gout, D_INNER, D_INNER, 1, QKV + D_INNER, signs[1], y.ssm_norm, 0, zsum, K))   // z summed by conv
             else P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
         } else {
-#define AP_GO(G_) klaunch(K <= 8, attn_prep_kernel<G_>, dim3(32, K), dim3(256), 0, st, (const float*) ybuf, out_parts(y.A, K), y.A.yrows, (const float*) y.qnorm, (const float*) y.knorm, Q, gate, y.kc, y.vc, ctx, pos, rope_base, 0, (const int*) d_pos)
+#define AP_GO(G_) klaunch(K <= 8, attn_prep_kernel<G_>, dim3(32, K), dim3(256), 0, st, (const float*) ybuf, out_parts(y.A, K), y.A.yrows, (const float*) y.qnorm, (const float*) y.knorm, Q, gate, y.kc, y.vc, ctx, pos, rope_base, 0, (const int*) d_pos, tns ? K - tns : 1 << 30)
             P("attn_prep", GRP_SW(out_grp(y.A, K), AP_GO));
 #undef AP_GO
             if (K <= 8) {
@@ -3561,7 +3640,7 @@ struct Engine {
     void step(const int* toks, int K, int pos, int want_logits) {
         if (toks) embed_upload(toks, K, pos);                   // null: token rows and position are on the device already (GPU drafts)
         if (K > 8 || g_prof || !use_graphs) { step_body(K, pos, want_logits); return; }
-        const int key = (K * 2 + cur) * 4 + want_logits;
+        const int key = (K * 2 + cur) * 4 + want_logits + 100 * tns;
         auto it = graphs.find(key);
         if (it == graphs.end()) {
             const auto c0 = std::chrono::steady_clock::now();
@@ -3607,7 +3686,14 @@ struct Engine {
     }
     static int argmax_tok(ssq_t key) { return (int) (u32) ~(u32) (key & 0xFFFFFFFFu); }
     // after step(): keep only the first `kept` of K tokens.  Full acceptance = swap; otherwise replay the recorded inputs.
-    void commit(int K, int kept) {
+    // tree steps (tns leaves): K is the chain's rows; leaf: the accepted leaf's row (its depth is kept - 1), -1 for none
+    int tns = 0;                                     // draft-tree leaves of the next step (the last tns rows)
+    TreeGather tg{};
+    void commit(int K, int kept, int leaf = -1, int pos = 0) {
+        if (leaf >= 0) {
+            tree_gather_kernel<<<66, 256, 0, st>>>(tg, ctx, pos, leaf, kept - 1, (uint4*) tok_rows, hlast);
+            K = kept + 1;                                       // replay the kept rows
+        }
         if (kept < K) {
             auto body = [&] { for (int il = 0; il < 64; ++il) if (L[il].recr) gdn_part(il, kept, L[il].rec_conv); };
             if (g_prof || !use_graphs || kept > KREC) body();
@@ -3690,6 +3776,7 @@ struct Engine {
         CK(cudaMemcpyAsync(d_mpos, h_tok + 64, D * sizeof(int), cudaMemcpyHostToDevice, st));
     }
     // draft row d of a round: input token row tok_rows[d], hidden h; output: draft id in d_tok[d + 1], its row in tok_rows[d + 1], h_next
+    int dsib = 0, dleaf0 = 0;                        // draft chain: rows d < dsib also pick their runner-up, into token row dleaf0 + d
     void mtp_draft_row(const float* h, int d) {
         Mtp& m = mtp;
         P("d_embed", (embed_kernel<<<dim3(5, 1), 256, 0, st>>>(tok_rows + (size_t) d * 1120, signs[0], m.b_e)));
@@ -3709,22 +3796,28 @@ struct Engine {
         P("d_prep", prep(0, m.y2, D_MODEL, D_MODEL, 0, 0, signs[0], m.head_norm, 0, nullptr, 1));
         P("d_head", launch_mvm(out.w, m.y_logits, 1, 40, draft_parts, draft_yrows, m.slots + 4));
         P("d_argmax", (argmax_parts_kernel<<<std::min(64, draft_yrows / 256), 256, 0, st>>>(m.y_logits, draft_parts, draft_yrows, nv_draft, am_d)));
+        if (d < dsib) argmax2_parts_kernel<<<std::min(64, draft_yrows / 256), 256, 0, st>>>(m.y_logits, draft_parts, draft_yrows, nv_draft, am_d);
+        if (rank_on) sum_parts_kernel<<<64, 256, 0, st>>>(m.y_logits, draft_parts, draft_yrows, nv_draft, rank_buf + (size_t) d * draft_yrows);
         P("d_pick", (draft_pick_kernel<<<1, 96, 0, st>>>(am_d, (const uint4*) tok_table, (const uint4*) tok_htable_d, draft_ndev, (uint4*) tok_rows, d_tok, d, nv_draft)));
+        if (d < dsib) draft_pick_kernel<<<1, 96, 0, st>>>(am_d + 1, (const uint4*) tok_table, (const uint4*) tok_htable_d, draft_ndev, (uint4*) tok_rows, d_tok, dleaf0 + d - 1, nv_draft);
     }
-    // D draft rows from (tok_rows[0], h_last); the draft ids end in h_tok[0 .. D - 1] (after a sync).  One CUDA graph per D.
-    void draft_chain(int D) {
+    // D draft rows from (tok_rows[0], h_last); the draft ids end in h_tok[0 .. D - 1] (after a sync).  One CUDA graph per (D, S).
+    // S: the runner-ups of the first S rows too (draft-tree leaves of depths 1 .. S), token rows and ids at 1 + D .. D + S
+    void draft_chain(int D, int S = 0) {
         auto body = [&] {
+            dsib = S; dleaf0 = 1 + D;
             for (int d = 0; d < D; ++d) mtp_draft_row(d == 0 ? h_last : mtp.h_next, d);
-            CK(cudaMemcpyAsync(h_tok, d_tok + 1, D * sizeof(int), cudaMemcpyDeviceToHost, st));
+            dsib = 0;
+            CK(cudaMemcpyAsync(h_tok, d_tok + 1, (D + S) * sizeof(int), cudaMemcpyDeviceToHost, st));
         };
         if (g_prof || !use_graphs) { body(); return; }
-        auto it = dgraphs.find(D);
+        auto it = dgraphs.find(D + 16 * S);
         if (it == dgraphs.end()) {
             const auto c0 = std::chrono::steady_clock::now();
             cudaGraph_t g; cudaGraphExec_t ex;
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal)); body(); CK(cudaStreamEndCapture(st, &g));
             CK(cudaGraphInstantiate(&ex, g, 0)); CK(cudaGraphDestroy(g));
-            it = dgraphs.emplace(D, ex).first;
+            it = dgraphs.emplace(D + 16 * S, ex).first;
             cap_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - c0).count(); ++cap_n;
         }
         CK(cudaGraphLaunch(it->second, st));
@@ -3821,6 +3914,19 @@ int tr_eval_all(void* p, const int* toks, int K, int pos, float* logits) {
     return rows;
 }
 // compares the wide kernels with the decode kernels on identical random inputs; returns the largest relative error
+// draft trees (tests): a step of K rows whose last ns are leaves (row K - ns + j: depth j + 1), every row's logits returned; then kept rows
+// are committed, the leaf row `leaf` (or -1) as the last of them
+int tr_eval_tree(void* p, const int* toks, int K, int ns, int pos, float* logits, int kept, int leaf) {
+    Engine* e = (Engine*) p;
+    const int rows = Engine::logit_rows(K);
+    if (rows != K || ns < 0 || ns > K - 2) return -1;
+    e->tns = ns; e->step(toks, K, pos, 3); e->tns = 0;
+    e->sync();
+    memcpy(logits, e->logits_host, (size_t) rows * e->n_vocab * 4);
+    e->commit(K - ns, kept, leaf, pos);
+    e->sync();
+    return rows;
+}
 double tr_test_tile(void* p, int il, int K, int which) {
     Engine* e = (Engine*) p; Layer& y = e->L[il]; Mvm& m = which == 0 ? y.A : (which == 1 ? y.B : (which == 2 ? y.C : y.D));
     const int n = m.cols;
@@ -3889,6 +3995,7 @@ double tr_test_attn(void* p, int il, int L, int K) {
     return worst;
 }
 void tr_reset(void* p) { ((Engine*) p)->reset_state(); }
+void tr_rank_stats(void* p, double* out) { memcpy(out, ((Engine*) p)->rank_st, sizeof(((Engine*) p)->rank_st)); }
 void tr_spec_hist(void* p, double* out) { memcpy(out, ((Engine*) p)->spec_hist, sizeof(((Engine*) p)->spec_hist)); }
 
 // greedy generation.  prompt: n tokens; D drafts per round (0 = plain).  Returns number of generated tokens; stats: [rounds, accepted drafts, mtp calls]
@@ -3950,12 +4057,18 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     static const bool adapt = getenv("TR_SPEC_FIXED") == nullptr;
     static const bool plain_ok = getenv("TR_SPEC_NOPLAIN") == nullptr;
     static const bool trace = getenv("TR_SPEC_TRACE") != nullptr;
+    // draft trees: the runner-up drafts of depths 1 .. s are verified too (leaves), s chosen with d per round up to TR_SPEC_SIB
+    // (TR_SPEC_SIBFIX=s: always s, up to d)
+    static const int sib_n = getenv("TR_SPEC_SIB") ? atoi(getenv("TR_SPEC_SIB")) : 0;
+    static const int sib_fixed = getenv("TR_SPEC_SIBFIX") ? atoi(getenv("TR_SPEC_SIBFIX")) : -1;
+    const int sib_max = e->rank_on ? 0 : sib_n; int sib_pick = 0;
     // sm_75 (emulated tensor cores): where small steps use dp4a and wider ones the tensor-core kernel, the cost jumps at the switch and
     // wider steps do not pay; adaptive drafting stays below the switch
     if (adapt && e->cc < 80 && g_mma_min > 2 && D > g_mma_min - 2) D = g_mma_min - 2;
     for (int k = 0; k < KREC; ++k) {                            // earlier calls (other text) count less
-        e->sp_s[k] *= 0.25; e->sp_c[k] *= 0.25; e->sp_kk[k] *= 0.25; e->sp_tt[k] *= 0.25; e->sp_nn[k] *= 0.25;
+        e->sp_s[k] *= 0.25; e->sp_c[k] *= 0.25; e->lf_s[k] *= 0.25; e->lf_c[k] *= 0.25;
     }
+    for (int k = 0; k < KREC * KREC; ++k) { e->sp_kk[k] *= 0.25; e->sp_tt[k] *= 0.25; e->sp_nn[k] *= 0.25; }
     auto bucket = [](int p) { int b = 0; while (b < 7 && (1024 << b) <= p) ++b; return b; };
     // T(d) in bucket b; < 0 when nothing is measured there
     auto cost = [&](int b, int d) -> double {
@@ -4001,42 +4114,68 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
             else {
                 rates();
                 const double cap = e->cap_n ? e->cap_sec / e->cap_n : 0;
-                auto missing = [&](int d) {                     // graphs a round of d drafts would capture: its step (both state copies), its drafts
+                auto missing = [&](int d, int s) {              // graphs a round of d drafts and s leaves would capture: its step (both state copies), its drafts
                     if (!e->use_graphs || g_prof) return 0;
-                    int m = 0; for (int c = 0; c < 2; ++c) m += !e->graphs.count(((1 + d) * 2 + c) * 4 + 2);
-                    return m + (d > 0 && !e->dgraphs.count(d));
+                    int m = 0; for (int c = 0; c < 2; ++c) m += !e->graphs.count(((1 + d + s) * 2 + c) * 4 + 2 + 100 * s);
+                    return m + (d > 0 && !e->dgraphs.count(d + 16 * s));
                 };
-                auto rate = [&](int d, double ex) {         // the model's rate, moved toward the rate measured with d drafts
-                    const double c = cost(b, d), r = ex / (c + missing(d) * cap * ex / std::max(1, max_new - out_n)), n = e->sp_nn[d];
-                    return n > 0 ? (n * e->sp_kk[d] / e->sp_tt[d] + 8 * r) / (n + 8) : r;
+                // T(d, s): measured, else T(d) plus s leaf rows, a leaf row taken as 30% of a draft's slope (a draft row costs more than a
+                // verified row; 3% optimistic, as cost())
+                auto cost2 = [&](int d, int s) -> double {
+                    const int i = d + KREC * s;
+                    if (s == 0) return cost(b, d);
+                    if (e->sp_n[b][i]) return e->sp_t[b][i];
+                    const double c0 = cost(b, d), c1 = d + 1 <= D ? cost(b, d + 1) : 2 * c0 - cost(b, d - 1);
+                    return 0.97 * (c0 + s * 0.3 * std::max(0.0, c1 - c0));
                 };
-                double best = 0, ex = 1, pr = 1, ex_at[KREC + 1] = { 1 };
-                if (plain_ok) { best = rate(0, 1); dr = 0; }
+                auto rate = [&](int d, int s, double ex) {  // the model's rate, moved toward the rate measured with (d, s)
+                    const int i = d + KREC * s;
+                    const double c = cost2(d, s), r = ex / (c + missing(d, s) * cap * ex / std::max(1, max_new - out_n)), n = e->sp_nn[i];
+                    return n > 0 ? (n * e->sp_kk[i] / e->sp_tt[i] + 8 * r) / (n + 8) : r;
+                };
+                // leaves: gamma_k, the chance that the runner-up of depth k is the verified token when the draft is not (prior 0.4, pooled)
+                double gam[KREC + 1];
+                { double ls = 0, lc = 0; for (int k = 0; k < KREC; ++k) { ls += e->lf_s[k]; lc += e->lf_c[k]; }
+                  const double pool = (ls + 4 * 0.4) / (lc + 4);
+                  for (int k = 1; k <= KREC; ++k) gam[k] = (e->lf_s[k - 1] + 4 * pool) / (e->lf_c[k - 1] + 4); }
+                double best = 0, ex = 1, pr = 1, ex_at[KREC + 1] = { 1 }, reach[KREC + 1] = { 1 };
+                int best_s[KREC + 1] = {};
+                if (plain_ok) { best = rate(0, 0, 1); dr = 0; }
                 for (int d = 1; d <= D; ++d) {
-                    pr *= alpha[d]; ex += pr; ex_at[d] = ex;
-                    const double r = rate(d, ex);
-                    if (r > best) { best = r; dr = d; }
+                    reach[d - 1] = pr; pr *= alpha[d]; ex += pr; ex_at[d] = ex;
+                    double bd = 0; double el = 0;
+                    for (int s = 0; s <= std::min(d, sib_max); ++s) {
+                        if (s > 0) { if (1 + d + s > KREC || Engine::logit_rows(1 + d + s) != 1 + d + s) break; el += reach[s - 1] * (1 - alpha[s]) * gam[s]; }
+                        const double r = rate(d, s, ex + el);
+                        if (r > bd) { bd = r; best_s[d] = s; }
+                    }
+                    if (bd > best) { best = bd; dr = d; }
                 }
                 if (dr == 0) { if (++plain_run >= 8) dr = 1; }
-                else if (++ri % 8 == 0 && dr < D && rate(dr + 1, ex_at[dr + 1]) > 0.9 * best) ++dr;   // probe, unless far worse (a new graph)
+                else if (++ri % 8 == 0 && dr < D && rate(dr + 1, best_s[dr + 1], ex_at[dr + 1]) > 0.9 * best) ++dr;   // probe, unless far worse (a new graph)
                 if (dr > 0) plain_run = 0;
+                sib_pick = best_s[dr];
             }
         }
         const bool timed = sprof;
         auto t0 = tnow();
         if (timed) e->sync();
+        // draft tree: the runner-ups of draft rows 0 .. ns - 1 verified as leaves (depths 1 .. ns) after the chain's rows
+        int ns = dr > 0 ? std::min(adapt && sib_max > 0 ? sib_pick : sib_n, dr) : 0;
+        if (sib_fixed >= 0) ns = std::min(sib_fixed, dr);
+        while (ns > 0 && (1 + dr + ns > KREC || Engine::logit_rows(1 + dr + ns) != 1 + dr + ns)) --ns;
         e->round_upload(cur_tok, pos, dr);
-        if (dr > 0) e->draft_chain(dr);
+        if (dr > 0) e->draft_chain(dr, ns);
         else e->mtp_catchup(h_last, nullptr, 1, pos, e->tok_rows);   // the MTP row (cur_tok, h_last) at pos
         if (timed) { e->sync(); const auto t1 = tnow(); e->spec_hist[11] += tsec(t0, t1); t0 = t1; }
         const int K = 1 + dr;
-        e->step(nullptr, K, pos, 2);
+        e->tns = ns; e->step(nullptr, K + ns, pos, 2); e->tns = 0;
         e->sync();
         const auto t_end = tnow(); double t_round;
         if (timed) { e->spec_hist[9] += tsec(t0, t_end); t0 = t_end; }
         {                                                       // the round's time
             const double t = t_round = std::max(tsec(t_prev, t_end) - (e->cap_sec - cap_prev), 1e-6);
-            double& T = e->sp_t[b][dr]; int& N = e->sp_n[b][dr];
+            double& T = e->sp_t[b][dr + KREC * ns]; int& N = e->sp_n[b][dr + KREC * ns];
             if (N == 0) T = t;
             else if (N == 1) T = std::min(T, t);                // the first launch of a new graph uploads it
             else T = 0.8 * T + 0.2 * std::min(t, 1.5 * T);
@@ -4051,14 +4190,41 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
             next = Engine::argmax_tok(e->am_host[k]);
             if (k < dr) { if (next == drafted[k]) a++; else break; }
         }
-        if (trace) fprintf(stderr, " a %d\n", a);
+        const int a_chain = a; int leaf = -1;
+        if (a < ns) {                                           // the chain failed at depth a + 1: its leaf may hold the verified token
+            e->spec_hist[13] += 1;
+            if (next == e->h_tok[K + a - 1]) {
+                leaf = K + a; drafted[a] = next; ++a; e->spec_hist[14] += 1;
+                next = Engine::argmax_tok(e->am_host[leaf]);
+            }
+        }
+        if (trace) fprintf(stderr, " a %d leaves %d leaf %d\n", a, ns, leaf);
+        if (e->rank_on && dr > 0) {                             // draft positions evaluated after a correct prefix: 0 .. min(a, dr - 1)
+            static std::vector<float> lg; lg.resize(e->nv_draft);
+            for (int k = 0; k <= std::min(a, dr - 1); ++k) {
+                CK(cudaMemcpy(lg.data(), e->rank_buf + (size_t) k * e->draft_yrows, (size_t) e->nv_draft * 4, cudaMemcpyDeviceToHost));
+                const int tt = Engine::argmax_tok(e->am_host[k]);
+                const float v = lg[tt]; int r = 0; float m1 = -1e38f, m2 = -1e38f;
+                for (int i = 0; i < e->nv_draft; ++i) { const float x = lg[i]; r += x > v || (x == v && i < tt); if (x > m1) { m2 = m1; m1 = x; } else if (x > m2) m2 = x; }
+                double z = 0; for (int i = 0; i < e->nv_draft; ++i) z += std::exp((double) lg[i] - m1);
+                const double p2 = std::exp((double) m2 - m1) / z, mg = m1 - m2;
+                double* R = e->rank_st[k];
+                R[r == 0 ? 0 : r == 1 ? 1 : r == 2 ? 2 : r == 3 ? 3 : r < 8 ? 4 : 5] += 1;
+                const int oc = r == 0 ? 0 : r == 1 ? 1 : 2;
+                const int mb = mg < 0.5 ? 0 : mg < 1 ? 1 : mg < 2 ? 2 : mg < 4 ? 3 : 4;
+                const int pb = p2 < 0.05 ? 0 : p2 < 0.1 ? 1 : p2 < 0.2 ? 2 : p2 < 0.3 ? 3 : 4;
+                R[6 + mb * 3 + oc] += 1; R[21 + pb * 3 + oc] += 1;
+            }
+        }
         const int kept = 1 + a;
-        for (int d = 0; d < KREC; ++d) { e->sp_kk[d] *= 0.95; e->sp_tt[d] *= 0.95; e->sp_nn[d] *= 0.95; e->sp_s[d] *= 0.97; e->sp_c[d] *= 0.97; }
-        e->sp_kk[dr] += kept; e->sp_tt[dr] += t_round; e->sp_nn[dr] += 1;
-        e->commit(K, kept);
+        for (int d = 0; d < KREC * KREC; ++d) { e->sp_kk[d] *= 0.95; e->sp_tt[d] *= 0.95; e->sp_nn[d] *= 0.95; }
+        for (int d = 0; d < KREC; ++d) { e->sp_s[d] *= 0.97; e->sp_c[d] *= 0.97; e->lf_s[d] *= 0.97; e->lf_c[d] *= 0.97; }
+        e->sp_kk[dr + KREC * ns] += kept; e->sp_tt[dr + KREC * ns] += t_round; e->sp_nn[dr + KREC * ns] += 1;
+        if (a_chain < ns) { e->lf_c[a_chain] += 1; e->lf_s[a_chain] += leaf >= 0; }
+        e->commit(K, kept, leaf, pos);
         rounds++; accepted += a; kept_total += kept;
         e->spec_hist[a] += 1;
-        for (int k = 1; k <= std::min(a + 1, dr); ++k) { e->sp_s[k - 1] += k <= a ? 1.0 : 0.0; e->sp_c[k - 1] += 1; }
+        for (int k = 1; k <= std::min(a_chain + 1, dr); ++k) { e->sp_s[k - 1] += k <= a_chain ? 1.0 : 0.0; e->sp_c[k - 1] += 1; }
         e->mtp_catchup(e->hlast, nullptr, a, pos + 1, e->tok_rows + 1120);
         CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) a * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
         if (timed) { e->sync(); t_prev = tnow(); e->spec_hist[10] += tsec(t0, t_prev); e->spec_hist[12] += 1; }

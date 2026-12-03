@@ -61,5 +61,43 @@ def run(env: str = ""):
             d = max(float(np.abs(got[i] - ref[i]).max()) for i in got)
             am = sum(int(got[i].argmax() == ref[i].argmax()) for i in got)
             print(f"K={kk} all rows: positions {len(got)} max|logit diff| {d:.6f} same argmax {am}/{len(got)}", flush=True)
+    # draft trees: steps of a chain plus leaves (runner-up drafts of depths 1 .. ns); the kept rows end with a chain row or with a leaf,
+    # whose recurrent inputs, key/value and hidden state move to its depth's row before the replay.  Every kept row's logits are compared
+    # with K=1 steps over the tokens actually kept (the path), and so is every later step (a wrong rollback would show up there).
+    if hasattr(lib, "tr_eval_tree"):
+        lib.tr_eval_tree.restype = ctypes.c_int
+        lib.tr_eval_tree.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_int, ctypes.c_int]
+        buf8 = (ctypes.c_float * (V * 8))()
+        # (chain rows, leaves, outcome): outcome j >= 0 = the leaf of depth j + 1 is kept; -k = the first k chain rows are kept
+        cases = [(3, 2, 0), (3, 2, 1), (4, 3, 2), (4, 3, -2), (4, 3, -4), (2, 1, 0), (5, 3, 1), (4, 2, -1), (6, 2, 0), (5, 3, -5), (4, 3, 0), (3, 1, -3)]
+        lib.tr_reset(e); path, got, leafpos, cur, ci, ok = [], {}, set(), 0, 0, True
+        while len(path) < 130:
+            nc, ns, oc = cases[ci % len(cases)]; ci += 1
+            chain = toks[cur:cur + nc]
+            leaves = [1024 + (toks[cur + j + 1] * 7 + 101) % 4000 for j in range(ns)]
+            leaves = [x if x != toks[cur + j + 1] else x + 1 for j, x in enumerate(leaves)]
+            p = len(path)
+            if oc >= 0: kept, leaf = oc + 2, nc + oc
+            else: kept, leaf = -oc, -1
+            rows = lib.tr_eval_tree(e, (ctypes.c_int * (nc + ns))(*(chain + leaves)), nc + ns, ns, p, buf8, kept, leaf)
+            if rows < 0: continue                               # (cards whose wide narrow steps return only the last row)
+            a = np.frombuffer(buf8, dtype=np.float32)[: V * rows].reshape(rows, V)
+            if leaf >= 0:
+                for r in range(kept - 1): got[p + r] = a[r].copy()
+                got[p + kept - 1] = a[leaf].copy(); leafpos.add(p + kept - 1)
+                path += chain[:kept - 1] + [leaves[oc]]
+            else:
+                for r in range(kept): got[p + r] = a[r].copy()
+                path += chain[:kept]
+            cur += kept
+        if got:
+            lib.tr_reset(e); refp = {}
+            buf1 = (ctypes.c_float * V)()
+            for i, t in enumerate(path):
+                lib.tr_eval(e, (ctypes.c_int * 1)(t), 1, i, buf1); refp[i] = np.frombuffer(buf1, dtype=np.float32).copy()
+            dl = [float(np.abs(got[i] - refp[i]).max()) for i in got if i in leafpos]
+            dc = [float(np.abs(got[i] - refp[i]).max()) for i in got if i not in leafpos]
+            am = sum(int(got[i].argmax() == refp[i].argmax()) for i in got)
+            print(f"tree steps: positions {len(got)} (leaf rows {len(dl)}) max|logit diff| leaf rows {max(dl) if dl else 0:.6f} chain rows {max(dc):.6f} same argmax {am}/{len(got)}", flush=True)
 @app.local_entrypoint()
 def main(env: str = ""): run.remote(env)

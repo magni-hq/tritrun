@@ -147,6 +147,8 @@ def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=Non
                 line = f"[{s}] D={D}: decode-only {sorted(tps)[len(tps) // 2]:.2f} tok/s (runs {', '.join(f'{x:.2f}' for x in tps)}); tokens {sum(len(r['seq']) for r in rs)}"
                 if D: line += f"; rounds {rounds:.0f}, drafts/round {dr / max(1, rounds):.2f}, accept rate {acc / max(1, dr):.3f}, tokens/round {1 + acc / max(1, rounds):.3f}"
                 if D and sum(h): line += "; P(>=k accepted) " + " ".join(f"{sum(h[k:]) / sum(h):.3f}" for k in range(1, D + 1))
+                lv = [sum(r["hist"][i] for r in rs) for i in (13, 14)]
+                if D and lv[0]: line += f"; leaves: chain failures with a leaf {lv[0]:.0f}, leaf kept {lv[1]:.0f} ({lv[1] / lv[0]:.3f}, {lv[1] / max(1, rounds):.3f}/round)"
                 ph = [sum(r["hist"][i] for r in rs) for i in (11, 9, 10)]; nt = sum(r["hist"][12] for r in rs)
                 if D and nt and TIMED: line += "; ms/round draft {:.3f} verify {:.3f} commit+catch-up {:.3f} ({:.0f} timed rounds)".format(*[x / nt * 1e3 for x in ph], nt)
                 if D == 0:                                      # how many generated tokens a draft vocabulary of the first N ids covers
