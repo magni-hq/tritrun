@@ -183,7 +183,7 @@ def run(what="mem", ctxs="8192,32768", reps=3):
             a, b = summ.get(f"ours_mtp{mtp}"), summ.get(f"base_mtp{mtp}")
             if a and b: print(f"[{gname}] mtp={mtp} ours/base decode {a['decode_tps'] / b['decode_tps']:.4f} prefill {a['prefill_tps'] / b['prefill_tps']:.4f} peak {a['peak_mib']} vs {b['peak_mib']}", flush=True)
     elif what in ("ab", "abkv"):                                       # plain prefill + decode: ours with its cuts undone one by one, vs base
-        vs = [("ours", "ours", {}), ("kvfull", "ours", {"TR_KV_FULL": "1"})] if what == "abkv" else              [("ours", "ours", {}), ("kvfull", "ours", {"TR_KV_FULL": "1"}), ("kvfull_stack1k", "ours", {"TR_KV_FULL": "1", "TR_STACK": "1024"}), ("base", "base", {})]
+        vs = [("ours", "ours", {}), ("kvfull", "ours", {"TR_KV_FULL": "1"}), ("lead", "ours", {"TR_KV_LEAD": "1000000"})] if what == "abkv" else              [("ours", "ours", {}), ("kvfull", "ours", {"TR_KV_FULL": "1"}), ("kvfull_stack1k", "ours", {"TR_KV_FULL": "1", "TR_STACK": "1024"}), ("base", "base", {})]
         res = {}
         for rep in range(reps):
             for name, lib, ev in (vs if rep % 2 == 0 else vs[::-1]):

@@ -97,7 +97,7 @@ def child(n, decode, steps, ks, longs=""):
                 if "vram_mib" in line[0]: r[f"{L}/D{D}/MiB"] = float(line[0].split()[-1])
                 if D and "TR_SPEC_TRACE" in env:            # drafts/accepted of each round
                     tr = [l.split() for l in p.stderr.splitlines() if l.startswith("spec pos")]
-                    print(f"  {n} L={L} trace " + " ".join(f"{t[6]}/{t[-1]}" for t in tr), flush=True)
+                    print(f"  {n} L={L} trace (drafts/accepted) " + " ".join(f"{t[6]}/{t[t.index('a') + 1]}" + (f"+{t[t.index('leaves') + 1]}" if 'leaves' in t and t[t.index('leaves') + 1] != '0' else "") for t in tr), flush=True)
                 if D: print(f"  {n} L={L} {line[0]}", flush=True)
         return r
     if decode:
