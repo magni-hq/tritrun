@@ -19,6 +19,10 @@
 #include <chrono>
 #include <map>
 #include "gguf.hpp"
+#ifndef _WIN32
+#include <cuda.h>
+#include <dlfcn.h>
+#endif
 
 typedef uint32_t u32;
 
@@ -3096,23 +3100,116 @@ struct Mvm { u32* w = nullptr; int rows = 0, cols = 0, chunks = 0, parts = 1, fo
 
 // device allocator: one exactly-sized arena for the weights and 8 MB slabs for the rest, because many separate
 // cudaMalloc calls waste up to 2 MB each
+// device bytes by the tag current at allocation (g_memtag), reported by tr_mem_report (bench/vram.py)
+static const char* g_memtag = "misc";
+static std::map<std::string, size_t> g_memby;
+struct MemTag { const char* old; explicit MemTag(const char* t) : old(g_memtag) { g_memtag = t; } ~MemTag() { g_memtag = old; } };
 struct Pool {
     char* base = nullptr; size_t cap = 0, used = 0, total = 0;
-    static cudaError_t raw(void** p, size_t n) { return (cudaMalloc)(p, n); }
+    static cudaError_t raw(void** p, size_t n) { g_memby[std::string("raw:") + g_memtag] += n; return (cudaMalloc)(p, n); }
     void arena(size_t n) { CK(raw((void**) &base, n)); cap = n; used = 0; total = n; }
     void* take(size_t n) {
         n = (n + 255) & ~(size_t) 255;
         if (used + n > cap) {
-            if (n > (size_t) (6u << 20)) { char* q; CK(raw((void**) &q, n)); total += n; return q; }
-            const size_t c = (size_t) 8 << 20; CK(raw((void**) &base, c)); cap = c; used = 0; total += c;
+            if (n > (size_t) (6u << 20)) { char* q; CK(raw((void**) &q, n)); total += n; g_memby[g_memtag] += n; return q; }
+            const size_t c = (size_t) 8 << 20; { MemTag t_("slab"); CK(raw((void**) &base, c)); } cap = c; used = 0; total += c;
         }
-        char* q = base + used; used += n; return q;
+        char* q = base + used; used += n; g_memby[g_memtag] += n; return q;
     }
 };
 static Pool g_pool;                                      // misc arrays
 static Pool g_wpool;                                     // weights
 static cudaError_t pool_malloc(void** p, size_t n) { *p = g_pool.take(n); return cudaSuccess; }
 #define cudaMalloc(p, n) pool_malloc((void**) (p), (n))
+
+// KV caches that grow with the context actually used: the virtual range of a whole buffer is reserved at load and physical memory is
+// mapped in granules (2 MB) as positions are reached, so the pointers (and the CUDA graphs that hold them) never change.  A buffer is
+// a set of segments, each a run of positions with a fixed number of bytes per position: FP16 = 4 heads x 512 bytes; 8-bit (TR_KV8) =
+// 4 heads x 256 int8 bytes, then 4 heads x 16 scale bytes (layout at attn_prep_kernel).  Growth maps every granule that positions
+// 0 .. n - 1 of any segment touch (steps of 4096 positions).  Needs ctx to be a multiple of 4096 above 4096 (a single granule per
+// FP16 head gains nothing); otherwise, on Windows, or with TR_KV_FULL=1, the buffers are allocated whole.  The driver API is reached
+// through dlopen.
+struct KvVm {
+#ifndef _WIN32
+    typedef CUresult (*fCreate)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
+    typedef CUresult (*fReserve)(CUdeviceptr*, size_t, size_t, CUdeviceptr, unsigned long long);
+    typedef CUresult (*fMap)(CUdeviceptr, size_t, size_t, CUmemGenericAllocationHandle, unsigned long long);
+    typedef CUresult (*fAccess)(CUdeviceptr, size_t, const CUmemAccessDesc*, size_t);
+    typedef CUresult (*fGran)(size_t*, const CUmemAllocationProp*, CUmemAllocationGranularity_flags);
+    typedef CUresult (*fRelease)(CUmemGenericAllocationHandle);
+    fCreate create = nullptr; fReserve reserve = nullptr; fMap map = nullptr; fAccess access = nullptr; fGran gran_q = nullptr; fRelease release = nullptr;
+    CUmemAllocationProp prop{};
+#endif
+    static const int STEP = 4096;                    // positions per growth step
+    bool on = false; size_t gran = 0, total = 0; int dev = 0, ctx = 0;
+    struct Seg { size_t off, bpp; }; std::vector<Seg> segs;
+    std::vector<char*> bufs; std::vector<char> gmap; // reserved buffers; granules mapped (the same in every buffer)
+    size_t mapped_pos = 0;                           // positions usable in every segment
+    bool init(int ctx_, size_t bytes, bool kv8) {
+#ifdef _WIN32
+        (void) ctx_; (void) bytes; (void) kv8; return false;
+#else
+        ctx = ctx_;
+        if (getenv("TR_KV_FULL") || ctx % STEP || ctx <= STEP) return false;
+        void* h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD); if (!h) h = dlopen("libcuda.so.1", RTLD_NOW); if (!h) return false;
+        create = (fCreate) dlsym(h, "cuMemCreate"); reserve = (fReserve) dlsym(h, "cuMemAddressReserve"); map = (fMap) dlsym(h, "cuMemMap");
+        access = (fAccess) dlsym(h, "cuMemSetAccess"); gran_q = (fGran) dlsym(h, "cuMemGetAllocationGranularity"); release = (fRelease) dlsym(h, "cuMemRelease");
+        if (!create || !reserve || !map || !access || !gran_q || !release) return false;
+        CK(cudaGetDevice(&dev));
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED; prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE; prop.location.id = dev;
+        if (gran_q(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !gran) return false;
+        if ((size_t) STEP * 512 % gran) return false;  // (a granule above 2 MB: whole buffers)
+        total = (bytes + gran - 1) / gran * gran;
+        for (int hd = 0; hd < 4; ++hd) {
+            if (kv8) { segs.push_back({ (size_t) hd * ctx * 256, 256 }); segs.push_back({ (size_t) 4 * ctx * 256 + (size_t) hd * ctx * 16, 16 }); }
+            else segs.push_back({ (size_t) hd * ctx * 512, 512 });
+        }
+        gmap.assign(total / gran, 0);
+        on = true;
+        return on;
+#endif
+    }
+    half* alloc() {                                   // one buffer
+#ifndef _WIN32
+        CUdeviceptr va = 0;
+        if (reserve(&va, total, gran, 0, 0) != CUDA_SUCCESS) { fprintf(stderr, "KV: cuMemAddressReserve failed\n"); abort(); }
+        bufs.push_back((char*) va); return (half*) va;
+#else
+        return nullptr;
+#endif
+    }
+    // map every buffer up to n positions per segment (whole growth steps, whole granules), zeroing the new part
+    void ensure(size_t n, cudaStream_t st) {
+#ifndef _WIN32
+        if (!on) return;
+        const size_t want = std::min((size_t) ctx, (n + STEP - 1) / STEP * STEP);
+        if (want <= mapped_pos) return;
+        std::vector<char> need(gmap.size(), 0);
+        for (const Seg& sg : segs) { const size_t g0 = sg.off / gran, g1 = std::min(gmap.size(), (sg.off + want * sg.bpp + gran - 1) / gran); for (size_t g = g0; g < g1; ++g) need[g] = 1; }
+        CUmemAccessDesc ad{}; ad.location = prop.location; ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        size_t added = 0;
+        for (size_t g = 0; g < gmap.size();) {
+            if (!need[g] || gmap[g]) { ++g; continue; }
+            size_t e = g; while (e < gmap.size() && need[e] && !gmap[e]) ++e;          // a run of granules to map
+            const size_t len = (e - g) * gran;
+            for (char* b : bufs) {
+                const CUdeviceptr at = (CUdeviceptr) (b + g * gran);
+                CUmemGenericAllocationHandle hdl;
+                if (create(&hdl, len, &prop, 0) != CUDA_SUCCESS) { fprintf(stderr, "KV: out of device memory growing the cache to %zu positions\n", want); abort(); }
+                if (map(at, len, 0, hdl, 0) != CUDA_SUCCESS || access(at, len, &ad, 1) != CUDA_SUCCESS) { fprintf(stderr, "KV: cuMemMap failed\n"); abort(); }
+                release(hdl);                         // the mapping keeps the memory
+                CK(cudaMemsetAsync((void*) at, 0, len, st));
+            }
+            for (size_t k = g; k < e; ++k) gmap[k] = 1;
+            added += len; g = e;
+        }
+        g_memby[std::string("vmm:kv")] += added * bufs.size();
+        mapped_pos = want;
+#else
+        (void) n; (void) st;
+#endif
+    }
+};
 
 struct Layer {
     Mvm A, B, C, D;
@@ -3212,6 +3309,15 @@ struct Engine {
     // TR_SPEC_RANK=1 (measurement): per draft position, rank of the verified token among the draft logits and its relation to the top-2 margin
     const bool rank_on = getenv("TR_SPEC_RANK") != nullptr; float* rank_buf = nullptr; double rank_st[KREC][48] = {};
 
+    int kmax = KMAX;                                 // widest step (prefill width); below KMAX in the low-VRAM mode
+    KvVm kvm;                                        // growable KV caches (see KvVm)
+    void kv_alloc(half** p, const char* tag) {
+        const size_t kvb = kv_bytes(); dev_bytes += kvb;
+        if (kvm.on) { *p = kvm.alloc(); return; }
+        MemTag t_(tag); CK(cudaMalloc(p, kvb)); CK(cudaMemset(*p, 0, kvb));
+    }
+    // positions 0 .. n - 1 of every KV cache usable (mapped); called by the host before the steps and MTP rows that reach them
+    void kv_ensure(int n) { if (kvm.on && (size_t) n > kvm.mapped_pos) kvm.ensure(std::min(n, ctx), st); }
     float* dalloc(size_t n) { float* d; CK(cudaMalloc(&d, n * 4)); dev_bytes += n * 4; return d; }
 
     int auto_parts(int chunks, int G, int lo) const { int want = (PARTS_Q * n_sm / 4 + chunks - 1) / chunks; if (want < lo) want = lo; if (want > G) want = G; return want; }
@@ -3281,7 +3387,14 @@ struct Engine {
     }
     static void __half_to_halfword(std::vector<half>& v, size_t i, uint16_t bits) { memcpy(&v[i], &bits, 2); }
 
+    size_t mem_base = 0;                             // device bytes in use after the CUDA context was created (cudaMemGetInfo)
+    static size_t mem_used() { size_t fr = 0, to = 0; CK(cudaMemGetInfo(&fr, &to)); return to - fr; }
     void load(const char* path, int ctx_, bool with_mtp) {
+        CK(cudaFree(0)); mem_base = mem_used();
+        // per-thread stack: the context reserves the default 1 KB for every resident thread of the GPU (30 MB on a T4, more on big
+        // GPUs); the kernels here need at most ~100 bytes (the driver raises the limit for a launch that needs more).  TR_STACK=bytes
+        { const char* v = getenv("TR_STACK"); const size_t sb = v ? (size_t) atol(v) : 256; if (sb) CK(cudaDeviceSetLimit(cudaLimitStackSize, sb)); }
+        g_memby["info:ctx_after_stack_limit"] = mem_used();
         f.open(path);
         ctx = ctx_;
         kv8 = kv8_env();
@@ -3332,6 +3445,9 @@ struct Engine {
                 mvm_rb[4] = 256 * (g_mma_rt == 2 ? 2 : 1);
             }
         }
+        kvm.init(ctx, kv_bytes(), kv8);
+        // TR_LOWVRAM=1: prefill steps of at most 32 tokens (TR_LOWVRAM=n: n, 16..128), with their activation buffers sized to match
+        if (const char* v = getenv("TR_LOWVRAM")) { const int n = atoi(v); kmax = n <= 1 ? 32 : std::max(16, std::min(KMAX, n)); }
         const int NL = 64;
         L.resize(NL);
         {
@@ -3345,15 +3461,17 @@ struct Engine {
                 mvm_b({ T("ffn_gate.weight"), T("ffn_up.weight") }); mvm_b({ T("ffn_down.weight") });
             }
             mvm_b({ &f.get("output.weight") });
+            const size_t need_trunk = need;
             if (with_mtp && f.find("blk.64.nextn.eh_proj.weight")) {
                 const std::string p = "blk.64.";
                 auto T = [&](const char* n) { return &f.get(p + n); };
                 q4_b({ T("nextn.eh_proj.weight") }); q4_b({ T("attn_q.weight"), T("attn_k.weight"), T("attn_v.weight") }); q4_b({ T("attn_output.weight") });
                 q4_b({ T("ffn_gate.weight"), T("ffn_up.weight") }); q4_b({ T("ffn_down.weight") });
             }
-            g_wpool.arena(need);
+            { MemTag t_("weights"); g_wpool.arena(need); }
+            g_memby["info:weights_mtp_head"] = need - need_trunk;
         }
-        auto up = [&](const gguf::Tensor* t) { auto v = to_f32(*t); dev_bytes += v.size() * 4; return upload_f32(v.data(), v.size()); };
+        auto up = [&](const gguf::Tensor* t) { MemTag t_("norms"); auto v = to_f32(*t); dev_bytes += v.size() * 4; return upload_f32(v.data(), v.size()); };
         for (int il = 0; il < NL; ++il) {
             Layer& y = L[il]; const std::string p = "blk." + std::to_string(il) + ".";
             auto T = [&](const std::string& n) -> const gguf::Tensor* { return &f.get(p + n); };
@@ -3363,56 +3481,56 @@ struct Engine {
                 load_mvm(y.A, { T("attn_qkv.weight"), T("attn_gate.weight") }, 0);
                 load_mvm(y.B, { T("ssm_out.weight") }, 1);
                 y.ssm_norm = up(T("ssm_norm.weight")); y.dt_bias = up(T("ssm_dt.bias")); y.ssm_a = up(T("ssm_a")); y.conv_k = up(T("ssm_conv1d.weight"));
-                y.wb = upload_half(to_f32(*T("ssm_beta.weight"))); y.wa = upload_half(to_f32(*T("ssm_alpha.weight"))); dev_bytes += 2 * (size_t) 48 * D_MODEL * 2;
+                { MemTag t_("norms"); y.wb = upload_half(to_f32(*T("ssm_beta.weight"))); y.wa = upload_half(to_f32(*T("ssm_alpha.weight"))); dev_bytes += 2 * (size_t) 48 * D_MODEL * 2; }
                 const size_t cb = (size_t) 3 * QKV * 4, sbytes = (size_t) 48 * 128 * 128 * 4;
                 // plain decode updates the state in place; speculation keeps a checkpoint, so it needs a second copy
                 for (int c = 0; c < 2; ++c) {
                     if (c == 1 && !with_mtp) { y.conv[1] = y.conv[0]; y.gdn[1] = y.gdn[0]; break; }
-                    CK(cudaMalloc(&y.conv[c], cb)); CK(cudaMemset(y.conv[c], 0, cb)); dev_bytes += cb;
+                    MemTag t_(c ? "gdn_state_ckpt" : "gdn_state"); CK(cudaMalloc(&y.conv[c], cb)); CK(cudaMemset(y.conv[c], 0, cb)); dev_bytes += cb;
                     CK(cudaMalloc(&y.gdn[c], sbytes)); CK(cudaMemset(y.gdn[c], 0, sbytes)); dev_bytes += sbytes;
                 }
-                if (with_mtp) { CK(cudaMalloc(&y.rec_conv, (size_t) KREC * QKV * 4)); dev_bytes += (size_t) KREC * QKV * 4; }
-                CK(cudaMalloc(&y.g_raw, (size_t) KMAX * GATE96 * 4)); dev_bytes += (size_t) KMAX * GATE96 * 4;
+                if (with_mtp) { MemTag t_("rec_conv"); CK(cudaMalloc(&y.rec_conv, (size_t) KREC * QKV * 4)); dev_bytes += (size_t) KREC * QKV * 4; }
+                { MemTag t_("g_raw"); CK(cudaMalloc(&y.g_raw, (size_t) kmax * GATE96 * 4)); dev_bytes += (size_t) kmax * GATE96 * 4; }
             } else {
                 load_mvm(y.A, { T("attn_q.weight"), T("attn_k.weight"), T("attn_v.weight") }, 0);
                 load_mvm(y.B, { T("attn_output.weight") }, 1);
                 y.qnorm = up(T("attn_q_norm.weight")); y.knorm = up(T("attn_k_norm.weight"));
-                const size_t kvb = kv_bytes(); CK(cudaMalloc(&y.kc, kvb)); CK(cudaMalloc(&y.vc, kvb)); dev_bytes += 2 * kvb;
+                kv_alloc(&y.kc, "kv"); kv_alloc(&y.vc, "kv");
             }
             load_mvm(y.C, { T("ffn_gate.weight"), T("ffn_up.weight") }, 2);
             load_mvm(y.D, { T("ffn_down.weight") }, 3);
         }
         for (int il = 0; il < 64; ++il) { tg.rec[il] = L[il].rec_conv; tg.g[il] = L[il].g_raw; tg.kc[il] = L[il].kc; tg.vc[il] = L[il].vc; }
-        { auto v = to_f32(f.get("output_norm.weight")); out_norm = upload_f32(v.data(), v.size()); dev_bytes += v.size() * 4; }
+        { MemTag t_("norms"); auto v = to_f32(f.get("output_norm.weight")); out_norm = upload_f32(v.data(), v.size()); dev_bytes += v.size() * 4; }
         load_mvm(out, { &f.get("output.weight") }, -1);
         n_vocab = out.rows;
-        rx = dalloc((size_t) KMAX * D_MODEL); irms = dalloc(KMAX); CK(cudaMalloc(&ssq, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t)));
-        CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 144)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16));
+        MemTag tw_("work:misc");
+        rx = dalloc((size_t) kmax * D_MODEL); irms = dalloc(KMAX); CK(cudaMalloc(&ssq, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t)));
+        { MemTag t_("work:act8"); CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 144)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16)); }
         wide_cap = 0; for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) wide_cap = std::max(wide_cap, m->yrows);
-        attn_setup();
-        { size_t mx = attn_part_floats();                  // also holds the split attention's partial outputs
-          for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, KMAX }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); aw2_smax = (int) std::min<size_t>(8, mx / ((size_t) KMAX * 24 * 258)); }
-        y_logits = dalloc((size_t) KLOG * out.yrows);
-        qkv = dalloc((size_t) KMAX * QKV); gout = dalloc((size_t) KMAX * D_INNER); gated = dalloc((size_t) KMAX * D_INNER);
+        { MemTag t_("work:attn_ml"); attn_setup(); }
+        { MemTag t_("work:ybuf"); size_t mx = attn_part_floats();                  // also holds the split attention's partial outputs
+          for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, kmax }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); aw2_smax = (int) std::max<size_t>(1, std::min<size_t>(8, mx / ((size_t) kmax * 24 * 258))); }
+        { MemTag t_("work:logits"); y_logits = dalloc((size_t) KLOG * out.yrows); }
+        { MemTag t_("work:qkv_gout_gated"); qkv = dalloc((size_t) kmax * QKV); gout = dalloc((size_t) kmax * D_INNER); gated = dalloc((size_t) kmax * D_INNER); }
         zsum = dalloc((size_t) 8 * (QKV + D_INNER));
         // attention layers use the recurrent layers' scratch (24 x 256 = 6144 = D_INNER values per token each)
         Q = gout; gate = gated; attn_out = qkv;
-        hlast = dalloc((size_t) KMAX * D_MODEL);
+        { MemTag t_("work:hlast"); hlast = dalloc((size_t) kmax * D_MODEL); }
         CK(cudaMalloc(&am, (size_t) KMAX * sizeof(ssq_t))); CK(cudaHostAlloc(&am_host, (size_t) KMAX * sizeof(ssq_t), cudaHostAllocDefault));
                 CK(cudaHostAlloc(&logits_host, (size_t) KLOG * n_vocab * 4, cudaHostAllocDefault));
-        if (with_mtp && f.find("blk.64.nextn.eh_proj.weight")) load_mtp();
+        if (with_mtp && f.find("blk.64.nextn.eh_proj.weight")) { MemTag t_("mtp:misc"); load_mtp(); }
     }
 
     void load_mtp() {
         Mtp& m = mtp; const std::string p = "blk.64.";
         auto T = [&](const std::string& n) -> const gguf::Tensor& { return f.get(p + n); };
-        auto up = [&](const gguf::Tensor& t) { auto v = to_f32(t); dev_bytes += v.size() * 4; return upload_f32(v.data(), v.size()); };
+        auto up = [&](const gguf::Tensor& t) { MemTag t_("mtp:norms"); auto v = to_f32(t); dev_bytes += v.size() * 4; return upload_f32(v.data(), v.size()); };
         m.eh = load_q4({ &T("nextn.eh_proj.weight") }); m.qkv = load_q4({ &T("attn_q.weight"), &T("attn_k.weight"), &T("attn_v.weight") });
         m.wo = load_q4({ &T("attn_output.weight") }); m.gu = load_q4({ &T("ffn_gate.weight"), &T("ffn_up.weight") }); m.down = load_q4({ &T("ffn_down.weight") });
         m.enorm = up(T("nextn.enorm.weight")); m.hnorm = up(T("nextn.hnorm.weight")); m.attn_norm = up(T("attn_norm.weight")); m.post_norm = up(T("post_attention_norm.weight"));
         m.head_norm = up(T("nextn.shared_head_norm.weight")); m.qnorm = up(T("attn_q_norm.weight")); m.knorm = up(T("attn_k_norm.weight"));
-        const size_t kvb = kv_bytes(); CK(cudaMalloc(&m.kc, kvb)); CK(cudaMalloc(&m.vc, kvb)); dev_bytes += 2 * kvb;
-        CK(cudaMemset(m.kc, 0, kvb)); CK(cudaMemset(m.vc, 0, kvb));    // unwritten rows (position 0) are read, masked, by the split kernel
+        kv_alloc(&m.kc, "mtp:kv"); kv_alloc(&m.vc, "mtp:kv");      // zeroed: unwritten rows (position 0) are read, masked, by the split kernel
         CK(cudaMalloc(&mtp_part, (size_t) 24 * asmax * 256 * 4)); CK(cudaMalloc(&mtp_ml, (size_t) 24 * asmax * sizeof(float2))); dev_bytes += (size_t) 24 * asmax * 1032;
         m.b_e = dalloc(D_MODEL); m.b_en = dalloc(D_MODEL); m.b_cat = dalloc(2 * D_MODEL); m.y0 = dalloc(D_MODEL); m.yn = dalloc(D_MODEL); m.yq = dalloc(14336);
         m.y1 = dalloc(D_MODEL); m.pn = dalloc(D_MODEL); m.fg = dalloc(2 * (size_t) D_FF); m.fu = m.fg + D_FF; m.fs = dalloc(D_FF); m.y2 = dalloc(D_MODEL); m.h_next = dalloc(D_MODEL);
@@ -3420,7 +3538,7 @@ struct Engine {
         m.y_logits = dalloc(out.yrows);
         m.ok = true;
         // draft head over the first nv_draft tokens (TR_DRAFT_VOCAB, default the whole vocabulary; 0 = host-driven drafts), with their
-        // embedding rows: the first 64K (the frequent ids) in VRAM, the rest in mapped pinned host memory.  A head over only the first
+        // embedding rows (see draft_ndev below).  A head over only the first
         // 64K ids is ~5% faster on short chat prompts but loses most drafts on long contexts, where many tokens lie above 64K
         nv_draft = getenv("TR_DRAFT_VOCAB") ? atoi(getenv("TR_DRAFT_VOCAB")) : n_vocab;
         if (nv_draft > n_vocab) nv_draft = n_vocab;
@@ -3429,9 +3547,13 @@ struct Engine {
             draft_parts = std::max(1, std::min(8, (2 * n_sm + draft_yrows / 256 - 1) / (draft_yrows / 256)));
             if ((size_t) draft_parts * draft_yrows > (size_t) out.yrows) draft_parts = std::max(1, out.yrows / draft_yrows);
             const gguf::Tensor& t = f.get("token_embd.weight");
-            draft_ndev = std::min(nv_draft, 65536);
-            CK(cudaMalloc(&tok_table, (size_t) draft_ndev * 1120)); dev_bytes += (size_t) draft_ndev * 1120;
-            CK(cudaMemcpy(tok_table, t.data, (size_t) draft_ndev * 1120, cudaMemcpyHostToDevice));
+            // embedding rows of drafted ids: all in mapped pinned host memory (one 1120-byte row per draft, read over the bus: no
+            // measurable cost, 70 MB of VRAM saved); TR_DRAFT_NDEV=n keeps the first n ids in VRAM
+            draft_ndev = std::min(nv_draft, getenv("TR_DRAFT_NDEV") ? atoi(getenv("TR_DRAFT_NDEV")) : 0);
+            if (draft_ndev > 0) {
+                { MemTag t_("mtp:tok_table"); CK(cudaMalloc(&tok_table, (size_t) draft_ndev * 1120)); } dev_bytes += (size_t) draft_ndev * 1120;
+                CK(cudaMemcpy(tok_table, t.data, (size_t) draft_ndev * 1120, cudaMemcpyHostToDevice));
+            }
             if (nv_draft > draft_ndev) {
                 const size_t hb = (size_t) (nv_draft - draft_ndev) * 1120;
                 CK(cudaHostAlloc(&tok_htable, hb, cudaHostAllocMapped)); memcpy(tok_htable, t.data + (size_t) draft_ndev * 1120, hb);
@@ -3479,7 +3601,7 @@ struct Engine {
     // by a sync every 4 uses
     void tok_alloc() {                               // token rows and the step position on the device, their pinned upload ring
         const size_t rows = (size_t) KMAX * 1120;
-        if (!tok_rows) { CK(cudaMalloc(&tok_rows, rows + 16)); d_pos = (int*) (tok_rows + rows); CK(cudaHostAlloc(&tok_ring, 8 * (rows + 16), cudaHostAllocDefault)); }
+        if (!tok_rows) { MemTag t_("work:tok_rows"); CK(cudaMalloc(&tok_rows, rows + 16)); d_pos = (int*) (tok_rows + rows); CK(cudaHostAlloc(&tok_ring, 8 * (rows + 16), cudaHostAllocDefault)); }
     }
     void embed_upload(const int* toks, int K, int pos) {
         const size_t rb = 1120, rows = (size_t) KMAX * rb, slotb = rows + 16;
@@ -3832,6 +3954,8 @@ struct Engine {
     std::map<int, cudaGraphExec_t> graphs;
     const bool use_graphs = getenv("TR_NOGRAPH") == nullptr;
     void step(const int* toks, int K, int pos, int want_logits) {
+        if (K > kmax) { fprintf(stderr, "step of %d tokens: wider than this engine's %d (TR_LOWVRAM)\n", K, kmax); abort(); }
+        kv_ensure(pos + K + KMAX);                              // with room for the MTP rows that follow (drafts reach pos + K + 7)
         if (toks) embed_upload(toks, K, pos);                   // null: token rows and position are on the device already (GPU drafts)
         if (K > 8 || g_prof || !use_graphs) { step_body(K, pos, want_logits); return; }
         const int key = (K * 2 + cur) * 4 + want_logits + 100 * tns;
@@ -3930,6 +4054,7 @@ struct Engine {
     // MTP K/V rows for K consecutive tokens: (embedding of toks[k], h[k]) at positions pos..pos+K-1.  Uses trunk scratch, no extra VRAM
     void mtp_catchup(const float* h, const int* toks, int K, int pos, const unsigned char* rows = nullptr) {
         if (K <= 0) return;
+        kv_ensure(pos + K);
         Mtp& m = mtp;
         float* be = rx; float* cat = qkv; float* y0 = gout; float* yn = gated; float* ykv = Q;
         if (rows) embed_kernel<<<dim3(5, K), 256, 0, st>>>(rows, signs[0], be);     // rows already on the device (GPU drafts)
@@ -3943,6 +4068,7 @@ struct Engine {
     }
     int mtp_row(const float* h, int tok, int pos, bool draft) {
         Mtp& m = mtp;
+        kv_ensure(pos + 1);
         embed_gpu(&tok, 1, m.b_e);
         P("m_norm", norm(m.b_e, nullptr, nullptr, m.enorm, m.b_cat, D_MODEL, 1));
         P("m_norm", norm(h, nullptr, nullptr, m.hnorm, m.b_cat + D_MODEL, D_MODEL, 1));
@@ -3966,6 +4092,7 @@ struct Engine {
     }
     // a round starts: token row 0 and the step position (embed_upload), and the MTP positions pos .. pos + D - 1 of the draft rows
     void round_upload(int cur_tok, int pos, int D) {
+        kv_ensure(pos + D + 1);
         embed_upload(&cur_tok, 1, pos);
         for (int d = 0; d < D; ++d) h_tok[64 + d] = pos + d;
         CK(cudaMemcpyAsync(d_mpos, h_tok + 64, D * sizeof(int), cudaMemcpyHostToDevice, st));
@@ -4119,6 +4246,13 @@ void tr_prof_dump(int steps) {
     for (auto& kv : g_times) fprintf(stderr, "  %-12s %8.3f ms/step  %6.1f us/call  (%5.1f%%)\n", kv.first.c_str(), kv.second.first / steps * 1e3, kv.second.first / kv.second.second * 1e6, kv.second.first / tot * 100);
     g_times.clear();
 }
+// device memory report on stderr: bytes in use (cudaMemGetInfo) now and at load, and the engine's allocations by tag
+void tr_mem_report(void* p, const char* label) {
+    Engine* e = (Engine*) p; CK(cudaDeviceSynchronize());
+    const size_t u = Engine::mem_used();
+    fprintf(stderr, "MEM %s used_MiB=%.1f ctx_base_MiB=%.1f pool_total_MiB=%.1f pool_slack_MiB=%.1f\n", label, u / 1048576.0, e->mem_base / 1048576.0, g_pool.total / 1048576.0, (g_pool.cap - g_pool.used) / 1048576.0);
+    for (auto& kv : g_memby) fprintf(stderr, "MEM %s %s %.2f\n", label, kv.first.c_str(), kv.second / 1048576.0);
+}
 void* tr_load(const char* path, int ctx, int with_mtp) {
     auto* e = new Engine(); e->load(path, ctx, with_mtp != 0);
     e->prewarm(e->mtp.ok, e->mtp.ok ? std::min(3, e->spec_leaves()) : 0);
@@ -4200,6 +4334,7 @@ void tr_kv8_host(float* x, size_t rows, unsigned char* out) {
 double tr_test_attn(void* p, int il, int L, int K) {
     Engine* e = (Engine*) p; Layer& y = e->L[il]; if (y.recr) return -1;
     const size_t nq = (size_t) K * 24 * 256, nk = (size_t) 4 * e->ctx * 256;
+    e->kv_ensure(e->ctx);
     std::vector<float> q(nq), g(nq), a(nq); std::vector<float> kf(nk), vf(nk); std::vector<half> kh(nk), vh(nk); srand(77);
     for (auto& v : q) v = (rand() % 2000 - 1000) / 1000.0f; for (auto& v : g) v = (rand() % 1000) / 1000.0f;
     for (size_t i = 0; i < nk; ++i) { kh[i] = __float2half((rand() % 2000 - 1000) / 1000.0f * 1.5f); vh[i] = __float2half((rand() % 2000 - 1000) / 1000.0f); kf[i] = __half2float(kh[i]); vf[i] = __half2float(vh[i]); }
@@ -4258,7 +4393,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     // ---- prefill
     int pos = 0; int last_logit_k = 0; int last_K = 1;
     while (pos < n) {
-        int K = std::min(KMAX, n - pos);
+        int K = std::min(e->kmax, n - pos);
         int toks[KMAX]; for (int k = 0; k < K; ++k) toks[k] = prompt[pos + k];
         bool last = pos + K == n; last_K = K;
         e->step(toks, K, pos, last ? 2 : 0);

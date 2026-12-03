@@ -1,0 +1,906 @@
+# perf/vram: device memory of tritrun, per buffer, before and after; fork at the same settings, same machine (Tesla T4).
+#
+# Run: BASE_SRC=<main's src/> modal run bench/vram.py --what mem --ctxs 8192,32768   (also --what grow | low | speed | ab | abkv)
+# Workload per configuration: load, prefill of a 2048-token prompt (best of 3), 4 chat prompts x 200 tokens, then 2048 + 64.
+# Peaks: nvidia-smi memory.used polled every 0.1 s (includes the CUDA context).  Breakdown: tr_mem_report (cudaMemGetInfo + bytes by
+# allocation tag).  MTP = adaptive drafting up to 3.
+#
+# Peak MiB (T4)                 main (before)   this branch   fork (llama-server -fa on -c ctx)
+#   ctx 4096  plain                 6023           5993          6174 (results/integrate2.log)
+#   ctx 4096  MTP                   6503           6409          6978 (results/integrate2.log)
+#   ctx 8192  plain                 6280           5994          6430
+#   ctx 8192  MTP                   6776           6404          7276
+#   ctx 32768 plain                 7816           5994          7990
+#   ctx 32768 MTP                   8408           6404          8932
+# The 8K / 32K savings are mostly KV caches that grow with the context in use (4096 positions at a time).  With the context filled,
+# the KV is all mapped: then this branch is main - 30 MiB (plain) / - 100 MiB (MTP), e.g. ~7786 vs the fork's 7990 at 32K plain.
+# Grow test (ctx 16384, last prompt 8300 tokens): whole buffers 6769 / 7227, grown 6513 / 6955 (plain / MTP); tokens identical.
+#
+# Breakdown (MiB, T4; identical on other cards except the context and graphs):
+#   CUDA context (cudaFree(0))           106 -> 75    per-thread stack limit 1 KB -> 256 B (kernels need <= 112 B)
+#   trunk weights (PTQ1_0, incl. head)  5340.8        fixed
+#   MTP head weights (Q4_0)              227.8        fixed (MTP only)
+#   norms, conv kernels, alpha/beta F16   55.1
+#   GDN + conv state                     149.6        + checkpoint copy 149.6 and recorded inputs 15.0 (MTP only)
+#   trunk KV (F16)                64 per 1K positions: whole ctx before (512 @ 8K, 2048 @ 32K); now mapped in steps of 256 (4096 pos.)
+#   MTP KV                         4 per 1K positions: likewise, steps of 16
+#   draft embedding rows (64K ids)        70 -> 0      mapped pinned host memory (one 1120-byte row per draft)
+#   workspaces                            44          ybuf 17, qkv/gout/gated 11, logits 7.6, act8 2.9, hlast 2.5, misc 3.1
+#   pool slab slack                      2-7
+#   CUDA graphs + lazily loaded kernels  +13 plain / +43 MTP after the first generate (TR_NOGRAPH=1: plain +1)
+# Not captured: the fork's own buffer breakdown (llama-server printed no buffer sizes at its default log level).
+#
+# Speed A/B vs main, same machine (median of 4 alternating reps, ctx 4096):
+#   T4  plain decode 0.9997 prefill(2048) 0.9969 | MTP decode 1.0020 prefill 1.0003
+#   L4  plain decode 1.0005 prefill 0.9873       | MTP decode 1.0060 prefill 0.9865  (KV still grown at ctx 4096 in that build;
+#       ctx 4096 now uses whole buffers: the isolation run gives whole-KV 1333 vs main 1340 tok/s, within the L4's drift)
+#   grown vs whole KV at ctx 8192 (ABBA, 6 reps): A10 prefill 1437.2 vs 1437.6, decode 72.27 vs 72.26 (equal);
+#       L4 prefill 1291.4 vs 1311.5 (-1.5% median, paired mean -1.1%, every pair lower), decode 39.92 vs 39.96.  TR_KV_FULL=1 restores
+#       whole buffers.
+#
+# Low-VRAM mode (TR_LOWVRAM=1: prefill steps of 32 tokens), T4 ctx 4096 plain: 5994 -> 5944 MiB (-50), prefill 568 -> 386 tok/s
+# (-32%), decode unchanged.  6 GB fit (FIT_MIB=6144: everything above 6144 MiB of the card held by a ballast allocation before load):
+# plain ctx 4096 runs to completion in the DEFAULT mode (5995 MiB in use at the end, ~150 MiB left) and in low mode; MTP does not fit
+# (KV growth fails: needs ~6410).  Emulated on a T4 only; a real 6 GB card running a display has less free memory.
+#
+# Gates (T4): consistency K=1 run-to-run 0.0, K=2/4/8 and K=2..8 all rows 0.000000 (wider steps identical to main's values);
+# spec_test 60/60 'match first-divergence at N of N'; validate 24/24; validate_long identical to main (31/32 on 300@0, 32/32 elsewhere).
+
+# ================= T4 breakdown + peaks before the cuts (ours = main + instrumentation only; base = main) vs fork, ctx 8K / 32K (2048-token prompt, 4 chat prompts x 200, 2048 + 64) =================
+ours kernel stack/local bytes (count value):       2 STACK:24 |       4 STACK:40 |       1 STACK:48 |       1 STACK:64 |       1 STACK:8 |       1 STACK:96 | 
+base kernel stack/local bytes (count value):       2 STACK:24 |       4 STACK:40 |       1 STACK:48 |       1 STACK:64 |       1 STACK:8 |       1 STACK:96 | 
+[Tesla T4] ctx=8192 mtp=0 ours MEM load used_MiB=6268.1 ctx_base_MiB=106.1 pool_total_MiB=816.6 pool_slack_MiB=2.0
+[Tesla T4] ctx=8192 mtp=0 ours MEM load g_raw 2.25
+[Tesla T4] ctx=8192 mtp=0 ours MEM load gdn_state 149.62
+[Tesla T4] ctx=8192 mtp=0 ours MEM load info:weights_mtp_head 0.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load kv 512.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load misc 5340.89
+[Tesla T4] ctx=8192 mtp=0 ours MEM load norms 55.10
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:kv 512.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:slab 280.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:weights 5340.78
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:work:attn_ml 0.04
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:work:logits 7.59
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:act8 2.92
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:hlast 2.50
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:logits 7.59
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:misc 3.13
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:qkv_gout_gated 11.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen used_MiB=6280.1 ctx_base_MiB=106.1 pool_total_MiB=816.6 pool_slack_MiB=1.9
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen g_raw 2.25
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen gdn_state 149.62
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen info:weights_mtp_head 0.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen kv 512.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen misc 5340.89
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen norms 55.10
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:kv 512.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:slab 280.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:weights 5340.78
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:work:logits 7.59
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:act8 2.92
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:hlast 2.50
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:logits 7.59
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:misc 3.13
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:tok_rows 0.14
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=0 ours {"prefill_tps": 641.3446772316875, "decode_tps": 37.81768961340178, "tok_per_round": 1.0, "peak_mib": 6281}
+[Tesla T4] ctx=8192 mtp=0 base {"prefill_tps": 627.7830838723124, "decode_tps": 37.6773192095381, "tok_per_round": 1.0, "peak_mib": 6281}
+[Tesla T4] ctx=8192 mtp=0 fork {"decode_tps": 33.002969483432985, "prefill_tps": 322.4038735062256, "peak_mib": 6431}
+[Tesla T4] ctx=8192 mtp=1 ours MEM load used_MiB=6734.1 ctx_base_MiB=106.1 pool_total_MiB=1054.6 pool_slack_MiB=7.0
+[Tesla T4] ctx=8192 mtp=1 ours MEM load g_raw 2.25
+[Tesla T4] ctx=8192 mtp=1 ours MEM load gdn_state 149.62
+[Tesla T4] ctx=8192 mtp=1 ours MEM load gdn_state_ckpt 149.62
+[Tesla T4] ctx=8192 mtp=1 ours MEM load info:weights_mtp_head 227.81
+[Tesla T4] ctx=8192 mtp=1 ours MEM load kv 512.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load misc 5340.89
+[Tesla T4] ctx=8192 mtp=1 ours MEM load mtp:kv 32.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load mtp:misc 230.01
+[Tesla T4] ctx=8192 mtp=1 ours MEM load mtp:norms 0.10
+[Tesla T4] ctx=8192 mtp=1 ours MEM load mtp:tok_table 70.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load norms 55.10
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:kv 512.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:mtp:kv 32.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:mtp:tok_table 70.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:slab 416.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:weights 5568.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:work:attn_ml 0.04
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:work:logits 7.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load rec_conv 15.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:act8 2.92
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:hlast 2.50
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:logits 7.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:misc 3.13
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:qkv_gout_gated 11.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen used_MiB=6776.1 ctx_base_MiB=106.1 pool_total_MiB=1054.6 pool_slack_MiB=6.9
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen g_raw 2.25
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen gdn_state 149.62
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen gdn_state_ckpt 149.62
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen info:weights_mtp_head 227.81
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen kv 512.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen misc 5340.89
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen mtp:kv 32.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen mtp:misc 230.01
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen mtp:norms 0.10
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen mtp:tok_table 70.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen norms 55.10
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:kv 512.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:mtp:kv 32.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:mtp:tok_table 70.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:slab 416.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:weights 5568.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:work:logits 7.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen rec_conv 15.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:act8 2.92
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:hlast 2.50
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:logits 7.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:misc 3.13
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:tok_rows 0.14
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=1 ours {"prefill_tps": 585.2311596883168, "decode_tps": 63.73662332552339, "tok_per_round": 2.6993243243243246, "peak_mib": 6777}
+[Tesla T4] ctx=8192 mtp=1 base {"prefill_tps": 583.0300179939773, "decode_tps": 64.1547355998619, "tok_per_round": 2.726962457337884, "peak_mib": 6783}
+[Tesla T4] ctx=8192 mtp=1 fork {"decode_tps": 46.50342221590551, "prefill_tps": 305.9480910064109, "peak_mib": 7277}
+[Tesla T4] ctx=32768 mtp=0 ours MEM load used_MiB=7804.1 ctx_base_MiB=106.1 pool_total_MiB=2352.6 pool_slack_MiB=2.0
+[Tesla T4] ctx=32768 mtp=0 ours MEM load g_raw 2.25
+[Tesla T4] ctx=32768 mtp=0 ours MEM load gdn_state 149.62
+[Tesla T4] ctx=32768 mtp=0 ours MEM load info:weights_mtp_head 0.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load kv 2048.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load misc 5340.89
+[Tesla T4] ctx=32768 mtp=0 ours MEM load norms 55.10
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:kv 2048.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:slab 280.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:weights 5340.78
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:work:attn_ml 0.04
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:work:logits 7.59
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:act8 2.92
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:hlast 2.50
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:logits 7.59
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:misc 3.13
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:qkv_gout_gated 11.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen used_MiB=7816.1 ctx_base_MiB=106.1 pool_total_MiB=2352.6 pool_slack_MiB=1.9
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen g_raw 2.25
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen gdn_state 149.62
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen info:weights_mtp_head 0.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen kv 2048.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen misc 5340.89
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen norms 55.10
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:kv 2048.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:slab 280.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:weights 5340.78
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:work:logits 7.59
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:act8 2.92
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:hlast 2.50
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:logits 7.59
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:misc 3.13
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:tok_rows 0.14
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=0 ours {"prefill_tps": 618.4975070544534, "decode_tps": 37.4102482673695, "tok_per_round": 1.0, "peak_mib": 7817}
+[Tesla T4] ctx=32768 mtp=0 base {"prefill_tps": 615.8683004006185, "decode_tps": 37.48088615653631, "tok_per_round": 1.0, "peak_mib": 7817}
+[Tesla T4] ctx=32768 mtp=0 fork {"decode_tps": 32.856097153179356, "prefill_tps": 326.280335667268, "peak_mib": 7991}
+[Tesla T4] ctx=32768 mtp=1 ours MEM load used_MiB=8366.1 ctx_base_MiB=106.1 pool_total_MiB=2686.6 pool_slack_MiB=7.0
+[Tesla T4] ctx=32768 mtp=1 ours MEM load g_raw 2.25
+[Tesla T4] ctx=32768 mtp=1 ours MEM load gdn_state 149.62
+[Tesla T4] ctx=32768 mtp=1 ours MEM load gdn_state_ckpt 149.62
+[Tesla T4] ctx=32768 mtp=1 ours MEM load info:weights_mtp_head 227.81
+[Tesla T4] ctx=32768 mtp=1 ours MEM load kv 2048.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load misc 5340.89
+[Tesla T4] ctx=32768 mtp=1 ours MEM load mtp:kv 128.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load mtp:misc 230.03
+[Tesla T4] ctx=32768 mtp=1 ours MEM load mtp:norms 0.10
+[Tesla T4] ctx=32768 mtp=1 ours MEM load mtp:tok_table 70.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load norms 55.10
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:kv 2048.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:mtp:kv 128.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:mtp:tok_table 70.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:slab 416.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:weights 5568.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:work:attn_ml 0.04
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:work:logits 7.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load rec_conv 15.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:act8 2.92
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:hlast 2.50
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:logits 7.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:misc 3.13
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:qkv_gout_gated 11.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen used_MiB=8408.1 ctx_base_MiB=106.1 pool_total_MiB=2686.6 pool_slack_MiB=6.9
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen g_raw 2.25
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen gdn_state 149.62
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen gdn_state_ckpt 149.62
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen info:weights_mtp_head 227.81
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen kv 2048.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen misc 5340.89
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen mtp:kv 128.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen mtp:misc 230.03
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen mtp:norms 0.10
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen mtp:tok_table 70.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen norms 55.10
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:kv 2048.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:mtp:kv 128.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:mtp:tok_table 70.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:slab 416.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:weights 5568.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:work:logits 7.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen rec_conv 15.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:act8 2.92
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:hlast 2.50
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:logits 7.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:misc 3.13
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:tok_rows 0.14
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=1 ours {"prefill_tps": 581.5565545375567, "decode_tps": 63.954325057708324, "tok_per_round": 2.726962457337884, "peak_mib": 8409}
+[Tesla T4] ctx=32768 mtp=1 base {"prefill_tps": 579.7056133949594, "decode_tps": 63.54642473906453, "tok_per_round": 2.726962457337884, "peak_mib": 8409}
+[modal-client] 2026-12-02T23:54:10-0500 Loop attempt for _run_app.<locals>.heartbeat failed
+[modal-client] 2026-12-02T23:54:38-0500 Loop attempt for _run_app.<locals>.heartbeat failed
+
+# ================= T4 breakdown + peaks after the cuts (ours) vs main (base) vs fork, same workload =================
+ours kernel stack/local bytes (count value): STACK:64 | STACK:96 | STACK:112 | 
+base kernel stack/local bytes (count value): STACK:64 | STACK:96 | STACK:112 | 
+[Tesla T4] ctx=8192 mtp=0 ours MEM load used_MiB=5725.1 ctx_base_MiB=105.1 pool_total_MiB=304.6 pool_slack_MiB=2.0
+[Tesla T4] ctx=8192 mtp=0 ours MEM load g_raw 2.25
+[Tesla T4] ctx=8192 mtp=0 ours MEM load gdn_state 149.62
+[Tesla T4] ctx=8192 mtp=0 ours MEM load info:ctx_after_stack_limit 75.12
+[Tesla T4] ctx=8192 mtp=0 ours MEM load info:weights_mtp_head 0.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load misc 5340.89
+[Tesla T4] ctx=8192 mtp=0 ours MEM load norms 55.10
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:slab 280.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:weights 5340.78
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:work:attn_ml 0.04
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:work:logits 7.59
+[Tesla T4] ctx=8192 mtp=0 ours MEM load raw:work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:act8 2.92
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:hlast 2.50
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:logits 7.59
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:misc 3.13
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:qkv_gout_gated 11.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM load work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen used_MiB=5993.1 ctx_base_MiB=105.1 pool_total_MiB=304.6 pool_slack_MiB=1.9
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen g_raw 2.25
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen gdn_state 149.62
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen info:ctx_after_stack_limit 75.12
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen info:weights_mtp_head 0.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen misc 5340.89
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen norms 55.10
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:slab 280.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:weights 5340.78
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:work:logits 7.59
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen vmm:kv 256.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:act8 2.92
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:hlast 2.50
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:logits 7.59
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:misc 3.13
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:tok_rows 0.14
+[Tesla T4] ctx=8192 mtp=0 ours MEM after_gen work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=0 ours {"prefill_tps": 606.6013696866629, "decode_tps": 37.31560803448489, "tok_per_round": 1.0, "peak_mib": 5994, "fit": []}
+[Tesla T4] ctx=8192 mtp=0 base {"prefill_tps": 598.2599759565912, "decode_tps": 37.22962982528786, "tok_per_round": 1.0, "peak_mib": 6280, "fit": []}
+[Tesla T4] ctx=8192 mtp=0 fork {"decode_tps": 32.37789667840824, "prefill_tps": 310.34878323728634, "peak_mib": 6430}
+[Tesla T4] ctx=8192 mtp=1 ours MEM load used_MiB=6089.1 ctx_base_MiB=105.1 pool_total_MiB=440.6 pool_slack_MiB=7.0
+[Tesla T4] ctx=8192 mtp=1 ours MEM load g_raw 2.25
+[Tesla T4] ctx=8192 mtp=1 ours MEM load gdn_state 149.62
+[Tesla T4] ctx=8192 mtp=1 ours MEM load gdn_state_ckpt 149.62
+[Tesla T4] ctx=8192 mtp=1 ours MEM load info:ctx_after_stack_limit 75.12
+[Tesla T4] ctx=8192 mtp=1 ours MEM load info:weights_mtp_head 227.81
+[Tesla T4] ctx=8192 mtp=1 ours MEM load misc 5340.89
+[Tesla T4] ctx=8192 mtp=1 ours MEM load mtp:misc 230.01
+[Tesla T4] ctx=8192 mtp=1 ours MEM load mtp:norms 0.10
+[Tesla T4] ctx=8192 mtp=1 ours MEM load norms 55.10
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:slab 416.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:weights 5568.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:work:attn_ml 0.04
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:work:logits 7.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM load raw:work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load rec_conv 15.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:act8 2.92
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:hlast 2.50
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:logits 7.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:misc 3.13
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:qkv_gout_gated 11.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM load work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen used_MiB=6403.1 ctx_base_MiB=105.1 pool_total_MiB=440.6 pool_slack_MiB=6.9
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen g_raw 2.25
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen gdn_state 149.62
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen gdn_state_ckpt 149.62
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen info:ctx_after_stack_limit 75.12
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen info:weights_mtp_head 227.81
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen misc 5340.89
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen mtp:misc 230.01
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen mtp:norms 0.10
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen norms 55.10
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:slab 416.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:weights 5568.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:work:logits 7.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen rec_conv 15.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen vmm:kv 272.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:act8 2.92
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:hlast 2.50
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:logits 7.59
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:misc 3.13
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:tok_rows 0.14
+[Tesla T4] ctx=8192 mtp=1 ours MEM after_gen work:ybuf 17.00
+[Tesla T4] ctx=8192 mtp=1 ours {"prefill_tps": 559.1552767149697, "decode_tps": 61.71093136872207, "tok_per_round": 2.708474576271186, "peak_mib": 6404, "fit": []}
+[Tesla T4] ctx=8192 mtp=1 base {"prefill_tps": 557.5464777268546, "decode_tps": 61.61652572280541, "tok_per_round": 2.672240802675585, "peak_mib": 6776, "fit": []}
+[Tesla T4] ctx=8192 mtp=1 fork {"decode_tps": 44.58388301545769, "prefill_tps": 295.7920119980635, "peak_mib": 7276}
+[Tesla T4] ctx=32768 mtp=0 ours MEM load used_MiB=5725.1 ctx_base_MiB=105.1 pool_total_MiB=304.6 pool_slack_MiB=2.0
+[Tesla T4] ctx=32768 mtp=0 ours MEM load g_raw 2.25
+[Tesla T4] ctx=32768 mtp=0 ours MEM load gdn_state 149.62
+[Tesla T4] ctx=32768 mtp=0 ours MEM load info:ctx_after_stack_limit 75.12
+[Tesla T4] ctx=32768 mtp=0 ours MEM load info:weights_mtp_head 0.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load misc 5340.89
+[Tesla T4] ctx=32768 mtp=0 ours MEM load norms 55.10
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:slab 280.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:weights 5340.78
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:work:attn_ml 0.04
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:work:logits 7.59
+[Tesla T4] ctx=32768 mtp=0 ours MEM load raw:work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:act8 2.92
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:hlast 2.50
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:logits 7.59
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:misc 3.13
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:qkv_gout_gated 11.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM load work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen used_MiB=5993.1 ctx_base_MiB=105.1 pool_total_MiB=304.6 pool_slack_MiB=1.9
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen g_raw 2.25
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen gdn_state 149.62
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen info:ctx_after_stack_limit 75.12
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen info:weights_mtp_head 0.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen misc 5340.89
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen norms 55.10
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:slab 280.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:weights 5340.78
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:work:logits 7.59
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen vmm:kv 256.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:act8 2.92
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:hlast 2.50
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:logits 7.59
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:misc 3.13
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:tok_rows 0.14
+[Tesla T4] ctx=32768 mtp=0 ours MEM after_gen work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=0 ours {"prefill_tps": 594.446429623062, "decode_tps": 37.09267576245828, "tok_per_round": 1.0, "peak_mib": 5994, "fit": []}
+[Tesla T4] ctx=32768 mtp=0 base {"prefill_tps": 592.8396019869595, "decode_tps": 37.11401541638438, "tok_per_round": 1.0, "peak_mib": 7816, "fit": []}
+[Tesla T4] ctx=32768 mtp=0 fork {"decode_tps": 32.281808567341805, "prefill_tps": 314.342136243372, "peak_mib": 7990}
+[Tesla T4] ctx=32768 mtp=1 ours MEM load used_MiB=6089.1 ctx_base_MiB=105.1 pool_total_MiB=440.6 pool_slack_MiB=7.0
+[Tesla T4] ctx=32768 mtp=1 ours MEM load g_raw 2.25
+[Tesla T4] ctx=32768 mtp=1 ours MEM load gdn_state 149.62
+[Tesla T4] ctx=32768 mtp=1 ours MEM load gdn_state_ckpt 149.62
+[Tesla T4] ctx=32768 mtp=1 ours MEM load info:ctx_after_stack_limit 75.12
+[Tesla T4] ctx=32768 mtp=1 ours MEM load info:weights_mtp_head 227.81
+[Tesla T4] ctx=32768 mtp=1 ours MEM load misc 5340.89
+[Tesla T4] ctx=32768 mtp=1 ours MEM load mtp:misc 230.03
+[Tesla T4] ctx=32768 mtp=1 ours MEM load mtp:norms 0.10
+[Tesla T4] ctx=32768 mtp=1 ours MEM load norms 55.10
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:slab 416.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:weights 5568.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:work:attn_ml 0.04
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:work:logits 7.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM load raw:work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load rec_conv 15.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:act8 2.92
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:hlast 2.50
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:logits 7.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:misc 3.13
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:qkv_gout_gated 11.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM load work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen used_MiB=6403.1 ctx_base_MiB=105.1 pool_total_MiB=440.6 pool_slack_MiB=6.9
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen g_raw 2.25
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen gdn_state 149.62
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen gdn_state_ckpt 149.62
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen info:ctx_after_stack_limit 75.12
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen info:weights_mtp_head 227.81
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen misc 5340.89
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen mtp:misc 230.03
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen mtp:norms 0.10
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen norms 55.10
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:slab 416.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:weights 5568.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:work:logits 7.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen rec_conv 15.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen vmm:kv 272.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:act8 2.92
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:hlast 2.50
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:logits 7.59
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:misc 3.13
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:tok_rows 0.14
+[Tesla T4] ctx=32768 mtp=1 ours MEM after_gen work:ybuf 17.00
+[Tesla T4] ctx=32768 mtp=1 ours {"prefill_tps": 557.5202060101525, "decode_tps": 62.12520693851799, "tok_per_round": 2.6812080536912752, "peak_mib": 6404, "fit": []}
+[Tesla T4] ctx=32768 mtp=1 base {"prefill_tps": 556.5437239045255, "decode_tps": 61.33587652137752, "tok_per_round": 2.654485049833887, "peak_mib": 8408, "fit": []}
+[Tesla T4] ctx=32768 mtp=1 fork {"decode_tps": 44.59737130829232, "prefill_tps": 296.7528457409736, "peak_mib": 8932}
+
+# ================= T4 KV growth across 4096 / 8192 positions at ctx 16K: tokens vs whole buffers =================
+ours kernel stack/local bytes (count value): STACK:64 | STACK:96 | STACK:112 | 
+[Tesla T4] grow mtp=0 {'TR_KV_FULL': '1'} peak_mib=6769 lens=[200, 64, 64, 64]
+[Tesla T4] grow mtp=0 {} peak_mib=6513 lens=[200, 64, 64, 64]
+[Tesla T4] grow mtp=0 lazy == full: True
+[Tesla T4] grow mtp=1 {'TR_KV_FULL': '1'} peak_mib=7227 lens=[200, 64, 64, 64]
+[Tesla T4] grow mtp=1 {} peak_mib=6955 lens=[200, 64, 64, 64]
+[Tesla T4] grow mtp=1 lazy == full: True
+
+# ================= T4 ctx 4096: TR_LOWVRAM and the 6144 MiB fit test (FIT_MIB: the rest of the card held by a ballast allocation) =================
+ours kernel stack/local bytes (count value): STACK:64 | STACK:96 | STACK:112 | 
+[Tesla T4] {} ctx=4096 mtp=0 MEM load used_MiB=5725.4 ctx_base_MiB=105.4 pool_total_MiB=304.6 pool_slack_MiB=2.0
+[Tesla T4] {} ctx=4096 mtp=0 MEM load g_raw 2.25
+[Tesla T4] {} ctx=4096 mtp=0 MEM load gdn_state 149.62
+[Tesla T4] {} ctx=4096 mtp=0 MEM load info:ctx_after_stack_limit 75.38
+[Tesla T4] {} ctx=4096 mtp=0 MEM load info:weights_mtp_head 0.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM load misc 5340.89
+[Tesla T4] {} ctx=4096 mtp=0 MEM load norms 55.10
+[Tesla T4] {} ctx=4096 mtp=0 MEM load raw:slab 280.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM load raw:weights 5340.78
+[Tesla T4] {} ctx=4096 mtp=0 MEM load raw:work:attn_ml 0.04
+[Tesla T4] {} ctx=4096 mtp=0 MEM load raw:work:logits 7.59
+[Tesla T4] {} ctx=4096 mtp=0 MEM load raw:work:ybuf 17.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM load work:act8 2.92
+[Tesla T4] {} ctx=4096 mtp=0 MEM load work:hlast 2.50
+[Tesla T4] {} ctx=4096 mtp=0 MEM load work:logits 7.59
+[Tesla T4] {} ctx=4096 mtp=0 MEM load work:misc 3.13
+[Tesla T4] {} ctx=4096 mtp=0 MEM load work:qkv_gout_gated 11.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM load work:ybuf 17.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen used_MiB=5993.4 ctx_base_MiB=105.4 pool_total_MiB=304.6 pool_slack_MiB=1.9
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen g_raw 2.25
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen gdn_state 149.62
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen info:ctx_after_stack_limit 75.38
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen info:weights_mtp_head 0.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen misc 5340.89
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen norms 55.10
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen raw:slab 280.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen raw:weights 5340.78
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen raw:work:logits 7.59
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen vmm:kv 256.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen work:act8 2.92
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen work:hlast 2.50
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen work:logits 7.59
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen work:misc 3.13
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen work:tok_rows 0.14
+[Tesla T4] {} ctx=4096 mtp=0 MEM after_gen work:ybuf 17.00
+[Tesla T4] {} ctx=4096 mtp=0 {"prefill_tps": 567.6925364385052, "decode_tps": 36.04221904289743, "tok_per_round": 1.0, "peak_mib": 5994, "fit": []}
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load used_MiB=5675.4 ctx_base_MiB=105.4 pool_total_MiB=255.6 pool_slack_MiB=4.1
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load g_raw 0.56
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load gdn_state 149.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load info:ctx_after_stack_limit 75.38
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load info:weights_mtp_head 0.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load misc 5340.89
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load norms 55.10
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load raw:slab 248.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load raw:weights 5340.78
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load raw:work:attn_ml 0.04
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load raw:work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load work:act8 2.92
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load work:hlast 0.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load work:misc 1.25
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load work:qkv_gout_gated 2.75
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM load work:ybuf 4.88
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen used_MiB=5943.4 ctx_base_MiB=105.4 pool_total_MiB=255.6 pool_slack_MiB=4.0
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen g_raw 0.56
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen gdn_state 149.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen info:ctx_after_stack_limit 75.38
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen info:weights_mtp_head 0.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen misc 5340.89
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen norms 55.10
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen raw:slab 248.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen raw:weights 5340.78
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen raw:work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen vmm:kv 256.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen work:act8 2.92
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen work:hlast 0.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen work:misc 1.25
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen work:qkv_gout_gated 2.75
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen work:tok_rows 0.14
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 MEM after_gen work:ybuf 4.88
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=0 {"prefill_tps": 385.5333410560274, "decode_tps": 35.189868873391255, "tok_per_round": 1.0, "peak_mib": 5944, "fit": []}
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load used_MiB=14509.4 ctx_base_MiB=8889.4 pool_total_MiB=304.6 pool_slack_MiB=2.0
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load g_raw 2.25
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load gdn_state 149.62
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load info:ctx_after_stack_limit 8859.38
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load info:weights_mtp_head 0.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load misc 5340.89
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load norms 55.10
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load raw:slab 280.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load raw:weights 5340.78
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load raw:work:attn_ml 0.04
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load raw:work:logits 7.59
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load raw:work:ybuf 17.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:act8 2.92
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:hlast 2.50
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:logits 7.59
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:misc 3.13
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:qkv_gout_gated 11.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:ybuf 17.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen used_MiB=14777.4 ctx_base_MiB=8889.4 pool_total_MiB=304.6 pool_slack_MiB=1.9
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen g_raw 2.25
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen gdn_state 149.62
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen info:ctx_after_stack_limit 8859.38
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen info:weights_mtp_head 0.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen misc 5340.89
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen norms 55.10
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen raw:slab 280.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen raw:weights 5340.78
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen raw:work:logits 7.59
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen vmm:kv 256.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:act8 2.92
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:hlast 2.50
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:logits 7.59
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:misc 3.13
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:tok_rows 0.14
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:ybuf 17.00
+[Tesla T4] {'FIT_MIB': '6144'} ctx=4096 mtp=0 {"prefill_tps": 544.1527298209179, "decode_tps": 35.393434017697295, "tok_per_round": 1.0, "peak_mib": 14778, "fit": ["FIT held MiB 8782 free MiB 6036"]}
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load used_MiB=14459.4 ctx_base_MiB=8889.4 pool_total_MiB=255.6 pool_slack_MiB=4.1
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load g_raw 0.56
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load gdn_state 149.62
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load info:ctx_after_stack_limit 8859.38
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load info:weights_mtp_head 0.00
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load misc 5340.89
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load norms 55.10
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load raw:slab 248.00
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load raw:weights 5340.78
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load raw:work:attn_ml 0.04
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load raw:work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:act8 2.92
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:hlast 0.62
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:misc 1.25
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:qkv_gout_gated 2.75
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM load work:ybuf 4.88
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen used_MiB=14727.4 ctx_base_MiB=8889.4 pool_total_MiB=255.6 pool_slack_MiB=4.0
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen g_raw 0.56
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen gdn_state 149.62
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen info:ctx_after_stack_limit 8859.38
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen info:weights_mtp_head 0.00
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen misc 5340.89
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen norms 55.10
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen raw:slab 248.00
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen raw:weights 5340.78
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen raw:work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen vmm:kv 256.00
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:act8 2.92
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:hlast 0.62
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:misc 1.25
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:qkv_gout_gated 2.75
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:tok_rows 0.14
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 MEM after_gen work:ybuf 4.88
+[Tesla T4] {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} ctx=4096 mtp=0 {"prefill_tps": 397.0113732376709, "decode_tps": 35.462240607665414, "tok_per_round": 1.0, "peak_mib": 14728, "fit": ["FIT held MiB 8782 free MiB 6036"]}
+[Tesla T4] {} ctx=4096 mtp=1 MEM load used_MiB=6089.4 ctx_base_MiB=105.4 pool_total_MiB=440.6 pool_slack_MiB=7.0
+[Tesla T4] {} ctx=4096 mtp=1 MEM load g_raw 2.25
+[Tesla T4] {} ctx=4096 mtp=1 MEM load gdn_state 149.62
+[Tesla T4] {} ctx=4096 mtp=1 MEM load gdn_state_ckpt 149.62
+[Tesla T4] {} ctx=4096 mtp=1 MEM load info:ctx_after_stack_limit 75.38
+[Tesla T4] {} ctx=4096 mtp=1 MEM load info:weights_mtp_head 227.81
+[Tesla T4] {} ctx=4096 mtp=1 MEM load misc 5340.89
+[Tesla T4] {} ctx=4096 mtp=1 MEM load mtp:misc 229.94
+[Tesla T4] {} ctx=4096 mtp=1 MEM load mtp:norms 0.10
+[Tesla T4] {} ctx=4096 mtp=1 MEM load norms 55.10
+[Tesla T4] {} ctx=4096 mtp=1 MEM load raw:slab 416.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM load raw:weights 5568.59
+[Tesla T4] {} ctx=4096 mtp=1 MEM load raw:work:attn_ml 0.04
+[Tesla T4] {} ctx=4096 mtp=1 MEM load raw:work:logits 7.59
+[Tesla T4] {} ctx=4096 mtp=1 MEM load raw:work:ybuf 17.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM load rec_conv 15.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM load work:act8 2.92
+[Tesla T4] {} ctx=4096 mtp=1 MEM load work:hlast 2.50
+[Tesla T4] {} ctx=4096 mtp=1 MEM load work:logits 7.59
+[Tesla T4] {} ctx=4096 mtp=1 MEM load work:misc 3.13
+[Tesla T4] {} ctx=4096 mtp=1 MEM load work:qkv_gout_gated 11.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM load work:ybuf 17.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen used_MiB=6409.4 ctx_base_MiB=105.4 pool_total_MiB=440.6 pool_slack_MiB=6.9
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen g_raw 2.25
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen gdn_state 149.62
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen gdn_state_ckpt 149.62
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen info:ctx_after_stack_limit 75.38
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen info:weights_mtp_head 227.81
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen misc 5340.89
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen mtp:misc 229.94
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen mtp:norms 0.10
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen norms 55.10
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen raw:slab 416.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen raw:weights 5568.59
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen raw:work:logits 7.59
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen raw:work:ybuf 17.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen rec_conv 15.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen vmm:kv 272.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen work:act8 2.92
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen work:hlast 2.50
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen work:logits 7.59
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen work:misc 3.13
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen work:qkv_gout_gated 11.00
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen work:tok_rows 0.14
+[Tesla T4] {} ctx=4096 mtp=1 MEM after_gen work:ybuf 17.00
+[Tesla T4] {} ctx=4096 mtp=1 {"prefill_tps": 506.8098350648878, "decode_tps": 52.16572769259016, "tok_per_round": 2.4829721362229105, "peak_mib": 6410, "fit": []}
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load used_MiB=6063.4 ctx_base_MiB=105.4 pool_total_MiB=415.6 pool_slack_MiB=4.7
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load g_raw 0.56
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load gdn_state 149.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load gdn_state_ckpt 149.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load info:ctx_after_stack_limit 75.38
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load info:weights_mtp_head 227.81
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load misc 5340.89
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load mtp:misc 229.94
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load mtp:norms 0.10
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load norms 55.10
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load raw:slab 408.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load raw:weights 5568.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load raw:work:attn_ml 0.04
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load raw:work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load rec_conv 15.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load work:act8 2.92
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load work:hlast 0.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load work:misc 1.25
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load work:qkv_gout_gated 2.75
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM load work:ybuf 4.88
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen used_MiB=6383.4 ctx_base_MiB=105.4 pool_total_MiB=415.6 pool_slack_MiB=4.5
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen g_raw 0.56
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen gdn_state 149.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen gdn_state_ckpt 149.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen info:ctx_after_stack_limit 75.38
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen info:weights_mtp_head 227.81
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen misc 5340.89
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen mtp:misc 229.94
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen mtp:norms 0.10
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen norms 55.10
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen raw:slab 408.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen raw:weights 5568.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen raw:work:attn_ml 0.04
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen raw:work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen rec_conv 15.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen vmm:kv 272.00
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen work:act8 2.92
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen work:hlast 0.62
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen work:logits 7.59
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen work:misc 1.25
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen work:qkv_gout_gated 2.75
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen work:tok_rows 0.14
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 MEM after_gen work:ybuf 4.88
+[Tesla T4] {'TR_LOWVRAM': '1'} ctx=4096 mtp=1 {"prefill_tps": 378.4434082035789, "decode_tps": 52.28204915716593, "tok_per_round": 2.4753086419753085, "peak_mib": 6384, "fit": []}
+FIT held MiB 8782 free MiB 6036
+KV: out of device memory growing the cache to 4096 positions
+[Tesla T4] low ctx=4096 mtp=1 {'FIT_MIB': '6144'} FAILED
+FIT held MiB 8782 free MiB 6036
+KV: out of device memory growing the cache to 4096 positions
+[Tesla T4] low ctx=4096 mtp=1 {'TR_LOWVRAM': '1', 'FIT_MIB': '6144'} FAILED
+
+# ================= T4 speed A/B vs main, ctx 4096, 4 reps alternating =================
+ours kernel stack/local bytes (count value): STACK:64 | STACK:96 | STACK:112 | 
+base kernel stack/local bytes (count value): STACK:64 | STACK:96 | STACK:112 | 
+[Tesla T4] rep0 ours mtp=0 ctx=4096 {"prefill_tps": 636.060867415916, "decode_tps": 37.7798860056346, "tok_per_round": 1.0, "peak_mib": 5993, "fit": []}
+[Tesla T4] rep0 base mtp=0 ctx=4096 {"prefill_tps": 625.6414579552629, "decode_tps": 37.67912530196731, "tok_per_round": 1.0, "peak_mib": 6023, "fit": []}
+[Tesla T4] rep0 ours mtp=1 ctx=4096 {"prefill_tps": 584.8731314046308, "decode_tps": 63.76720799284, "tok_per_round": 2.652317880794702, "peak_mib": 6409, "fit": []}
+[Tesla T4] rep0 base mtp=1 ctx=4096 {"prefill_tps": 580.7954952103614, "decode_tps": 63.29147458447235, "tok_per_round": 2.661129568106312, "peak_mib": 6503, "fit": []}
+[Tesla T4] rep1 base mtp=0 ctx=4096 {"prefill_tps": 617.2635036042642, "decode_tps": 37.55222074265912, "tok_per_round": 1.0, "peak_mib": 6023, "fit": []}
+[Tesla T4] rep1 ours mtp=0 ctx=4096 {"prefill_tps": 615.3678062758681, "decode_tps": 37.53622384652621, "tok_per_round": 1.0, "peak_mib": 5993, "fit": []}
+[Tesla T4] rep1 base mtp=1 ctx=4096 {"prefill_tps": 579.3093010536226, "decode_tps": 63.704291669536005, "tok_per_round": 2.7244897959183674, "peak_mib": 6503, "fit": []}
+[Tesla T4] rep1 ours mtp=1 ctx=4096 {"prefill_tps": 580.314722946589, "decode_tps": 62.51431277854925, "tok_per_round": 2.646864686468647, "peak_mib": 6403, "fit": []}
+[Tesla T4] rep2 ours mtp=0 ctx=4096 {"prefill_tps": 615.0414942801063, "decode_tps": 37.48438283354731, "tok_per_round": 1.0, "peak_mib": 5993, "fit": []}
+[Tesla T4] rep2 base mtp=0 ctx=4096 {"prefill_tps": 614.8823852750653, "decode_tps": 37.469663815253774, "tok_per_round": 1.0, "peak_mib": 6023, "fit": []}
+[Tesla T4] rep2 ours mtp=1 ctx=4096 {"prefill_tps": 578.81050852967, "decode_tps": 63.550781859696556, "tok_per_round": 2.7152542372881356, "peak_mib": 6403, "fit": []}
+[Tesla T4] rep2 base mtp=1 ctx=4096 {"prefill_tps": 579.9269740132002, "decode_tps": 63.35533047466659, "tok_per_round": 2.6435643564356432, "peak_mib": 6503, "fit": []}
+[Tesla T4] rep3 base mtp=0 ctx=4096 {"prefill_tps": 614.9212964185895, "decode_tps": 37.535852256108996, "tok_per_round": 1.0, "peak_mib": 6023, "fit": []}
+[Tesla T4] rep3 ours mtp=0 ctx=4096 {"prefill_tps": 614.0203421699086, "decode_tps": 37.468127318568904, "tok_per_round": 1.0, "peak_mib": 5993, "fit": []}
+[Tesla T4] rep3 base mtp=1 ctx=4096 {"prefill_tps": 580.1110871891317, "decode_tps": 63.4186095868493, "tok_per_round": 2.7094594594594597, "peak_mib": 6503, "fit": []}
+[Tesla T4] rep3 ours mtp=1 ctx=4096 {"prefill_tps": 577.6646897920358, "decode_tps": 63.384157679159934, "tok_per_round": 2.7278911564625847, "peak_mib": 6409, "fit": []}
+[Tesla T4] SUMMARY {"ours_mtp0": {"decode_tps": 37.54, "prefill_tps": 615.37, "tok_per_round": 1.0, "peak_mib": 5993}, "base_mtp0": {"decode_tps": 37.55, "prefill_tps": 617.26, "tok_per_round": 1.0, "peak_mib": 6023}, "ours_mtp1": {"decode_tps": 63.55, "prefill_tps": 580.31, "tok_per_round": 2.72, "peak_mib": 6409}, "base_mtp1": {"decode_tps": 63.42, "prefill_tps": 580.11, "tok_per_round": 2.71, "peak_mib": 6503}}
+[Tesla T4] mtp=0 ours/base decode 0.9997 prefill 0.9969 peak 5993 vs 6023
+[Tesla T4] mtp=1 ours/base decode 1.0020 prefill 1.0003 peak 6409 vs 6503
+[modal-client] 2026-12-03T00:25:12-0500 Timed out waiting for final app logs.
+
+# ================= L4 speed A/B vs main, ctx 4096, 4 reps alternating =================
+ours kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+base kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+[NVIDIA L4] rep0 ours mtp=0 ctx=4096 {"prefill_tps": 1364.1002899251296, "decode_tps": 40.290596645029474, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] rep0 base mtp=0 ctx=4096 {"prefill_tps": 1364.1020229040666, "decode_tps": 40.22327311707204, "tok_per_round": 1.0, "peak_mib": 6111, "fit": []}
+[NVIDIA L4] rep0 ours mtp=1 ctx=4096 {"prefill_tps": 1287.104106387831, "decode_tps": 80.12443063169408, "tok_per_round": 2.7551724137931037, "peak_mib": 6457, "fit": []}
+[NVIDIA L4] rep0 base mtp=1 ctx=4096 {"prefill_tps": 1298.5249297521386, "decode_tps": 79.7194730631163, "tok_per_round": 2.7363013698630136, "peak_mib": 6591, "fit": []}
+[NVIDIA L4] rep1 base mtp=0 ctx=4096 {"prefill_tps": 1353.656071981643, "decode_tps": 40.15864413655685, "tok_per_round": 1.0, "peak_mib": 6111, "fit": []}
+[NVIDIA L4] rep1 ours mtp=0 ctx=4096 {"prefill_tps": 1336.516506104535, "decode_tps": 40.176750959426506, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] rep1 base mtp=1 ctx=4096 {"prefill_tps": 1284.8181784460014, "decode_tps": 79.04414140188382, "tok_per_round": 2.708474576271186, "peak_mib": 6591, "fit": []}
+[NVIDIA L4] rep1 ours mtp=1 ctx=4096 {"prefill_tps": 1267.4475804625083, "decode_tps": 79.23072953692409, "tok_per_round": 2.726962457337884, "peak_mib": 6457, "fit": []}
+[NVIDIA L4] rep2 ours mtp=0 ctx=4096 {"prefill_tps": 1321.9563058565418, "decode_tps": 40.09967766090227, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] rep2 base mtp=0 ctx=4096 {"prefill_tps": 1327.7139114873323, "decode_tps": 40.03960588238478, "tok_per_round": 1.0, "peak_mib": 6111, "fit": []}
+[NVIDIA L4] rep2 ours mtp=1 ctx=4096 {"prefill_tps": 1264.0406097107311, "decode_tps": 79.84960858286638, "tok_per_round": 2.7743055555555554, "peak_mib": 6457, "fit": []}
+[NVIDIA L4] rep2 base mtp=1 ctx=4096 {"prefill_tps": 1273.4905711315132, "decode_tps": 79.36619729402534, "tok_per_round": 2.7551724137931037, "peak_mib": 6591, "fit": []}
+[NVIDIA L4] rep3 base mtp=0 ctx=4096 {"prefill_tps": 1331.6520272192367, "decode_tps": 40.04409847490577, "tok_per_round": 1.0, "peak_mib": 6111, "fit": []}
+[NVIDIA L4] rep3 ours mtp=0 ctx=4096 {"prefill_tps": 1316.4939234683611, "decode_tps": 40.06770069854349, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] rep3 base mtp=1 ctx=4096 {"prefill_tps": 1273.0464800367304, "decode_tps": 79.18761531299174, "tok_per_round": 2.745704467353952, "peak_mib": 6591, "fit": []}
+[NVIDIA L4] rep3 ours mtp=1 ctx=4096 {"prefill_tps": 1257.2106618130258, "decode_tps": 78.98135317455154, "tok_per_round": 2.7363013698630136, "peak_mib": 6457, "fit": []}
+[NVIDIA L4] SUMMARY {"ours_mtp0": {"decode_tps": 40.18, "prefill_tps": 1336.52, "tok_per_round": 1.0, "peak_mib": 6047}, "base_mtp0": {"decode_tps": 40.16, "prefill_tps": 1353.66, "tok_per_round": 1.0, "peak_mib": 6111}, "ours_mtp1": {"decode_tps": 79.85, "prefill_tps": 1267.45, "tok_per_round": 2.76, "peak_mib": 6457}, "base_mtp1": {"decode_tps": 79.37, "prefill_tps": 1284.82, "tok_per_round": 2.75, "peak_mib": 6591}}
+[NVIDIA L4] mtp=0 ours/base decode 1.0005 prefill 0.9873 peak 6047 vs 6111
+[NVIDIA L4] mtp=1 ours/base decode 1.0060 prefill 0.9865 peak 6457 vs 6591
+
+# ================= L4 isolation at ctx 4096 (KV still grown there at the time): ours / whole KV / whole KV + 1 KB stack / main =================
+ours kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+base kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+[NVIDIA L4] ab rep0 ours {"prefill_tps": 1366.0098836894952, "decode_tps": 40.23742630022262, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep0 kvfull {"prefill_tps": 1370.986855024777, "decode_tps": 40.21172758926202, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep0 kvfull_stack1k {"prefill_tps": 1356.2402196020676, "decode_tps": 40.11148411945353, "tok_per_round": 1.0, "peak_mib": 6112, "fit": []}
+[NVIDIA L4] ab rep0 base {"prefill_tps": 1346.7687091350967, "decode_tps": 40.13076214798134, "tok_per_round": 1.0, "peak_mib": 6112, "fit": []}
+[NVIDIA L4] ab rep1 base {"prefill_tps": 1339.8768788835669, "decode_tps": 40.0120483938312, "tok_per_round": 1.0, "peak_mib": 6112, "fit": []}
+[NVIDIA L4] ab rep1 kvfull_stack1k {"prefill_tps": 1320.8082534691855, "decode_tps": 39.9794110794308, "tok_per_round": 1.0, "peak_mib": 6112, "fit": []}
+[NVIDIA L4] ab rep1 kvfull {"prefill_tps": 1332.9728938906703, "decode_tps": 40.05477840167739, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep1 ours {"prefill_tps": 1318.2983649599457, "decode_tps": 39.996100591227055, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep2 ours {"prefill_tps": 1296.9948433870577, "decode_tps": 39.887702833317846, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep2 kvfull {"prefill_tps": 1323.9887772986137, "decode_tps": 39.955589185931814, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep2 kvfull_stack1k {"prefill_tps": 1326.8148373318802, "decode_tps": 39.95891986095955, "tok_per_round": 1.0, "peak_mib": 6112, "fit": []}
+[NVIDIA L4] ab rep2 base {"prefill_tps": 1316.8362074767126, "decode_tps": 39.95855091481736, "tok_per_round": 1.0, "peak_mib": 6112, "fit": []}
+[NVIDIA L4] ab rep3 base {"prefill_tps": 1322.5432981494107, "decode_tps": 39.95064172895989, "tok_per_round": 1.0, "peak_mib": 6112, "fit": []}
+[NVIDIA L4] ab rep3 kvfull_stack1k {"prefill_tps": 1330.8381233025489, "decode_tps": 39.95068571673157, "tok_per_round": 1.0, "peak_mib": 6112, "fit": []}
+[NVIDIA L4] ab rep3 kvfull {"prefill_tps": 1318.6725597502148, "decode_tps": 39.92368388608, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep3 ours {"prefill_tps": 1311.305461392217, "decode_tps": 39.89131785850973, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] AB {"ours": {"decode_tps": 40.0, "prefill_tps": 1318.3, "peak_mib": 6048}, "kvfull": {"decode_tps": 40.05, "prefill_tps": 1332.97, "peak_mib": 6048}, "kvfull_stack1k": {"decode_tps": 39.98, "prefill_tps": 1330.84, "peak_mib": 6112}, "base": {"decode_tps": 40.01, "prefill_tps": 1339.88, "peak_mib": 6112}}
+[modal-client] 2026-12-03T00:34:46-0500 Timed out waiting for final app logs.
+
+# ================= L4 grown vs whole KV at ctx 8192 (ABBA, 6 reps) =================
+ours kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+[NVIDIA L4] ab rep0 ours {"prefill_tps": 1321.7419109240723, "decode_tps": 40.09373505049557, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep0 kvfull {"prefill_tps": 1331.0583671213994, "decode_tps": 40.06977122335323, "tok_per_round": 1.0, "peak_mib": 6304, "fit": []}
+[NVIDIA L4] ab rep1 kvfull {"prefill_tps": 1324.273924215805, "decode_tps": 40.02078180856795, "tok_per_round": 1.0, "peak_mib": 6304, "fit": []}
+[NVIDIA L4] ab rep1 ours {"prefill_tps": 1297.6267136091867, "decode_tps": 39.977272623195304, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep2 ours {"prefill_tps": 1291.3957647007885, "decode_tps": 39.92211452242137, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep2 kvfull {"prefill_tps": 1311.5078733058479, "decode_tps": 39.95882670407351, "tok_per_round": 1.0, "peak_mib": 6304, "fit": []}
+[NVIDIA L4] ab rep3 kvfull {"prefill_tps": 1310.1532451705843, "decode_tps": 39.91685071868944, "tok_per_round": 1.0, "peak_mib": 6304, "fit": []}
+[NVIDIA L4] ab rep3 ours {"prefill_tps": 1283.5063976333097, "decode_tps": 39.781526787662806, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep4 ours {"prefill_tps": 1273.4501692485978, "decode_tps": 39.78347727142932, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] ab rep4 kvfull {"prefill_tps": 1278.763783585669, "decode_tps": 39.76104867116865, "tok_per_round": 1.0, "peak_mib": 6304, "fit": []}
+[NVIDIA L4] ab rep5 kvfull {"prefill_tps": 1283.352990944897, "decode_tps": 39.84086118364652, "tok_per_round": 1.0, "peak_mib": 6304, "fit": []}
+[NVIDIA L4] ab rep5 ours {"prefill_tps": 1280.1887409001956, "decode_tps": 39.87899736466704, "tok_per_round": 1.0, "peak_mib": 6048, "fit": []}
+[NVIDIA L4] AB {"ours": {"decode_tps": 39.92, "prefill_tps": 1291.4, "peak_mib": 6048}, "kvfull": {"decode_tps": 39.96, "prefill_tps": 1311.51, "peak_mib": 6304}}
+
+# ================= A10 grown vs whole KV at ctx 8192 (ABBA, 6 reps) =================
+ours kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+[NVIDIA A10G] ab rep0 ours {"prefill_tps": 1435.7925228905349, "decode_tps": 72.15939902461523, "tok_per_round": 1.0, "peak_mib": 6085, "fit": []}
+[NVIDIA A10G] ab rep0 kvfull {"prefill_tps": 1435.2179763506356, "decode_tps": 72.19152284767016, "tok_per_round": 1.0, "peak_mib": 6341, "fit": []}
+[NVIDIA A10G] ab rep1 kvfull {"prefill_tps": 1438.2797627808204, "decode_tps": 72.26277475489628, "tok_per_round": 1.0, "peak_mib": 6341, "fit": []}
+[NVIDIA A10G] ab rep1 ours {"prefill_tps": 1435.7176498510369, "decode_tps": 72.2774507142068, "tok_per_round": 1.0, "peak_mib": 6085, "fit": []}
+[NVIDIA A10G] ab rep2 ours {"prefill_tps": 1436.8576690478428, "decode_tps": 72.2824592783274, "tok_per_round": 1.0, "peak_mib": 6085, "fit": []}
+[NVIDIA A10G] ab rep2 kvfull {"prefill_tps": 1438.4175263886318, "decode_tps": 72.26515860201539, "tok_per_round": 1.0, "peak_mib": 6341, "fit": []}
+[NVIDIA A10G] ab rep3 kvfull {"prefill_tps": 1436.845651827735, "decode_tps": 72.26228160278662, "tok_per_round": 1.0, "peak_mib": 6341, "fit": []}
+[NVIDIA A10G] ab rep3 ours {"prefill_tps": 1437.1533559710413, "decode_tps": 72.16494557026296, "tok_per_round": 1.0, "peak_mib": 6085, "fit": []}
+[NVIDIA A10G] ab rep4 ours {"prefill_tps": 1437.9877045255944, "decode_tps": 72.25559495037302, "tok_per_round": 1.0, "peak_mib": 6085, "fit": []}
+[NVIDIA A10G] ab rep4 kvfull {"prefill_tps": 1437.6445131603216, "decode_tps": 72.29887823211335, "tok_per_round": 1.0, "peak_mib": 6341, "fit": []}
+[NVIDIA A10G] ab rep5 kvfull {"prefill_tps": 1436.4520788245284, "decode_tps": 72.21227461750992, "tok_per_round": 1.0, "peak_mib": 6341, "fit": []}
+[NVIDIA A10G] ab rep5 ours {"prefill_tps": 1437.645475599841, "decode_tps": 72.27032383858905, "tok_per_round": 1.0, "peak_mib": 6085, "fit": []}
+[NVIDIA A10G] AB {"ours": {"decode_tps": 72.27, "prefill_tps": 1437.15, "peak_mib": 6085}, "kvfull": {"decode_tps": 72.26, "prefill_tps": 1437.64, "peak_mib": 6341}}
+
+# ================= T4 gates: consistency =================
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.7e-07', '1.7e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.4e-07'], 'B': ['8.5e-08', '1.1e-07', '1.1e-07', '1.1e-07', '1.1e-07', '1.1e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['2.3e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.0e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.8e-07', '1.7e-07', '1.7e-07', '1.9e-07', '1.9e-07', '1.9e-07'], 'B': ['8.9e-08', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '1.4e-07'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['3.2e-07', '3.4e-07', '3.0e-07', '2.8e-07', '2.8e-07', '2.8e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '4.3e-07', 511: '3.9e-07', 512: '4.1e-07', 513: '4.5e-07', 1500: '5.5e-07', 3000: '4.5e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '5.6e-07', 511: '4.6e-07', 512: '5.4e-07', 513: '6.1e-07', 1500: '5.0e-07', 3000: '4.2e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.099630 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.067602 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.081305 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.081305 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.080064 same argmax 40/42
+17+then 4s: positions 121 max|logit diff| 0.088982 same argmax 117/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+
+# ================= T4 gates: spec_test (cur, fx = TR_SPEC_FIXED=1; D=0,3,5; orig + broad) =================
+[orig] D=0: decode-only 37.61 tok/s (runs 37.61); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 66.56 tok/s (runs 66.56); tokens 600; rounds 211, drafts/round 2.85, accept rate 0.648, tokens/round 2.848; P(>=k accepted) 0.810 0.611 0.427; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 66.38 tok/s (runs 66.38); tokens 600; rounds 209, drafts/round 2.97, accept rate 0.632, tokens/round 2.876; P(>=k accepted) 0.804 0.608 0.464 0.000 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.45 tok/s (runs 37.45); tokens 1966; ids below 8K/16K/32K/64K: 0.762/0.842/0.906/0.966; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 63.19 tok/s (runs 63.19); tokens 1966; rounds 778, drafts/round 2.31, accept rate 0.662, tokens/round 2.528; P(>=k accepted) 0.801 0.450 0.278; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 62.78 tok/s (runs 62.78); tokens 1966; rounds 778, drafts/round 2.32, accept rate 0.658, tokens/round 2.526; P(>=k accepted) 0.798 0.460 0.267 0.000 0.000; all outputs identical to plain greedy
+[orig] D=0: decode-only 37.27 tok/s (runs 37.27); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 66.57 tok/s (runs 66.57); tokens 600; rounds 207, drafts/round 3.00, accept rate 0.634, tokens/round 2.903; P(>=k accepted) 0.812 0.614 0.478; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 52.86 tok/s (runs 52.86); tokens 600; rounds 182, drafts/round 5.00, accept rate 0.462, tokens/round 3.308; P(>=k accepted) 0.764 0.582 0.445 0.302 0.214; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.25 tok/s (runs 37.25); tokens 1966; ids below 8K/16K/32K/64K: 0.762/0.842/0.906/0.966; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 64.22 tok/s (runs 64.22); tokens 1966; rounds 700, drafts/round 3.00, accept rate 0.604, tokens/round 2.811; P(>=k accepted) 0.810 0.590 0.411; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 51.41 tok/s (runs 51.41); tokens 1966; rounds 612, drafts/round 5.00, accept rate 0.445, tokens/round 3.225; P(>=k accepted) 0.797 0.565 0.391 0.278 0.194; all outputs identical to plain greedy
+
+# ================= T4 gates: validate =================
+greedy agreement 24 / 24
+decode s/token 0.027190685272216797 -> 36.77730038756291 tok/s
+
+# ================= T4 gates: validate_long =================
