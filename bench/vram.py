@@ -182,6 +182,16 @@ def run(what="mem", ctxs="8192,32768", reps=3):
         for mtp in (0, 1):
             a, b = summ.get(f"ours_mtp{mtp}"), summ.get(f"base_mtp{mtp}")
             if a and b: print(f"[{gname}] mtp={mtp} ours/base decode {a['decode_tps'] / b['decode_tps']:.4f} prefill {a['prefill_tps'] / b['prefill_tps']:.4f} peak {a['peak_mib']} vs {b['peak_mib']}", flush=True)
+    elif what in ("ab", "abkv"):                                       # plain prefill + decode: ours with its cuts undone one by one, vs base
+        vs = [("ours", "ours", {}), ("kvfull", "ours", {"TR_KV_FULL": "1"})] if what == "abkv" else              [("ours", "ours", {}), ("kvfull", "ours", {"TR_KV_FULL": "1"}), ("kvfull_stack1k", "ours", {"TR_KV_FULL": "1", "TR_STACK": "1024"}), ("base", "base", {})]
+        res = {}
+        for rep in range(reps):
+            for name, lib, ev in (vs if rep % 2 == 0 else vs[::-1]):
+                r = ours(libs[lib], 0, C[0], ev); r.pop("mem"); r.pop("first16")
+                res.setdefault(name, []).append(r)
+                print(f"[{gname}] ab rep{rep} {name} {json.dumps(r)}", flush=True)
+        med = lambda xs: sorted(xs)[len(xs) // 2]
+        print(f"[{gname}] AB", json.dumps({k: {m: round(med([x[m] for x in v]), 2) for m in ("decode_tps", "prefill_tps", "peak_mib")} for k, v in res.items()}), flush=True)
     elif what == "probe":                                    # what grows device memory after load: graphs, stack limit
         for mtp in (0, 1):
             for ev in ({}, {"TR_NOGRAPH": "1"}, {"TR_STACK": "256"}):

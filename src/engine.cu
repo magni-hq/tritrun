@@ -2906,7 +2906,7 @@ static cudaError_t pool_malloc(void** p, size_t n) { *p = g_pool.take(n); return
 
 // KV caches that grow with the context actually used: the virtual range of a whole buffer (4 heads x ctx positions, head-major) is
 // reserved at load and physical memory is mapped per head in granules (2 MB = 4096 positions) as positions are reached, so the
-// pointers (and the CUDA graphs that hold them) never change.  Needs a head (ctx x 512 bytes) to be a whole number of granules;
+// pointers (and the CUDA graphs that hold them) never change.  Needs a head (ctx x 512 bytes) to be a whole number (> 1) of granules;
 // otherwise, on Windows, or with TR_KV_FULL=1, the buffers are allocated whole.  The driver API is reached through dlopen.
 struct KvVm {
 #ifndef _WIN32
@@ -2934,7 +2934,7 @@ struct KvVm {
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED; prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE; prop.location.id = dev;
         if (gran_q(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !gran) return false;
         head = (size_t) ctx * 256 * 2;
-        on = head % gran == 0;
+        on = head % gran == 0 && head > gran;          // a single granule per head (ctx <= 4096) gains nothing: whole buffers
         return on;
 #endif
     }
