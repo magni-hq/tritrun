@@ -3883,6 +3883,19 @@ void tr_step_split(void* p, const int* toks, int K, int pos, double* out) {
     e->commit(K, K); e->sync();
     out[0] = std::chrono::duration<double>(t1 - t0).count() * 1e3; out[1] = std::chrono::duration<double>(t2 - t0).count() * 1e3;
 }
+// draft trees (bench): mean ms of n verification steps of K rows, the last ns leaves (CUDA graphs, synchronised each), at position pos;
+// with S > 0 also the draft chain of K - 1 - ns rows with S runner-ups before each step
+double tr_tree_ms(void* p, int K, int ns, int pos, int S, int n) {
+    Engine* e = (Engine*) p; int toks[8]; for (int k = 0; k < 8; ++k) toks[k] = 3000 + 17 * k;
+    double t = 0;
+    for (int i = 0; i < n + 3; ++i) {
+        e->sync(); const auto t0 = std::chrono::steady_clock::now();
+        if (S >= 0 && e->mtp.ok && e->nv_draft > 0) { e->round_upload(toks[0], pos, K - 1 - ns); e->draft_chain(K - 1 - ns, S); }
+        e->tns = ns; e->step(S >= 0 ? nullptr : toks, K, pos, 2); e->tns = 0; e->sync();
+        if (i >= 3) t += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+    return t / n * 1e3;
+}
 void tr_prof_dump(int steps) {
     double tot = 0; for (auto& kv : g_times) tot += kv.second.first;
     fprintf(stderr, "kernel profile over %d steps (synchronised, launch latency included):\n", steps);
@@ -4121,12 +4134,19 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
                 };
                 // T(d, s): measured, else T(d) plus s leaf rows, a leaf row taken as 30% of a draft's slope (a draft row costs more than a
                 // verified row; 3% optimistic, as cost())
+                double lcost = -1;
                 auto cost2 = [&](int d, int s) -> double {
                     const int i = d + KREC * s;
                     if (s == 0) return cost(b, d);
                     if (e->sp_n[b][i]) return e->sp_t[b][i];
-                    const double c0 = cost(b, d), c1 = d + 1 <= D ? cost(b, d + 1) : 2 * c0 - cost(b, d - 1);
-                    return 0.97 * (c0 + s * 0.3 * std::max(0.0, c1 - c0));
+                    const double c0 = cost(b, d);
+                    if (lcost < 0) {                            // a leaf's cost: measured in this bucket (mean over measured (d', s'))
+                        double sm = 0; int nm = 0;
+                        for (int dd = 1; dd <= D; ++dd) for (int ss = 1; ss <= dd; ++ss) if (e->sp_n[b][dd + KREC * ss] && e->sp_n[b][dd]) { sm += (e->sp_t[b][dd + KREC * ss] - e->sp_t[b][dd]) / ss; ++nm; }
+                        if (nm) lcost = std::max(0.0, sm / nm);
+                        else { const double c1 = d + 1 <= D ? cost(b, d + 1) : 2 * c0 - cost(b, d - 1); lcost = 0.3 * std::max(0.0, c1 - c0); }
+                    }
+                    return 0.97 * (c0 + s * lcost);
                 };
                 auto rate = [&](int d, int s, double ex) {  // the model's rate, moved toward the rate measured with (d, s)
                     const int i = d + KREC * s;
@@ -4138,23 +4158,32 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
                 { double ls = 0, lc = 0; for (int k = 0; k < KREC; ++k) { ls += e->lf_s[k]; lc += e->lf_c[k]; }
                   const double pool = (ls + 4 * 0.4) / (lc + 4);
                   for (int k = 1; k <= KREC; ++k) gam[k] = (e->lf_s[k - 1] + 4 * pool) / (e->lf_c[k - 1] + 4); }
-                double best = 0, ex = 1, pr = 1, ex_at[KREC + 1] = { 1 }, reach[KREC + 1] = { 1 };
+                // a configuration with leaves is chosen only once measured in this bucket; it is first tried by a probe
+                auto leaf_ok = [&](int d, int s) { return s <= std::min(d, sib_max) && 1 + d + s <= KREC && Engine::logit_rows(1 + d + s) == 1 + d + s && !(e->cc < 80 && g_mma_min > 2 && 1 + d + s >= g_mma_min); };
+                double best = 0, ex = 1, pr = 1, ex_at[KREC + 1] = { 1 }, reach[KREC + 1] = { 1 }, el_at[KREC + 1][KREC + 1] = {};
                 int best_s[KREC + 1] = {};
                 if (plain_ok) { best = rate(0, 0, 1); dr = 0; }
                 for (int d = 1; d <= D; ++d) {
                     reach[d - 1] = pr; pr *= alpha[d]; ex += pr; ex_at[d] = ex;
                     double bd = 0; double el = 0;
-                    for (int s = 0; s <= std::min(d, sib_max); ++s) {
-                        if (s > 0) { if (1 + d + s > KREC || Engine::logit_rows(1 + d + s) != 1 + d + s) break; el += reach[s - 1] * (1 - alpha[s]) * gam[s]; }
+                    for (int s = 0; s <= d; ++s) {
+                        if (s > 0) { if (!leaf_ok(d, s)) break; el += reach[s - 1] * (1 - alpha[s]) * gam[s]; }
+                        el_at[d][s] = el;
+                        if (s > 0 && !e->sp_n[b][d + KREC * s]) continue;
                         const double r = rate(d, s, ex + el);
                         if (r > bd) { bd = r; best_s[d] = s; }
                     }
                     if (bd > best) { best = bd; dr = d; }
                 }
+                int ps = -1;
                 if (dr == 0) { if (++plain_run >= 8) dr = 1; }
-                else if (++ri % 8 == 0 && dr < D && rate(dr + 1, best_s[dr + 1], ex_at[dr + 1]) > 0.9 * best) ++dr;   // probe, unless far worse (a new graph)
+                else if (++ri % 8 == 0) {                       // probe, unless far worse (a new graph): every other probe one more leaf, if allowed
+                    const int s1 = best_s[dr] + 1;
+                    if ((ri / 8) % 2 == 1 && sib_max > 0 && leaf_ok(dr, s1) && rate(dr, s1, ex_at[dr] + el_at[dr][s1]) > 0.9 * best) ps = s1;
+                    else if (dr < D && rate(dr + 1, best_s[dr + 1], ex_at[dr + 1] + el_at[dr + 1][best_s[dr + 1]]) > 0.9 * best) ++dr;
+                }
                 if (dr > 0) plain_run = 0;
-                sib_pick = best_s[dr];
+                sib_pick = ps >= 0 ? ps : best_s[dr];
             }
         }
         const bool timed = sprof;

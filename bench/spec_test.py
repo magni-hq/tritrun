@@ -88,7 +88,19 @@ def build(src, out, arch):
     r = subprocess.run(f"nvcc -O3 -std=c++17 -arch={arch} --use_fast_math -shared -Xcompiler -fPIC -o {out} {src}/engine.cu", shell=True, capture_output=True, text=True)
     if r.returncode: print(r.stderr[-3000:]); raise SystemExit("build " + src)
 
-def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=None):
+class _Tee:
+    def __init__(self, a, b): self.a, self.b = a, b
+    def write(self, x): self.a.write(x); self.b.write(x); self.b.flush()
+    def flush(self): self.a.flush(); self.b.flush()
+
+def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=None, log=""):
+    if log:                                                     # also keep the output in the volume (detached runs): /w/logs/<log>
+        os.makedirs("/w/logs", exist_ok=True); sys.stdout = _Tee(sys.stdout, open(f"/w/logs/{log}", "w"))
+    try: _body(max_new, ctx, drafts, sets, variants, reps)
+    finally:
+        if log: sys.stdout.flush(); VOL.commit()
+
+def _body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=None):
     max_new = max_new or int(os.environ.get("SPEC_NEW", "200"))
     drafts = [int(x) for x in str(drafts or os.environ.get("SPEC_D", "0,1,2,3")).split(",")]
     sets = (sets or os.environ.get("SPEC_SETS", "orig")).split(",")
@@ -167,6 +179,6 @@ def l4(**kw): body(**kw)
 def a10(**kw): body(**kw)
 
 @app.local_entrypoint()
-def main(which: str = "t4", drafts: str = "0,1,2,3", sets: str = "orig", variants: str = "cur", reps: int = 1, max_new: int = 200):
-    hs = [{"t4": t4, "l4": l4, "a10": a10}[w].spawn(max_new=max_new, drafts=drafts, sets=sets, variants=variants, reps=reps) for w in which.split(",")]
+def main(which: str = "t4", drafts: str = "0,1,2,3", sets: str = "orig", variants: str = "cur", reps: int = 1, max_new: int = 200, log: str = ""):
+    hs = [{"t4": t4, "l4": l4, "a10": a10}[w].spawn(max_new=max_new, drafts=drafts, sets=sets, variants=variants, reps=reps, log=f"{log}_{w}.txt" if log else "") for w in which.split(",")]
     for h in hs: h.get()
