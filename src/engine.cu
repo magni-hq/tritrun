@@ -4202,7 +4202,8 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
                   const double pool = (ls + 4 * 0.4) / (lc + 4);
                   for (int k = 1; k <= KREC; ++k) gam[k] = (e->lf_s[k - 1] + 4 * pool) / (e->lf_c[k - 1] + 4); }
                 // a configuration with leaves is chosen only once measured in this bucket; it is first tried by a probe
-                auto leaf_ok = [&](int d, int s) { return s <= std::min(d, sib_max) && 1 + d + s <= KREC && Engine::logit_rows(1 + d + s) == 1 + d + s && !(e->cc < 80 && g_mma_min > 2 && 1 + d + s >= g_mma_min); };
+                // (below 8K positions: a leaf adds a pass of the narrow attention over the whole context, while what it gains does not grow)
+                auto leaf_ok = [&](int d, int s) { return b < 4 && s <= std::min(d, sib_max) && 1 + d + s <= KREC && Engine::logit_rows(1 + d + s) == 1 + d + s && !(e->cc < 80 && g_mma_min > 2 && 1 + d + s >= g_mma_min); };
                 double best = 0, ex = 1, pr = 1, ex_at[KREC + 1] = { 1 }, reach[KREC + 1] = { 1 }, el_at[KREC + 1][KREC + 1] = {};
                 int best_s[KREC + 1] = {};
                 if (plain_ok) { best = rate(0, 0, 1); dr = 0; }
