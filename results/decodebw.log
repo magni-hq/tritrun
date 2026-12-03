@@ -1,0 +1,38 @@
+# perf/decodebw: where plain decode (K=1) loses against the DRAM read ceiling.  Base = main 66d7fd9.
+# Tools: bench/bw_lab.cu (read ceiling, step-sequence of pure read kernels, matmul load pattern), bench/decodebw.py (bw mode;
+# nsys mode: graph-replayed K=1 steps, per-kernel-class breakdown: duration, critical path = end minus previous end, gaps).
+
+## 1. read ceilings (bw_lab, best of blocks/SM x threads x loads in flight, 4 GB buffer)
+card   theoretical  streaming read  257-kernel step sequence (5.600 GB)  + 579 tiny kernels   matmul load pattern (layer mats)
+A10    600 GB/s     520-521 GB/s    510.2 GB/s = 91.1 tok/s (weights only)  484 GB/s            engine layout 499.2, blocked layout 502.1, plain 508.4
+L4     300          262.5-262.8     274.9 (large L2 helps)  = 49.1          265                 257.6 / 258.9 / 258.6
+T4     320          278.1-278.2     275.6                   = 49.2          265                 267.1 / 264.0 / 273.6
+RTX 5090 not re-measured (1694 GB/s from earlier logs; this branch changes nothing on sm_120).
+-> with 5.96 GB/token (weights + GDN state) the A10 ceiling is ~85.5 tok/s (not ~92): main's 70.1 tok/s is ~82% of it.
+   A tiny dependent kernel costs ~1.0 us on A10/L4/T4 inside a graph; the weight layout does not matter (blocked layout +0.6%).
+
+## 2. K=1 step breakdown, main, nsys (graph replay, 15 steps), critical path us/step
+A10 (step 14.19 ms without profiler):
+  C 5276 (473 GB/s while running)  D 2702 (463)  A.gdn 1972 (447)  B 1155 (383)  head 546 (507)  A.attn 548 (470)
+  matmuls 12.19 ms at 460 GB/s while running (vs 499-510 achievable for the same pattern) -> ~1.0 ms (7%) lost inside matmuls
+  gdn 453 (9.35 us x48, state r/w 6.3 MB/layer)  preps 1172 (4.0-4.8 us x256)  attn_dec 177  convqk 140  attn_prep 48
+  small kernels ~2.0 ms (14%); gaps between kernels ~0.1 us each (launch gaps are not the problem)
+  per-matmul fit: t = 4.2 us + bytes / 499 GB/s
+L4 (25.18 ms): matmuls 22.82 ms at 245.6 GB/s; gdn 747; preps 1162; attn_dec 207; convqk 164
+T4 (26.44 ms): matmuls 23.34 ms at 241.4 GB/s (pattern 267); gdn 994; preps 1641; attn_dec 396; convqk 225
+Where the missing ~18% (A10) goes: ~7% matmul-internal (decode compute 0.52 ms: loads-only build 13.69 ms; staging/ramp/tail ~0.5 ms),
+~8% prep/attention/conv latency chains, ~4% GDN state bytes (necessary), ~1% host gap per token.
+
+## 3. experiments, A10 step ms (nsys runs, one machine per row block)
+base 14.208 | L2 evict-first weight loads 14.199 (preps unchanged) | PFD=2 14.398 | 256x1 K=1 blocks 14.309
+B/D parts 12/17 14.264 | parts 8/8 14.192 | activations read in place (no smem staging) 14.497
+prep ablations (timing only): no constants 14.187, no partial sums 13.991 (-1.1 us/prep), no Hadamard 14.095 (-0.5 us/prep),
+  no residual read 14.187, all 13.701 (prep 4.5 -> 2.2 us); loads-only matmul 13.688; no matmul 1.953
+16-partial batches in part_sum_n (one L2 round trip for 9-16 partials): A10G 13.854 -> 13.905, L4 24.79 -> 24.81, T4 26.31 -> 26.57 (reverted)
+DEC 1 digit decode at K=1: A10G 14.00 (vs 13.85), L4 24.86 (vs 24.79), T4 37.6 (spills)  (rejected)
+gdn_kernel columns per warp (bit-identical per column):  CPW=1 / 2 / 4
+  A10  14.208 14.218 / 14.213 14.215 / 14.199   gdn 9.33 / 9.33 / 9.02 us
+  L4   24.989 24.977 / 25.000 24.988 / 24.994   gdn 15.06 / 15.12 / 15.26
+  T4   26.694 26.700 / 26.591 26.672 / 26.606   gdn 20.17 / 18.95 / 18.45
+  -> not kept: whole-step differences are within run-to-run noise (later A/B), so the engine stays at 1 column per warp.
+(The whole-step A/B and gates of that variant are not collected in this log; no engine change came from this lab.)
