@@ -1,6 +1,6 @@
 """Run one of the Modal bench scripts directly on this machine (after bench/vast/setup.sh).
 
-python bench/vast/run.py consistency|spec|validate_long|paired|prefill|quality:lm|quality:mmlu|quality:gsm8k
+python bench/vast/run.py consistency|spec|validate_long|validate_long_kv|paired|prefill|quality:lm|quality:mmlu|quality:gsm8k
 """
 import os, sys
 
@@ -16,6 +16,8 @@ elif which == "spec":
     import spec_test; spec_test.body()
 elif which == "validate_long":
     import validate_long; validate_long.run()
+elif which == "validate_long_kv":
+    import validate_long; validate_long.run_kv()
 elif which == "paired":
     import paired; paired.run_all()
 elif which == "prefill":
