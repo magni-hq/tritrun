@@ -3295,7 +3295,8 @@ struct Engine {
     int cur = 0;                                     // active recurrent-state copy
     size_t dev_bytes = 0;
     bool kv8 = false;                                // TR_KV8=1: 8-bit K/V cache (int8 + an FP16 scale per 32 dims; layout at attn_prep_kernel)
-    static bool kv8_env() { const char* v = getenv("TR_KV8"); return v && atoi(v) != 0; }
+    // KV format: FP16 up to a context of 8192 (bit-exact with earlier builds), 8-bit above it; TR_KV8=0 / 1 forces either
+    bool kv8_env() const { const char* v = getenv("TR_KV8"); return v ? atoi(v) != 0 : ctx > 8192; }
     size_t kv_bytes() const { return kv8 ? (size_t) 4 * ctx * (256 + 16) : (size_t) 4 * ctx * 256 * 2; }   // one of K, V of a layer
     double spec_hist[16] = {0};                      // rounds of the last tr_generate call by accepted drafts
     // adaptive draft length (tr_generate), kept across calls: measured round time by (context bucket, drafts) with sample counts, and

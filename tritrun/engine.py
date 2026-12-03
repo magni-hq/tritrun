@@ -15,11 +15,11 @@ class Tokenizer:
         r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
     )
 
-    def __init__(self, gguf_path: str):
+    def __init__(self, gguf_path: str, meta: Optional[dict] = None):
         from tokenizers import AddedToken, Regex, Tokenizer as HFTokenizer
         from tokenizers import decoders, models, normalizers, pre_tokenizers
 
-        meta = read_meta(gguf_path)
+        meta = meta if meta is not None else read_meta(gguf_path)
         tokens = meta["tokenizer.ggml.tokens"]
         merges = meta["tokenizer.ggml.merges"]
         types = meta.get("tokenizer.ggml.token_type", [1] * len(tokens))
@@ -54,11 +54,17 @@ class Tokenizer:
 
 
 class Engine:
-    """Loads a PTQ1_0 GGUF into GPU memory and decodes greedily, with optional MTP speculation."""
+    """Loads a PTQ1_0 GGUF into GPU memory and decodes greedily, with optional MTP speculation.
+
+    ctx: context in tokens, up to the model's trained context (what fits in VRAM is the practical limit).  Above 8192 the
+    K/V cache is stored in 8 bits (TR_KV8=0/1 forces FP16 / 8-bit); multiples of 4096 above 4096 map the cache as it fills.
+    """
 
     def __init__(self, gguf_path: str, ctx: int = 4096, mtp: bool = True, lib: Optional[str] = None):
-        if not 16 <= ctx <= 8192:
-            raise ValueError("ctx must be between 16 and 8192")
+        meta = read_meta(gguf_path)
+        ctx_max = int(next((v for k, v in meta.items() if k.endswith(".context_length")), 262144))
+        if not 16 <= ctx <= ctx_max:
+            raise ValueError(f"ctx must be between 16 and {ctx_max}")
         lib = lib or os.environ.get("TRITRUN_LIB") or os.path.join(os.path.dirname(__file__), "libtritrun.so")
         self.lib = ctypes.CDLL(lib)
         L = self.lib
@@ -72,7 +78,9 @@ class Engine:
         L.tr_device_bytes.argtypes = [ctypes.c_void_p]
         self.ctx = ctx
         self.h = L.tr_load(gguf_path.encode(), ctx, 1 if mtp else 0)
-        self.tok = Tokenizer(gguf_path)
+        if not self.h:
+            raise RuntimeError("tr_load failed")
+        self.tok = Tokenizer(gguf_path, meta)
 
     def device_bytes(self) -> int:
         return int(self.lib.tr_device_bytes(self.h))
