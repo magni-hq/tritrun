@@ -88,7 +88,19 @@ def build(src, out, arch):
     r = subprocess.run(f"nvcc -O3 -std=c++17 -arch={arch} --use_fast_math -shared -Xcompiler -fPIC -o {out} {src}/engine.cu", shell=True, capture_output=True, text=True)
     if r.returncode: print(r.stderr[-3000:]); raise SystemExit("build " + src)
 
-def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=None):
+class _Tee:
+    def __init__(self, a, b): self.a, self.b = a, b
+    def write(self, x): self.a.write(x); self.b.write(x); self.b.flush()
+    def flush(self): self.a.flush(); self.b.flush()
+
+def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=None, log=""):
+    if log:                                                     # also keep the output in the volume (detached runs): /w/logs/<log>
+        os.makedirs("/w/logs", exist_ok=True); sys.stdout = _Tee(sys.stdout, open(f"/w/logs/{log}", "w"))
+    try: _body(max_new, ctx, drafts, sets, variants, reps)
+    finally:
+        if log: sys.stdout.flush(); VOL.commit()
+
+def _body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=None):
     max_new = max_new or int(os.environ.get("SPEC_NEW", "200"))
     drafts = [int(x) for x in str(drafts or os.environ.get("SPEC_D", "0,1,2,3")).split(",")]
     sets = (sets or os.environ.get("SPEC_SETS", "orig")).split(",")
@@ -147,6 +159,8 @@ def body(max_new=None, ctx=4096, drafts=None, sets=None, variants=None, reps=Non
                 line = f"[{s}] D={D}: decode-only {sorted(tps)[len(tps) // 2]:.2f} tok/s (runs {', '.join(f'{x:.2f}' for x in tps)}); tokens {sum(len(r['seq']) for r in rs)}"
                 if D: line += f"; rounds {rounds:.0f}, drafts/round {dr / max(1, rounds):.2f}, accept rate {acc / max(1, dr):.3f}, tokens/round {1 + acc / max(1, rounds):.3f}"
                 if D and sum(h): line += "; P(>=k accepted) " + " ".join(f"{sum(h[k:]) / sum(h):.3f}" for k in range(1, D + 1))
+                lv = [sum(r["hist"][i] for r in rs) for i in (13, 14)]
+                if D and lv[0]: line += f"; leaves: chain failures with a leaf {lv[0]:.0f}, leaf kept {lv[1]:.0f} ({lv[1] / lv[0]:.3f}, {lv[1] / max(1, rounds):.3f}/round)"
                 ph = [sum(r["hist"][i] for r in rs) for i in (11, 9, 10)]; nt = sum(r["hist"][12] for r in rs)
                 if D and nt and TIMED: line += "; ms/round draft {:.3f} verify {:.3f} commit+catch-up {:.3f} ({:.0f} timed rounds)".format(*[x / nt * 1e3 for x in ph], nt)
                 if D == 0:                                      # how many generated tokens a draft vocabulary of the first N ids covers
@@ -165,6 +179,6 @@ def l4(**kw): body(**kw)
 def a10(**kw): body(**kw)
 
 @app.local_entrypoint()
-def main(which: str = "t4", drafts: str = "0,1,2,3", sets: str = "orig", variants: str = "cur", reps: int = 1, max_new: int = 200):
-    hs = [{"t4": t4, "l4": l4, "a10": a10}[w].spawn(max_new=max_new, drafts=drafts, sets=sets, variants=variants, reps=reps) for w in which.split(",")]
+def main(which: str = "t4", drafts: str = "0,1,2,3", sets: str = "orig", variants: str = "cur", reps: int = 1, max_new: int = 200, log: str = ""):
+    hs = [{"t4": t4, "l4": l4, "a10": a10}[w].spawn(max_new=max_new, drafts=drafts, sets=sets, variants=variants, reps=reps, log=f"{log}_{w}.txt" if log else "") for w in which.split(",")]
     for h in hs: h.get()
