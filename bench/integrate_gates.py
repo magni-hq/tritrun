@@ -12,7 +12,7 @@ import os, sys
 import modal
 from modal_common import VOL, image
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-_img = (image.add_local_python_source("modal_common", "consistency", "validate", "validate_long", "spec_test", "mvm_steps", "prefill", "vram", "quality")
+_img = (image.pip_install("pyarrow").add_local_python_source("modal_common", "consistency", "validate", "validate_long", "spec_test", "mvm_steps", "prefill", "vram", "quality")
         .add_local_dir(os.path.join(ROOT, "src"), "/src"))
 if os.environ.get("BASE_SRC"): _img = _img.add_local_dir(os.environ["BASE_SRC"], "/src_base")
 app = modal.App("bonsai25-integrate-gates", image=_img)
