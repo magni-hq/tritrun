@@ -12,7 +12,7 @@ W = f"/w/{GGUF}"
 @app.function(gpu=GPU, volumes={"/w": VOL}, timeout=3000, cpu=8, memory=24576)
 def run(n_gen=32):
     import numpy as np, requests, glob
-    r = subprocess.run(f"nvcc -O3 -std=c++17 -arch={gpu_arch()} --use_fast_math -shared -Xcompiler -fPIC -o /tmp/l.so /src/engine.cu", shell=True, capture_output=True, text=True)
+    r = subprocess.run(f"nvcc -O3 -std=c++17 -arch={gpu_arch()} --use_fast_math -shared -Xcompiler -fPIC -o /tmp/l.so {os.environ.get('VL_SRC', '/src')}/engine.cu", shell=True, capture_output=True, text=True)
     if r.returncode: print(r.stderr[-2000:]); raise SystemExit("build")
     ls = subprocess.check_output("find /opt/prism -name llama-server -type f | head -1", shell=True, text=True).strip()
     env = {**os.environ, "LD_LIBRARY_PATH": os.path.dirname(ls)}

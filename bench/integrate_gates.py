@@ -23,6 +23,7 @@ PARTS = {
     "consistency_kv8": L + "import consistency; f(consistency.run)('TR_KV8=1')",
     "validate": L + "import validate; f(validate.validate)()",
     "validate_long": L + "import validate_long; f(validate_long.run)()",
+    "validate_long_base": L + "import os; os.environ['VL_SRC'] = '/src_base'; import validate_long; f(validate_long.run)()",
     "validate_long_kv8": L + "import os; os.environ['TR_KV8'] = '1'; import validate_long; f(validate_long.run)()",
     "validate_long_kv": L + "import validate_long; validate_long.run_kv()",
     "spec": "import spec_test; spec_test._body(drafts='{spec_d}', sets='orig,broad', variants='{spec_variants}', reps={reps})",
