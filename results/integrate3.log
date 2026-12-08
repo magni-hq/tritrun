@@ -1,0 +1,1601 @@
+# perf/integrate3: perf/drafttree (draft-tree leaves, graphs captured at load) + perf/kv8 (8-bit KV, TR_KV8) + perf/vram (KV mapped on
+# demand, draft embedding rows on the host, TR_KV_FULL) + decodebw's bench tools, merged on main 66d7fd9; then 3f645b3 (8-bit KV by
+# default above a context of 8192, F16 at <= 8192; tritrun.Engine accepts contexts up to the model's trained context, default still
+# 4096) and c88b617 (adaptive controller: credit what fewer drafts would have kept to narrower widths).  Gates and A/B against main.
+# Every A/B pair ran on one machine per card, each arm in its own process, the builds alternating; 'base' = main 66d7fd9 (BASE_SRC),
+# 'cur' / 'ours' = this branch (src/ identical to c36cbdd), 'kv8' = cur with TR_KV8=1, 'f16' = cur with TR_KV8=0, 'fork' = the PrismML
+# llama.cpp fork (prism-b12178-03ec600).  RTX 5090: one rented instance (CUDA 12.8); T4 / L4 / A10: Modal (CUDA 12.4; the A10 machine
+# of the main run reports as A10G).
+# Commands (from bench/; BASE_SRC = a directory with main's engine.cu and gguf.hpp):
+#   BASE_SRC=.. modal run --detach integrate_gates.py --which t4,l4,a10 --log g3 --parts consistency,consistency_kv8,validate,
+#     validate_long,validate_long_kv8,spec,long,prefill,vram,load --long-variants "['base=base:', 'cur=src:', 'f16=src:TR_KV8=0']"
+#   RTX 5090 (after bench/vast/setup.sh, main's source in /src_base): PYTHONPATH=bench/vast:bench python bench/integrate_gates.py --local
+#     --log g3 --parts (the same),steps,lm --longs 4096,16384,32000,64000 --long-variants (the same)
+#   modal run --detach integrate_gates.py --which a10 --log i3q --parts validate_long,validate_long_base,lm
+#   modal run --detach integrate_gates.py --which l4 --log i3kv --parts abkv --reps 6
+#   counterfactual-credit A/B: --parts long,spec --long-variants "['cur=src:', 'cf0=src:TR_SPEC_CF=0', 'np=src:TR_NOPREWARM=1']"
+#     --spec-variants "cur;cf0=cur:TR_SPEC_CF=0"
+#
+# ================= summary (main 66d7fd9 -> integrate3; raw output below) =================
+# decode-only tok/s, spec_test 'orig' (3 prompts) / 'broad' (12 chat prompts), 200 new tokens, median of 2 runs; MTP = adaptive default
+card       plain orig / broad                  MTP D<=3 orig / broad                        MTP D<=5 orig / broad
+RTX 5090   235.3 -> 235.7 / 235.5 -> 235.7     468.3 -> 475.0 (+1.4%) / 446.3 -> 453.5 (+1.6%)   465.5 -> 471.8 / 459.5 -> 458.9
+A10G       72.24 -> 72.27 / 72.27 -> 72.27     144.2 -> 144.1 (-0.1%) / 140.1 -> 142.3 (+1.5%)   145.7 -> 147.0 / 142.1 -> 145.5
+L4         39.59 -> 39.75 / 39.59 -> 39.70     82.4 -> 84.0 (+2.0%) / 77.6 -> 80.9 (+4.3%)       82.6 -> 84.6 / 79.6 -> 81.7
+T4         37.55 -> 37.76 / 37.54 -> 37.63     66.8 -> 67.1 (+0.4%) / 64.8 -> 64.8 (0.0%)        67.5 -> 67.0 / 64.9 -> 64.7
+  (TR_KV8=1 at short context: 5090 475.4 / 458.2, A10G 143.3 / 143.6, L4 84.7 / 80.5, T4 67.5 / 62.3 at D<=3; plain within 0.3%.)
+long context (prompt of L tokens, 64 decoded; mvm_steps --longs, median of 2), plain / MTP D<=3 tok/s; ctx = L + 256, so 16K and above
+use the 8-bit KV by default; f16 = this branch with TR_KV8=0:
+  card      L     main             integrate3 (default)          f16
+  RTX 5090  4K    222.7/481.3      224.2/493.4                   224.3/493.4
+            16K   200.1/442.1      214.2/475.8 (+7.0%/+7.6%)     201.4/450.9
+            32K   178.3/376.0      199.3/426.9 (+11.8%/+13.5%)   179.4/387.1
+            64K   145.3/310.7      175.8/384.1 (+21.0%/+23.6%)   146.1/325.7
+  A10G      4K    69.09/146.8      69.37/155.2                   69.36/155.2
+            16K   62.19/141.5      66.23/149.1                   62.40/142.7
+            32K   55.31/122.7      61.92/132.3 (+12.0%/+7.9%)    55.49/122.7
+  L4        4K    38.03/87.69      38.16/87.58                   38.16/87.58
+            16K   34.26/79.48      36.45/84.79                   34.37/79.93
+            32K   30.17/68.96      34.07/75.54 (+12.9%/+9.5%)    30.26/68.40 (-0.8% MTP)
+  T4        4K    35.75/70.52      35.92/71.46                   35.93/71.52
+            16K   32.32/64.12      33.04/65.27                   32.42/64.89
+            32K   28.78/56.88      30.13/57.11 (+4.7%/+0.4%)     28.89/55.70 (-2.1% MTP)
+  The L4/T4 32K MTP regression of perf/drafttree (graphs captured at load let the controller keep a third draft that is never accepted on
+  this repeated text): with c88b617 the default path matches the no-prewarm build (cfab logs: L4 32K cur 75.22 / cf0 74.49 / np 75.57;
+  T4 56.76 / 55.96 / 56.88) and is above main on every card.  With F16 forced (TR_KV8=0) a residue remains on T4 (55.7 vs main 56.9,
+  2.71-2.76 drafts/round vs main's 2.52) and L4 (-0.8%); not fixed here.
+prefill tok/s at 512 / 2048 tokens (best of 2 alternations, ctx 4096), main -> integrate3 (fork):
+  RTX 5090  6984/6845 -> 6977/6849 (3821/4242)     A10G  1453/1436 -> 1455/1437 (1076/1127)
+  L4        1393/1323 -> 1395/1321 (768/811)       T4    632/619 -> 631/619 (324/334)
+  L4 KV growth vs whole buffers at ctx 8192 (the open item from perf/vram, -1.5% there): ABBA 6 reps, prefill(2048) ours (grown) 1305.2,
+  kvfull 1304.0, lead (whole context mapped at the first step) 1307.0 tok/s; decode 39.89 / 39.88 / 39.87.  Not reproduced on the merged
+  source (also equal in the vram A/B below: ctx 8192 1336 vs main 1335); growth stays on.  Mapping ahead of a step changes nothing: after
+  the first of the three prefills the KV is already mapped.
+peak VRAM MiB (vram.py: load, 2048-token prefill x3, 4 chat prompts x 200, 2048 + 64), plain / MTP, main -> integrate3 (fork):
+  card      ctx 4096                          ctx 8192                          ctx 32768
+  RTX 5090  6420/6884 -> 6228/6692 (6708/7544)  6676/7156 -> 6228/6692 (6968/7824)  8212/8788 -> 6292/6760 (8528/9480)
+  A10G      6175/6655 -> 6085/6643 (6355/7179)  6431/6927 -> 6085/6643 (6615/7451)  7967/8559 -> 6149/6713 (8175/9107)
+  L4        6111/6591 -> 6047/6605 (6279/7095)  6367/6863 -> 6047/6605 (6539/7375)  7903/8495 -> 6111/6675 (8099/9031)
+  T4        6024/6504 -> 5994/6474 (6170/6996)  6280/6776 -> 5994/6474 (6430/7276)  7816/8408 -> 6058/6542 (7990/8932)
+  (L4 MTP at ctx 4096 is +14 MiB: every graph is captured at load.)  Long-context peaks (mvm_steps, 32K MTP): 5090 8776 -> 7576,
+  A10G 8549 -> 7527, L4 8485 -> 7489, T4 8398 -> 7358; 5090 64K MTP 10890 -> 8732.
+load time (tr_load, ctx 4096, median of 4, fresh process), plain / MTP s, main -> integrate3: 5090 2.69/2.93 -> 2.66/3.05;
+  A10G 3.40/3.47 -> 3.27/3.85; L4 3.91/4.22 -> 3.89/4.46; T4 4.17/4.45 -> 4.17/4.52 (MTP +0.07..0.38 s: graphs captured at load).
+RTX 5090 narrow step ms (K=1/2/4/8): 4.260/4.634/4.793/5.334 -> 4.262/4.645/4.808/5.359.
+gates (merged source):
+  consistency (default and TR_KV8=1): K=1 run-to-run 0.0, K=2/4/8, K=2..8 all rows and the tree check (132 positions, 28 leaf rows)
+    0.000000 on RTX 5090, T4, L4, A10G.  Wide / mixed (max|logit diff|, same argmax), default:
+    5090 K=9 0.0748 14/15, K=33 0.0664, K=64/128 0.0696, 64+36+1s 0.1314 42/42, 17+4s 0.0993 119/121 (identical to main's values)
+    T4 K=9 0.0996 14/15, K=33 0.0676, K=64/128 0.0813, 64+36+1s 0.0801 40/42, 17+4s 0.0890 117/121 (identical to main's values)
+    L4 K=9 0.0954 12/15, K=33 0.0666, K=64 0.0760, K=128 0.0787, 64+36+1s 0.0814 41/42, 17+4s 0.0877 114/121 (identical to main's)
+    A10G K=9 0.0999 13/15, K=33 0.0614, K=64/128 0.0701, 64+36+1s 0.0834 41/42, 17+4s 0.0841 116/121
+    KV8: 5090 K=9 0.1074, 64+36+1s 0.0714 41/42, 17+4s 0.1008 117/121; values on the other cards in the same range (raw below).
+  spec_test: every line 'match first-divergence at N of N' for cur and kv8 (D=3 and 5, orig + broad) on all four cards, 0 mismatches
+    (90 lines per card incl. base).  kv8 plain greedy differs from F16 plain greedy on some prompts (expected: a different cache format).
+  validate: greedy 24/24 vs the fork on RTX 5090, T4, L4, A10G.
+  validate_long (32 teacher-forced tokens after 300@0, 1000@0, 1000@2000; wide / 4-token / 1-token steps): 5090 32/32 everywhere (KV8:
+    31/32 on 1000@2000 wide); A10 32/32 everywhere for this branch and for main on the same machine (identical values; an earlier A10G
+    machine gave 31/32 on 300@0 narrow); L4 31/32 on 300@0 wide and 1000@2000 (all widths), T4 31/32 on 300@0 (all widths): the same as
+    main in results/integrate2.log.
+  perplexity (WikiText-2, 40 x 512, default path): RTX 5090 ours 9.7175 (fork 9.7107, fork ub64 9.7167), A10 ours 9.7138 (fork 9.7161,
+    fork ub64 9.7170), kl_mean 0.000318, top-1 0.9939: the same values as main (results/integrate2.log).
+
+# ================= RTX 5090 (rented): gates and A/B of the merged source (bench/integrate_gates.py --local) =================
+######## consistency 
+engine env: 
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.1e-07', '1.1e-07', '1.0e-07', '1.3e-07', '1.3e-07', '1.9e-07'], 'B': ['8.5e-08', '2.1e-07', '2.1e-07', '1.7e-07', '1.7e-07', '1.7e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '1.9e-07'], 'D': ['2.2e-07', '1.9e-07', '1.9e-07', '2.5e-07', '2.5e-07', '2.4e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.8e-07', '1.9e-07', '1.9e-07', '1.9e-07', '1.9e-07', '2.9e-07'], 'B': ['1.2e-07', '1.6e-07', '1.4e-07', '1.9e-07', '1.9e-07', '1.9e-07'], 'C': ['2.7e-07', '2.6e-07', '2.6e-07', '2.6e-07', '2.6e-07', '3.2e-07'], 'D': ['2.1e-07', '2.1e-07', '2.3e-07', '2.8e-07', '2.8e-07', '2.2e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '1.9e-07', 300: '3.0e-07', 511: '3.1e-07', 512: '3.6e-07', 513: '3.3e-07', 1500: '3.9e-07', 3000: '3.1e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '1.7e-07', 300: '3.1e-07', 511: '3.8e-07', 512: '3.8e-07', 513: '3.8e-07', 1500: '3.3e-07', 3000: '3.3e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.074817 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.066400 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.069596 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.069596 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.131447 same argmax 42/42
+17+then 4s: positions 121 max|logit diff| 0.099337 same argmax 119/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+tree steps: positions 132 (leaf rows 28) max|logit diff| leaf rows 0.000000 chain rows 0.000000 same argmax 132/132
+######## consistency exit 0
+######## consistency_kv8 
+engine env: TR_KV8=1
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.1e-07', '1.1e-07', '1.0e-07', '1.3e-07', '1.3e-07', '1.9e-07'], 'B': ['8.5e-08', '2.1e-07', '2.1e-07', '1.7e-07', '1.7e-07', '1.7e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '1.9e-07'], 'D': ['2.2e-07', '1.9e-07', '1.9e-07', '2.5e-07', '2.5e-07', '2.4e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.8e-07', '1.9e-07', '1.9e-07', '1.9e-07', '1.9e-07', '2.9e-07'], 'B': ['1.2e-07', '1.6e-07', '1.4e-07', '1.9e-07', '1.9e-07', '1.9e-07'], 'C': ['2.7e-07', '2.6e-07', '2.6e-07', '2.6e-07', '2.6e-07', '3.2e-07'], 'D': ['2.1e-07', '2.1e-07', '2.3e-07', '2.8e-07', '2.8e-07', '2.2e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '2.3e-04', 300: '2.4e-04', 511: '2.0e-04', 512: '2.0e-04', 513: '2.0e-04', 1500: '2.2e-04', 3000: '2.4e-04'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-04', 5: '1.7e-04', 300: '2.0e-04', 511: '2.2e-04', 512: '2.3e-04', 513: '2.3e-04', 1500: '2.7e-04', 3000: '2.1e-04'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.3e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.3e-04', 1500: '2.3e-04', 3000: '2.0e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.9e-04', 5: '2.6e-04', 300: '2.0e-04', 511: '2.1e-04', 512: '2.0e-04', 513: '2.0e-04', 1500: '2.3e-04', 3000: '1.4e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '1.7e-04', 5: '2.3e-04', 300: '2.1e-04', 511: '2.1e-04', 512: '2.1e-04', 513: '2.1e-04', 1500: '2.5e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '2.1e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.1e-04', 1500: '2.9e-04', 3000: '2.3e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.107404 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.064253 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.096097 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.096097 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.071400 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.100818 same argmax 117/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+tree steps: positions 132 (leaf rows 28) max|logit diff| leaf rows 0.000000 chain rows 0.000000 same argmax 132/132
+######## consistency_kv8 exit 0
+######## validate 
+  #pragma unroll
+  #pragma unroll
+prompt toks 27 ref gen [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198]
+loaded 2.7 s; device GiB 5.7078537940979
+prompt done
+greedy agreement 24 / 24
+my greedy  [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+ref greedy [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+pos 0: max|dlogprob| 0.0420 mean 0.0143
+pos 1: max|dlogprob| 0.0408 mean 0.0193
+pos 2: max|dlogprob| 0.0486 mean 0.0196
+pos 3: max|dlogprob| 0.0543 mean 0.0204
+pos 4: max|dlogprob| 0.0404 mean 0.0144
+pos 5: max|dlogprob| 0.0898 mean 0.0358
+pos 6: max|dlogprob| 0.0238 mean 0.0075
+pos 7: max|dlogprob| 0.1084 mean 0.0415
+pos 8: max|dlogprob| 0.0632 mean 0.0232
+pos 9: max|dlogprob| 0.0423 mean 0.0256
+pos 10: max|dlogprob| 0.0447 mean 0.0172
+pos 11: max|dlogprob| 0.0669 mean 0.0262
+pos 12: max|dlogprob| 0.0626 mean 0.0218
+pos 13: max|dlogprob| 0.0295 mean 0.0144
+pos 14: max|dlogprob| 0.1128 mean 0.0442
+pos 15: max|dlogprob| 0.0297 mean 0.0101
+pos 16: max|dlogprob| 0.0665 mean 0.0437
+pos 17: max|dlogprob| 0.0710 mean 0.0257
+pos 18: max|dlogprob| 0.0692 mean 0.0195
+pos 19: max|dlogprob| 0.0493 mean 0.0263
+pos 20: max|dlogprob| 0.0748 mean 0.0173
+pos 21: max|dlogprob| 0.0778 mean 0.0252
+pos 22: max|dlogprob| 0.0560 mean 0.0296
+pos 23: max|dlogprob| 0.0526 mean 0.0231
+decode s/token 0.004281520843505859 -> 233.56186657756987 tok/s
+memory.used [MiB], memory.total [MiB]
+6236 MiB, 32607 MiB
+######## validate exit 0
+######## validate_long 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 32/32, mean |dlogprob| 0.0435 max 0.215
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0453 max 0.238
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 32/32, mean |dlogprob| 0.0296 max 0.147
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0428 median 0.0310 max 0.265
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0526 median 0.0455 max 0.229
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0526 median 0.0455 max 0.229
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0453 median 0.0326 max 0.247
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0441 median 0.0293 max 0.313
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0441 median 0.0293 max 0.313
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0239 median 0.0183 max 0.108
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0278 median 0.0220 max 0.120
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0278 median 0.0220 max 0.120
+######## validate_long exit 0
+######## validate_long_kv8 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 32/32, mean |dlogprob| 0.0435 max 0.215
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0453 max 0.238
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 32/32, mean |dlogprob| 0.0296 max 0.147
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0481 median 0.0385 max 0.238
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0468 median 0.0361 max 0.244
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0468 median 0.0361 max 0.244
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0515 median 0.0364 max 0.345
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0475 median 0.0308 max 0.283
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0475 median 0.0308 max 0.283
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 31/32, mean |dlogprob| 0.0310 median 0.0248 max 0.139
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0277 median 0.0203 max 0.149
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0277 median 0.0203 max 0.149
+######## validate_long_kv8 exit 0
+######## spec 
+NVIDIA GeForce RTX 5090 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3, 5] variants [('cur', {}), ('kv8', {'TR_KV8': '1'}), ('base', {})]
+rep 0 cur done
+rep 0 kv8 done
+rep 0 base done
+rep 1 cur done
+rep 1 kv8 done
+rep 1 base done
+===== NVIDIA GeForce RTX 5090 variant cur
+[orig] D=0: decode-only 235.70 tok/s (runs 235.70, 235.41); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.880/0.935/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 474.96 tok/s (runs 472.58, 474.96); tokens 600; rounds 204, drafts/round 2.97, accept rate 0.653, tokens/round 2.941; P(>=k accepted) 0.838 0.632 0.471; leaves: chain failures with a leaf 9, leaf kept 4 (0.444, 0.020/round); all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 471.79 tok/s (runs 459.91, 471.79); tokens 600; rounds 200, drafts/round 3.35, accept rate 0.598, tokens/round 3.000; P(>=k accepted) 0.830 0.630 0.465 0.065 0.010; leaves: chain failures with a leaf 21, leaf kept 7 (0.333, 0.035/round); all outputs identical to plain greedy
+[broad] D=0: decode-only 235.68 tok/s (runs 235.68, 235.45); tokens 1963; ids below 8K/16K/32K/64K: 0.762/0.841/0.906/0.966; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 78 of 78
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 453.46 tok/s (runs 453.46, 451.01); tokens 1963; rounds 694, drafts/round 2.82, accept rate 0.649, tokens/round 2.827; P(>=k accepted) 0.876 0.591 0.360; leaves: chain failures with a leaf 94, leaf kept 48 (0.511, 0.069/round); all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 78 of 78
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 458.93 tok/s (runs 458.93, 457.28); tokens 1963; rounds 640, drafts/round 3.51, accept rate 0.591, tokens/round 3.075; P(>=k accepted) 0.877 0.577 0.353 0.163 0.106; leaves: chain failures with a leaf 99, leaf kept 51 (0.515, 0.080/round); all outputs identical to plain greedy
+===== NVIDIA GeForce RTX 5090 variant kv8
+[orig] D=0: decode-only 235.56 tok/s (runs 235.56, 235.42); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.888/0.940/0.988; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(2, 23)]
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 475.40 tok/s (runs 475.40, 474.43); tokens 600; rounds 203, drafts/round 2.92, accept rate 0.667, tokens/round 2.946; P(>=k accepted) 0.872 0.626 0.448; leaves: chain failures with a leaf 19, leaf kept 9 (0.474, 0.044/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(2, 23)]
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 468.37 tok/s (runs 465.25, 468.37); tokens 600; rounds 194, drafts/round 3.66, accept rate 0.572, tokens/round 3.098; P(>=k accepted) 0.845 0.598 0.438 0.165 0.052; leaves: chain failures with a leaf 18, leaf kept 9 (0.500, 0.046/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(2, 23)]
+[broad] D=0: decode-only 235.59 tok/s (runs 235.59, 235.48); tokens 1963; ids below 8K/16K/32K/64K: 0.760/0.840/0.907/0.967; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(5, 97), (10, 105)]
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 78 of 78
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 458.23 tok/s (runs 458.23, 457.42); tokens 1963; rounds 683, drafts/round 2.85, accept rate 0.657, tokens/round 2.874; P(>=k accepted) 0.887 0.594 0.392; leaves: chain failures with a leaf 108, leaf kept 56 (0.519, 0.082/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(5, 97), (10, 105)]
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 78 of 78
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 462.24 tok/s (runs 459.88, 462.24); tokens 1963; rounds 649, drafts/round 3.36, accept rate 0.605, tokens/round 3.032; P(>=k accepted) 0.869 0.561 0.348 0.160 0.094; leaves: chain failures with a leaf 111, leaf kept 55 (0.495, 0.085/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(5, 97), (10, 105)]
+===== NVIDIA GeForce RTX 5090 variant base
+[orig] D=0: decode-only 235.25 tok/s (runs 235.25, 235.21); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.880/0.935/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 468.25 tok/s (runs 468.25, 464.01); tokens 600; rounds 208, drafts/round 2.89, accept rate 0.652, tokens/round 2.885; P(>=k accepted) 0.817 0.625 0.442; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 465.46 tok/s (runs 452.64, 465.46); tokens 600; rounds 187, drafts/round 4.45, accept rate 0.496, tokens/round 3.209; P(>=k accepted) 0.754 0.572 0.428 0.305 0.150; all outputs identical to plain greedy
+[broad] D=0: decode-only 235.51 tok/s (runs 235.49, 235.51); tokens 1963; ids below 8K/16K/32K/64K: 0.762/0.841/0.906/0.966; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 78 of 78
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 446.29 tok/s (runs 446.29, 444.70); tokens 1963; rounds 723, drafts/round 2.79, accept rate 0.614, tokens/round 2.714; P(>=k accepted) 0.797 0.563 0.354; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 78 of 78
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 459.54 tok/s (runs 459.21, 459.54); tokens 1963; rounds 654, drafts/round 3.55, accept rate 0.566, tokens/round 3.008; P(>=k accepted) 0.791 0.573 0.375 0.170 0.099; all outputs identical to plain greedy
+2 MiB
+######## spec exit 0
+######## long 
+===== NVIDIA GeForce RTX 5090
+  base L=4096 RES 3 481.268 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6940
+  base L=16384 RES 3 442.110 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7756
+  base L=32000 RES 3 374.032 rounds 21 drafts/round 2.90 accepted/round 2.05 vram_mib 8776
+  base L=64000 RES 3 310.511 rounds 22 drafts/round 2.36 accepted/round 1.95 vram_mib 10890
+round 0 base         L=4096/D0 222.673  L=4096/D0/MiB 6482.000  L=4096/D3 481.268  L=4096/D3/MiB 6940.000  L=16384/D0 200.093  L=16384/D0/MiB 7250.000  L=16384/D3 442.110  L=16384/D3/MiB 7756.000  L=32000/D0 178.244  L=32000/D0/MiB 8210.000  L=32000/D3 374.032  L=32000/D3/MiB 8776.000  L=64000/D0 145.106  L=64000/D0/MiB 10194.000  L=64000/D3 310.511  L=64000/D3/MiB 10890.000
+  cur L=4096 RES 3 493.398 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6760
+  cur L=16384 RES 3 475.815 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7032
+  cur L=32000 RES 3 426.947 rounds 21 drafts/round 2.81 accepted/round 2.05 vram_mib 7576
+  cur L=64000 RES 3 384.145 rounds 22 drafts/round 2.23 accepted/round 1.95 vram_mib 8732
+round 0 cur          L=4096/D0 224.162  L=4096/D0/MiB 6290.000  L=4096/D3 493.398  L=4096/D3/MiB 6760.000  L=16384/D0 214.179  L=16384/D0/MiB 6548.000  L=16384/D3 475.815  L=16384/D3/MiB 7032.000  L=32000/D0 199.282  L=32000/D0/MiB 7060.000  L=32000/D3 426.947  L=32000/D3/MiB 7576.000  L=64000/D0 175.839  L=64000/D0/MiB 8148.000  L=64000/D3 384.145  L=64000/D3/MiB 8732.000
+  f16 L=4096 RES 3 493.386 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6760
+  f16 L=16384 RES 3 450.854 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7576
+  f16 L=32000 RES 3 386.988 rounds 21 drafts/round 2.81 accepted/round 2.05 vram_mib 8596
+  f16 L=64000 RES 3 325.462 rounds 22 drafts/round 2.23 accepted/round 1.95 vram_mib 10704
+round 0 f16          L=4096/D0 224.153  L=4096/D0/MiB 6290.000  L=4096/D3 493.386  L=4096/D3/MiB 6760.000  L=16384/D0 201.398  L=16384/D0/MiB 7058.000  L=16384/D3 450.854  L=16384/D3/MiB 7576.000  L=32000/D0 179.425  L=32000/D0/MiB 8018.000  L=32000/D3 386.988  L=32000/D3/MiB 8596.000  L=64000/D0 146.039  L=64000/D0/MiB 10002.000  L=64000/D3 325.462  L=64000/D3/MiB 10704.000
+  f16 L=4096 RES 3 493.150 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6760
+  f16 L=16384 RES 3 450.498 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7576
+  f16 L=32000 RES 3 387.098 rounds 21 drafts/round 2.81 accepted/round 2.05 vram_mib 8596
+  f16 L=64000 RES 3 325.658 rounds 22 drafts/round 2.23 accepted/round 1.95 vram_mib 10704
+round 1 f16          L=4096/D0 224.270  L=4096/D0/MiB 6290.000  L=4096/D3 493.150  L=4096/D3/MiB 6760.000  L=16384/D0 201.406  L=16384/D0/MiB 7058.000  L=16384/D3 450.498  L=16384/D3/MiB 7576.000  L=32000/D0 179.344  L=32000/D0/MiB 8018.000  L=32000/D3 387.098  L=32000/D3/MiB 8596.000  L=64000/D0 146.145  L=64000/D0/MiB 10002.000  L=64000/D3 325.658  L=64000/D3/MiB 10704.000
+  cur L=4096 RES 3 493.343 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6760
+  cur L=16384 RES 3 475.356 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7032
+  cur L=32000 RES 3 424.834 rounds 21 drafts/round 2.86 accepted/round 2.05 vram_mib 7576
+  cur L=64000 RES 3 381.798 rounds 22 drafts/round 2.27 accepted/round 1.95 vram_mib 8732
+round 1 cur          L=4096/D0 224.218  L=4096/D0/MiB 6290.000  L=4096/D3 493.343  L=4096/D3/MiB 6760.000  L=16384/D0 214.171  L=16384/D0/MiB 6548.000  L=16384/D3 475.356  L=16384/D3/MiB 7032.000  L=32000/D0 199.173  L=32000/D0/MiB 7060.000  L=32000/D3 424.834  L=32000/D3/MiB 7576.000  L=64000/D0 175.791  L=64000/D0/MiB 8148.000  L=64000/D3 381.798  L=64000/D3/MiB 8732.000
+  base L=4096 RES 3 478.313 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6940
+  base L=16384 RES 3 441.124 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7756
+  base L=32000 RES 3 375.961 rounds 21 drafts/round 2.90 accepted/round 2.05 vram_mib 8776
+  base L=64000 RES 3 310.672 rounds 22 drafts/round 2.32 accepted/round 1.95 vram_mib 10890
+round 1 base         L=4096/D0 222.082  L=4096/D0/MiB 6482.000  L=4096/D3 478.313  L=4096/D3/MiB 6940.000  L=16384/D0 199.754  L=16384/D0/MiB 7250.000  L=16384/D3 441.124  L=16384/D3/MiB 7756.000  L=32000/D0 178.327  L=32000/D0/MiB 8210.000  L=32000/D3 375.961  L=32000/D3/MiB 8776.000  L=64000/D0 145.265  L=64000/D0/MiB 10194.000  L=64000/D3 310.672  L=64000/D3/MiB 10890.000
+median long-context decode tok/s [NVIDIA GeForce RTX 5090]:
+  base         L=16384/D0 200.093  L=16384/D0/MiB 7250.000  L=16384/D3 442.110  L=16384/D3/MiB 7756.000  L=32000/D0 178.327  L=32000/D0/MiB 8210.000  L=32000/D3 375.961  L=32000/D3/MiB 8776.000  L=4096/D0 222.673  L=4096/D0/MiB 6482.000  L=4096/D3 481.268  L=4096/D3/MiB 6940.000  L=64000/D0 145.265  L=64000/D0/MiB 10194.000  L=64000/D3 310.672  L=64000/D3/MiB 10890.000
+  cur          L=16384/D0 214.179  L=16384/D0/MiB 6548.000  L=16384/D3 475.815  L=16384/D3/MiB 7032.000  L=32000/D0 199.282  L=32000/D0/MiB 7060.000  L=32000/D3 426.947  L=32000/D3/MiB 7576.000  L=4096/D0 224.218  L=4096/D0/MiB 6290.000  L=4096/D3 493.398  L=4096/D3/MiB 6760.000  L=64000/D0 175.839  L=64000/D0/MiB 8148.000  L=64000/D3 384.145  L=64000/D3/MiB 8732.000
+  f16          L=16384/D0 201.406  L=16384/D0/MiB 7058.000  L=16384/D3 450.854  L=16384/D3/MiB 7576.000  L=32000/D0 179.425  L=32000/D0/MiB 8018.000  L=32000/D3 387.098  L=32000/D3/MiB 8596.000  L=4096/D0 224.270  L=4096/D0/MiB 6290.000  L=4096/D3 493.386  L=4096/D3/MiB 6760.000  L=64000/D0 146.145  L=64000/D0/MiB 10002.000  L=64000/D3 325.658  L=64000/D3/MiB 10704.000
+######## long exit 0
+######## steps 
+===== NVIDIA GeForce RTX 5090
+round 0 base         K=1 4.260  K=2 4.634  K=4 4.793  K=8 5.334
+round 0 cur          K=1 4.263  K=2 4.645  K=4 4.808  K=8 5.359
+round 1 cur          K=1 4.262  K=2 4.646  K=4 4.808  K=8 5.360
+round 1 base         K=1 4.263  K=2 4.634  K=4 4.793  K=8 5.334
+round 2 base         K=1 4.260  K=2 4.635  K=4 4.793  K=8 5.332
+round 2 cur          K=1 4.262  K=2 4.645  K=4 4.806  K=8 5.357
+median step ms [NVIDIA GeForce RTX 5090]:
+  base         K=1 4.260  K=2 4.634  K=4 4.793  K=8 5.334
+  cur          K=1 4.262  K=2 4.645  K=4 4.808  K=8 5.359
+######## steps exit 0
+######## prefill 
+GPU NVIDIA GeForce RTX 5090 tokens 2048
+[NVIDIA GeForce RTX 5090] ours mtp=0 ctx=4096 peak_vram_mib=6226: {"512": {"tps": 6975.2, "ttft_ms": 73.4, "first": 406}, "2048": {"tps": 6849.0, "ttft_ms": 299.0, "first": 466}}
+[NVIDIA GeForce RTX 5090] base mtp=0 ctx=4096 peak_vram_mib=6416: {"512": {"tps": 6984.0, "ttft_ms": 73.3, "first": 406}, "2048": {"tps": 6845.4, "ttft_ms": 299.2, "first": 466}}
+[NVIDIA GeForce RTX 5090] ours mtp=0 ctx=4096 peak_vram_mib=6226: {"512": {"tps": 6976.9, "ttft_ms": 73.4, "first": 406}, "2048": {"tps": 6842.1, "ttft_ms": 299.3, "first": 466}}
+[NVIDIA GeForce RTX 5090] base mtp=0 ctx=4096 peak_vram_mib=6416: {"512": {"tps": 6963.5, "ttft_ms": 73.5, "first": 406}, "2048": {"tps": 6845.1, "ttft_ms": 299.2, "first": 466}}
+[NVIDIA GeForce RTX 5090] fork mtp=0: {"512": {"tps": 3821.180685125755, "first": 406}, "2048": {"tps": 4241.97483812972, "first": 466}}
+######## prefill exit 0
+######## vram 
+ours kernel stack/local bytes (count value): STACK:40 | STACK:48 | STACK:56 | 
+base kernel stack/local bytes (count value): STACK:40 | STACK:48 | STACK:56 | 
+GPU NVIDIA GeForce RTX 5090 long prompt 2048
+[NVIDIA GeForce RTX 5090] ctx=4096 mtp=0 fork {"decode_tps": 181.17443610589103, "prefill_tps": 3641.3938288331537, "peak_mib": 6708}
+[NVIDIA GeForce RTX 5090] ctx=4096 mtp=1 fork {"decode_tps": 280.87668635729267, "prefill_tps": 2538.5649918500662, "peak_mib": 7544}
+[NVIDIA GeForce RTX 5090] ctx=8192 mtp=0 fork {"decode_tps": 181.44136110051446, "prefill_tps": 3652.1211905059117, "peak_mib": 6968}
+[NVIDIA GeForce RTX 5090] ctx=8192 mtp=1 fork {"decode_tps": 279.4410340994908, "prefill_tps": 2513.3830282829226, "peak_mib": 7824}
+[NVIDIA GeForce RTX 5090] ctx=32768 mtp=0 fork {"decode_tps": 180.91038174578065, "prefill_tps": 3645.1139810055392, "peak_mib": 8528}
+[NVIDIA GeForce RTX 5090] ctx=32768 mtp=1 fork {"decode_tps": 279.15367584326214, "prefill_tps": 2431.940113474706, "peak_mib": 9480}
+######## vram exit 0
+######## load 
+  #pragma unroll
+  #pragma unroll
+  #pragma unroll
+  #pragma unroll
+[NVIDIA GeForce RTX 5090] load rep 0 base mtp=0 2.789 s
+[NVIDIA GeForce RTX 5090] load rep 0 base mtp=1 2.933 s
+[NVIDIA GeForce RTX 5090] load rep 0 cur mtp=0 2.655 s
+[NVIDIA GeForce RTX 5090] load rep 0 cur mtp=1 3.055 s
+[NVIDIA GeForce RTX 5090] load rep 1 cur mtp=0 2.661 s
+[NVIDIA GeForce RTX 5090] load rep 1 cur mtp=1 3.046 s
+[NVIDIA GeForce RTX 5090] load rep 1 base mtp=0 2.693 s
+[NVIDIA GeForce RTX 5090] load rep 1 base mtp=1 2.926 s
+[NVIDIA GeForce RTX 5090] load rep 2 base mtp=0 2.663 s
+[NVIDIA GeForce RTX 5090] load rep 2 base mtp=1 2.929 s
+[NVIDIA GeForce RTX 5090] load rep 2 cur mtp=0 2.664 s
+[NVIDIA GeForce RTX 5090] load rep 2 cur mtp=1 3.049 s
+[NVIDIA GeForce RTX 5090] load rep 3 cur mtp=0 2.677 s
+[NVIDIA GeForce RTX 5090] load rep 3 cur mtp=1 3.052 s
+[NVIDIA GeForce RTX 5090] load rep 3 base mtp=0 2.672 s
+[NVIDIA GeForce RTX 5090] load rep 3 base mtp=1 2.920 s
+[NVIDIA GeForce RTX 5090] load median base mtp=0 2.693 s (runs 2.79, 2.69, 2.66, 2.67)
+[NVIDIA GeForce RTX 5090] load median base mtp=1 2.929 s (runs 2.93, 2.93, 2.93, 2.92)
+[NVIDIA GeForce RTX 5090] load median cur mtp=0 2.664 s (runs 2.66, 2.66, 2.66, 2.68)
+[NVIDIA GeForce RTX 5090] load median cur mtp=1 3.052 s (runs 3.05, 3.05, 3.05, 3.05)
+######## load exit 0
+######## lm 
+[NVIDIA GeForce RTX 5090] fork ub=512: ['0.01.932.554 I perplexity: 0.29 seconds per pass - ETA 0.07.573.732 I Final estimate: PPL = 9.7107 +/- 0.28226']
+[NVIDIA GeForce RTX 5090] fork ub=64: ['0.01.940.682 I perplexity: 0.37 seconds per pass - ETA 0.09.995.248 I Final estimate: PPL = 9.7167 +/- 0.28244']
+[NVIDIA GeForce RTX 5090] chunk 10: ppl so far {'fork': 13.0085, 'fork64': 13.0158, 'ours': 13.0274}
+[NVIDIA GeForce RTX 5090] chunk 20: ppl so far {'fork': 12.1479, 'fork64': 12.1568, 'ours': 12.1591}
+[NVIDIA GeForce RTX 5090] chunk 30: ppl so far {'fork': 9.2867, 'fork64': 9.2939, 'ours': 9.2953}
+[NVIDIA GeForce RTX 5090] chunk 40: ppl so far {'fork': 9.7068, 'fork64': 9.7128, 'ours': 9.7135}
+OUTLIER {"gpu": "NVIDIA GeForce RTX 5090", "chunk": 1, "pos": 303, "next_tok": 654, "kl_ours": 1.527, "kl_fork64": 0.0023, "kl_ours_1tok": 0.008, "kl_ours_all_wide": 0.006, "neighbour_kl_ours": [0.00012, 0.0, 0.0, 1.527, 0.00695, 0.0003, 0.0], "fork": [[654, -0.407], [347, -2.53], [358, -3.166]], "fork64": [[654, -0.384], [347, -2.614], [358, -3.217]], "ours_1tok": [[654, -0.347], [347, -2.502], [358, -3.277]], "ours_wide": [[654, -0.354], [347, -2.477], [358, -3.321]], "last_ids": [10036, 1116, 328, 7124, 1190, 786]}
+OUTLIER {"gpu": "NVIDIA GeForce RTX 5090", "chunk": 22, "pos": 492, "next_tok": 66158, "kl_ours": 0.0895, "kl_fork64": 0.0879, "kl_ours_1tok": 0.1055, "kl_ours_all_wide": 0.0284, "neighbour_kl_ours": [3e-05, 0.00019, 0.0, 0.08955, 4e-05, 0.00035, 0.0001], "fork": [[66158, -0.095], [248046, -4.662], [34897, -5.83]], "fork64": [[66158, -0.032], [2859, -5.243], [66509, -5.356]], "ours_1tok": [[66158, -0.302], [248046, -4.061], [34897, -4.426]], "ours_wide": [[66158, -0.181], [248046, -4.347], [34897, -5.026]], "last_ids": [220, 18, 22, 21, 9324, 321]}
+OUTLIER {"gpu": "NVIDIA GeForce RTX 5090", "chunk": 15, "pos": 352, "next_tok": 3627, "kl_ours": 0.0656, "kl_fork64": 0.0325, "kl_ours_1tok": 0.0369, "kl_ours_all_wide": 0.0613, "neighbour_kl_ours": [0.00052, 0.00015, 1e-05, 0.0656, 6e-05, 5e-05, 0.00014], "fork": [[641, -3.769], [248046, -3.776], [430, -4.031]], "fork64": [[641, -3.913], [430, -4.069], [220, -4.216]], "ours_1tok": [[248046, -2.921], [641, -3.669], [2423, -3.905]], "ours_wide": [[641, -3.961], [430, -4.095], [2423, -4.435]], "last_ids": [53650, 364, 59041, 5230, 7246, 279]}
+OUTLIER {"gpu": "NVIDIA GeForce RTX 5090", "chunk": 18, "pos": 434, "next_tok": 15, "kl_ours": 0.0391, "kl_fork64": 0.0026, "kl_ours_1tok": 0.2419, "kl_ours_all_wide": 0.0006, "neighbour_kl_ours": [0.0, 0.0, 2e-05, 0.03912, 0.0, 0.0003, 1e-05], "fork": [[15, -1.152], [248046, -1.577], [10657, -2.022]], "fork64": [[15, -1.251], [248046, -1.546], [10657, -1.965]], "ours_1tok": [[15, -0.453], [248046, -2.01], [10657, -3.087]], "ours_wide": [[15, -1.136], [248046, -1.562], [10657, -2.012]], "last_ids": [9254, 13364, 14223, 318, 220, 17]}
+OUTLIER {"gpu": "NVIDIA GeForce RTX 5090", "chunk": 14, "pos": 459, "next_tok": 15, "kl_ours": 0.0148, "kl_fork64": 0.0951, "kl_ours_1tok": 0.002, "kl_ours_all_wide": 0.06, "neighbour_kl_ours": [0.00038, 0.0, 0.0, 0.01477, 0.0, 0.0, 3e-05], "fork": [[15, -0.165], [3648, -2.368], [248046, -3.635]], "fork64": [[15, -0.409], [3648, -1.448], [248046, -2.884]], "ours_1tok": [[15, -0.142], [3648, -2.484], [248046, -3.834]], "ours_wide": [[15, -0.345], [3648, -1.615], [248046, -2.977]], "last_ids": [220, 16, 22, 6492, 220, 17]}
+OUTLIER {"gpu": "NVIDIA GeForce RTX 5090", "chunk": 36, "pos": 472, "next_tok": 16, "kl_ours": 0.0002, "kl_fork64": 0.0896, "kl_ours_1tok": 0.004, "kl_ours_all_wide": 0.0438, "neighbour_kl_ours": [0.00029, 6e-05, 0.00017, 0.00018, 0.0003, 0.00023, 0.00013], "fork": [[16, -0.626], [17, -1.781], [18, -2.555]], "fork64": [[16, -0.973], [17, -1.193], [18, -2.248]], "ours_1tok": [[16, -0.553], [17, -1.884], [18, -2.561]], "ours_wide": [[16, -0.836], [17, -1.331], [18, -2.277]], "last_ids": [279, 17199, 641, 1473, 4945, 220]}
+LM {"gpu": "NVIDIA GeForce RTX 5090", "tokens": 10200, "ppl_exact": {"fork": 9.7107, "fork64": 9.7167, "ours": 9.71745820430214}, "ppl_clamped": {"fork": 9.706757452020947, "fork64": 9.712780642838634, "ours": 9.713531144457566}, "ours_vs_fork": {"nll_diff": 0.0006975892945831897, "nll_diff_se": 0.00040395619497409494, "kl_mean": 0.00038485252940206275, "kl_median": 9.676319486886235e-05, "kl_p99": 0.0018852583525546674, "kl_max": 1.5269973227289204, "top1_agree": 0.9932352941176471, "kl_mean_without_max": 0.00023516996540563973}, "fork64_vs_fork": {"nll_diff": 0.0006203227884629193, "nll_diff_se": 0.0003571636576950296, "kl_mean": 0.0002387957548378798, "kl_median": 9.03842523979143e-05, "kl_p99": 0.0019615005957751654, "kl_max": 0.09510668470505121, "top1_agree": 0.9940196078431373, "kl_mean_without_max": 0.0002294940694814514}}
+######## lm exit 0
+
+# ================= T4 (Modal): gates and A/B of the merged source (bench/integrate_gates.py) =================
+######## consistency 
+engine env: 
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.7e-07', '1.7e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.4e-07'], 'B': ['8.5e-08', '1.1e-07', '1.1e-07', '1.1e-07', '1.1e-07', '1.1e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['2.3e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.0e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.8e-07', '1.7e-07', '1.7e-07', '1.9e-07', '1.9e-07', '1.9e-07'], 'B': ['8.9e-08', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '1.4e-07'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['3.2e-07', '3.4e-07', '3.0e-07', '2.8e-07', '2.8e-07', '2.8e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '4.3e-07', 511: '3.9e-07', 512: '4.1e-07', 513: '4.5e-07', 1500: '5.5e-07', 3000: '4.5e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '5.6e-07', 511: '4.6e-07', 512: '5.4e-07', 513: '6.1e-07', 1500: '5.0e-07', 3000: '4.2e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.099630 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.067602 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.081305 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.081305 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.080064 same argmax 40/42
+17+then 4s: positions 121 max|logit diff| 0.088982 same argmax 117/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+tree steps: positions 132 (leaf rows 28) max|logit diff| leaf rows 0.000000 chain rows 0.000000 same argmax 132/132
+######## consistency exit 0
+######## consistency_kv8 
+engine env: TR_KV8=1
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.7e-07', '1.7e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.4e-07'], 'B': ['8.5e-08', '1.1e-07', '1.1e-07', '1.1e-07', '1.1e-07', '1.1e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['2.3e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.0e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.8e-07', '1.7e-07', '1.7e-07', '1.9e-07', '1.9e-07', '1.9e-07'], 'B': ['8.9e-08', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '1.4e-07'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['3.2e-07', '3.4e-07', '3.0e-07', '2.8e-07', '2.8e-07', '2.8e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '2.3e-04', 300: '2.3e-04', 511: '1.9e-04', 512: '1.9e-04', 513: '2.0e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-04', 5: '1.7e-04', 300: '2.3e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.4e-04', 1500: '2.1e-04', 3000: '1.8e-04'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.3e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.3e-04', 1500: '2.3e-04', 3000: '2.0e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.9e-04', 5: '2.6e-04', 300: '2.0e-04', 511: '2.1e-04', 512: '2.0e-04', 513: '2.0e-04', 1500: '2.4e-04', 3000: '1.5e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '1.7e-04', 5: '2.3e-04', 300: '2.1e-04', 511: '2.1e-04', 512: '2.1e-04', 513: '2.1e-04', 1500: '2.6e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '2.1e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.1e-04', 1500: '2.9e-04', 3000: '2.3e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.109377 same argmax 15/15
+K=33: positions 4 max|logit diff| 0.064188 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.070297 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.070297 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.071884 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.114777 same argmax 119/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+tree steps: positions 132 (leaf rows 28) max|logit diff| leaf rows 0.000000 chain rows 0.000000 same argmax 132/132
+######## consistency_kv8 exit 0
+######## validate 
+prompt toks 27 ref gen [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198]
+loaded 4.2 s; device GiB 5.7078537940979
+prompt done
+greedy agreement 24 / 24
+my greedy  [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+ref greedy [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+pos 0: max|dlogprob| 0.1242 mean 0.0404
+pos 1: max|dlogprob| 0.1037 mean 0.0515
+pos 2: max|dlogprob| 0.0612 mean 0.0183
+pos 3: max|dlogprob| 0.0667 mean 0.0334
+pos 4: max|dlogprob| 0.0490 mean 0.0171
+pos 5: max|dlogprob| 0.0825 mean 0.0232
+pos 6: max|dlogprob| 0.0798 mean 0.0242
+pos 7: max|dlogprob| 0.0607 mean 0.0228
+pos 8: max|dlogprob| 0.0974 mean 0.0366
+pos 9: max|dlogprob| 0.0717 mean 0.0312
+pos 10: max|dlogprob| 0.0347 mean 0.0084
+pos 11: max|dlogprob| 0.0592 mean 0.0358
+pos 12: max|dlogprob| 0.0253 mean 0.0173
+pos 13: max|dlogprob| 0.0521 mean 0.0207
+pos 14: max|dlogprob| 0.0351 mean 0.0166
+pos 15: max|dlogprob| 0.0404 mean 0.0170
+pos 16: max|dlogprob| 0.0508 mean 0.0251
+pos 17: max|dlogprob| 0.0339 mean 0.0154
+pos 18: max|dlogprob| 0.0781 mean 0.0186
+pos 19: max|dlogprob| 0.0912 mean 0.0328
+pos 20: max|dlogprob| 0.0626 mean 0.0186
+pos 21: max|dlogprob| 0.0841 mean 0.0430
+pos 22: max|dlogprob| 0.3252 mean 0.1024
+pos 23: max|dlogprob| 0.1037 mean 0.0347
+decode s/token 0.026493993672457607 -> 37.74440397181687 tok/s
+memory.used [MiB], memory.total [MiB]
+6018 MiB, 15360 MiB
+######## validate exit 0
+######## validate_long 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 7/32, mean |dlogprob| 0.0415 max 0.128
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0486 max 0.295
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 32/32, mean |dlogprob| 0.0263 max 0.152
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 31/32, mean |dlogprob| 0.0498 median 0.0366 max 0.228
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 31/32, mean |dlogprob| 0.0470 median 0.0333 max 0.226
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 31/32, mean |dlogprob| 0.0470 median 0.0333 max 0.226
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0492 median 0.0345 max 0.385
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0423 median 0.0307 max 0.223
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0423 median 0.0307 max 0.223
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0254 median 0.0196 max 0.186
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0252 median 0.0198 max 0.131
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0252 median 0.0198 max 0.131
+######## validate_long exit 0
+######## validate_long_kv8 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 7/32, mean |dlogprob| 0.0415 max 0.128
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0486 max 0.295
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 32/32, mean |dlogprob| 0.0263 max 0.152
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 31/32, mean |dlogprob| 0.0587 median 0.0454 max 0.278
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 31/32, mean |dlogprob| 0.0502 median 0.0377 max 0.258
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 31/32, mean |dlogprob| 0.0502 median 0.0377 max 0.258
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0485 median 0.0390 max 0.272
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0468 median 0.0336 max 0.274
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0468 median 0.0336 max 0.274
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0260 median 0.0185 max 0.127
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0240 median 0.0187 max 0.126
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0240 median 0.0187 max 0.126
+######## validate_long_kv8 exit 0
+######## spec 
+Tesla T4 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3, 5] variants [('cur', {}), ('kv8', {'TR_KV8': '1'}), ('base', {})]
+rep 0 cur done
+rep 0 kv8 done
+rep 0 base done
+rep 1 cur done
+rep 1 kv8 done
+rep 1 base done
+===== Tesla T4 variant cur
+[orig] D=0: decode-only 37.76 tok/s (runs 37.76, 37.49); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 67.06 tok/s (runs 67.06, 67.03); tokens 600; rounds 210, drafts/round 2.96, accept rate 0.629, tokens/round 2.862; P(>=k accepted) 0.805 0.605 0.452; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 67.02 tok/s (runs 66.35, 67.02); tokens 600; rounds 213, drafts/round 2.85, accept rate 0.638, tokens/round 2.822; P(>=k accepted) 0.808 0.596 0.418 0.000 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.63 tok/s (runs 37.63, 37.49); tokens 1966; ids below 8K/16K/32K/64K: 0.762/0.842/0.906/0.966; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 64.84 tok/s (runs 64.42, 64.84); tokens 1966; rounds 737, drafts/round 2.63, accept rate 0.634, tokens/round 2.670; P(>=k accepted) 0.801 0.539 0.331; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 64.72 tok/s (runs 63.51, 64.72); tokens 1966; rounds 782, drafts/round 2.30, accept rate 0.657, tokens/round 2.513; P(>=k accepted) 0.794 0.432 0.286 0.000 0.000; all outputs identical to plain greedy
+===== Tesla T4 variant kv8
+[orig] D=0: decode-only 37.48 tok/s (runs 37.48, 37.42); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.888/0.940/0.988; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(2, 141)]
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 67.53 tok/s (runs 65.54, 67.53); tokens 600; rounds 217, drafts/round 2.74, accept rate 0.640, tokens/round 2.756; P(>=k accepted) 0.816 0.576 0.364; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(2, 141)]
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 66.83 tok/s (runs 66.47, 66.83); tokens 600; rounds 212, drafts/round 2.84, accept rate 0.641, tokens/round 2.821; P(>=k accepted) 0.821 0.571 0.429 0.000 0.000; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(2, 141)]
+[broad] D=0: decode-only 37.43 tok/s (runs 37.43, 37.41); tokens 1963; ids below 8K/16K/32K/64K: 0.758/0.838/0.907/0.968; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(4, 65), (5, 97), (6, 45), (7, 70), (9, 173)]
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 78 of 78
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 62.29 tok/s (runs 62.08, 62.29); tokens 1963; rounds 789, drafts/round 2.34, accept rate 0.634, tokens/round 2.483; P(>=k accepted) 0.768 0.437 0.278; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(4, 65), (5, 97), (6, 45), (7, 70), (9, 173)]
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 78 of 78
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 63.04 tok/s (runs 62.62, 63.04); tokens 1963; rounds 781, drafts/round 2.42, accept rate 0.625, tokens/round 2.513; P(>=k accepted) 0.771 0.453 0.289 0.000 0.000; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(4, 65), (5, 97), (6, 45), (7, 70), (9, 173)]
+===== Tesla T4 variant base
+[orig] D=0: decode-only 37.55 tok/s (runs 37.55, 37.46); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 66.77 tok/s (runs 66.07, 66.77); tokens 600; rounds 219, drafts/round 2.69, accept rate 0.649, tokens/round 2.744; P(>=k accepted) 0.795 0.580 0.370; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 67.46 tok/s (runs 67.46, 65.40); tokens 600; rounds 209, drafts/round 2.96, accept rate 0.633, tokens/round 2.876; P(>=k accepted) 0.804 0.608 0.464 0.000 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.54 tok/s (runs 37.54, 37.49); tokens 1966; ids below 8K/16K/32K/64K: 0.762/0.842/0.906/0.966; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 64.80 tok/s (runs 64.80, 64.16); tokens 1966; rounds 753, drafts/round 2.50, accept rate 0.645, tokens/round 2.611; P(>=k accepted) 0.798 0.486 0.327; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 64.92 tok/s (runs 64.92, 64.24); tokens 1966; rounds 740, drafts/round 2.61, accept rate 0.635, tokens/round 2.658; P(>=k accepted) 0.807 0.518 0.334 0.000 0.000; all outputs identical to plain greedy
+4 MiB
+######## spec exit 0
+######## long 
+===== Tesla T4
+  base L=4096 RES 3 70.517 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6550
+  base L=16384 RES 3 64.115 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7366
+  base L=32000 RES 3 56.880 rounds 21 drafts/round 2.52 accepted/round 2.05 vram_mib 8398
+round 0 base         L=4096/D0 35.742  L=4096/D0/MiB 6088.000  L=4096/D3 70.517  L=4096/D3/MiB 6550.000  L=16384/D0 32.324  L=16384/D0/MiB 6856.000  L=16384/D3 64.115  L=16384/D3/MiB 7366.000  L=32000/D0 28.775  L=32000/D0/MiB 7816.000  L=32000/D3 56.880  L=32000/D3/MiB 8398.000
+  cur L=4096 RES 3 71.371 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6542
+  cur L=16384 RES 3 65.019 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6814
+  cur L=32000 RES 3 56.930 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7358
+round 0 cur          L=4096/D0 35.916  L=4096/D0/MiB 6058.000  L=4096/D3 71.371  L=4096/D3/MiB 6542.000  L=16384/D0 33.036  L=16384/D0/MiB 6314.000  L=16384/D3 65.019  L=16384/D3/MiB 6814.000  L=32000/D0 30.132  L=32000/D0/MiB 6826.000  L=32000/D3 56.930  L=32000/D3/MiB 7358.000
+  f16 L=4096 RES 3 71.367 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6542
+  f16 L=16384 RES 3 64.890 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 7358
+  f16 L=32000 RES 3 55.363 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 8378
+round 0 f16          L=4096/D0 35.908  L=4096/D0/MiB 6058.000  L=4096/D3 71.367  L=4096/D3/MiB 6542.000  L=16384/D0 32.419  L=16384/D0/MiB 6826.000  L=16384/D3 64.890  L=16384/D3/MiB 7358.000  L=32000/D0 28.885  L=32000/D0/MiB 7786.000  L=32000/D3 55.363  L=32000/D3/MiB 8378.000
+  f16 L=4096 RES 3 71.519 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6542
+  f16 L=16384 RES 3 64.478 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 7358
+  f16 L=32000 RES 3 55.698 rounds 21 drafts/round 2.71 accepted/round 2.05 vram_mib 8378
+round 1 f16          L=4096/D0 35.933  L=4096/D0/MiB 6058.000  L=4096/D3 71.519  L=4096/D3/MiB 6542.000  L=16384/D0 32.416  L=16384/D0/MiB 6826.000  L=16384/D3 64.478  L=16384/D3/MiB 7358.000  L=32000/D0 28.866  L=32000/D0/MiB 7786.000  L=32000/D3 55.698  L=32000/D3/MiB 8378.000
+  cur L=4096 RES 3 71.463 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6542
+  cur L=16384 RES 3 65.272 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6814
+  cur L=32000 RES 3 57.106 rounds 21 drafts/round 2.71 accepted/round 2.05 vram_mib 7358
+round 1 cur          L=4096/D0 35.911  L=4096/D0/MiB 6058.000  L=4096/D3 71.463  L=4096/D3/MiB 6542.000  L=16384/D0 33.036  L=16384/D0/MiB 6314.000  L=16384/D3 65.272  L=16384/D3/MiB 6814.000  L=32000/D0 30.126  L=32000/D0/MiB 6826.000  L=32000/D3 57.106  L=32000/D3/MiB 7358.000
+  base L=4096 RES 3 69.296 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6550
+  base L=16384 RES 3 63.141 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7366
+  base L=32000 RES 3 56.679 rounds 21 drafts/round 2.52 accepted/round 2.05 vram_mib 8398
+round 1 base         L=4096/D0 35.749  L=4096/D0/MiB 6088.000  L=4096/D3 69.296  L=4096/D3/MiB 6550.000  L=16384/D0 32.284  L=16384/D0/MiB 6856.000  L=16384/D3 63.141  L=16384/D3/MiB 7366.000  L=32000/D0 28.649  L=32000/D0/MiB 7816.000  L=32000/D3 56.679  L=32000/D3/MiB 8398.000
+median long-context decode tok/s [Tesla T4]:
+  base         L=16384/D0 32.324  L=16384/D0/MiB 6856.000  L=16384/D3 64.115  L=16384/D3/MiB 7366.000  L=32000/D0 28.775  L=32000/D0/MiB 7816.000  L=32000/D3 56.880  L=32000/D3/MiB 8398.000  L=4096/D0 35.749  L=4096/D0/MiB 6088.000  L=4096/D3 70.517  L=4096/D3/MiB 6550.000
+  cur          L=16384/D0 33.036  L=16384/D0/MiB 6314.000  L=16384/D3 65.272  L=16384/D3/MiB 6814.000  L=32000/D0 30.132  L=32000/D0/MiB 6826.000  L=32000/D3 57.106  L=32000/D3/MiB 7358.000  L=4096/D0 35.916  L=4096/D0/MiB 6058.000  L=4096/D3 71.463  L=4096/D3/MiB 6542.000
+  f16          L=16384/D0 32.419  L=16384/D0/MiB 6826.000  L=16384/D3 64.890  L=16384/D3/MiB 7358.000  L=32000/D0 28.885  L=32000/D0/MiB 7786.000  L=32000/D3 55.698  L=32000/D3/MiB 8378.000  L=4096/D0 35.933  L=4096/D0/MiB 6058.000  L=4096/D3 71.519  L=4096/D3/MiB 6542.000
+######## long exit 0
+######## prefill 
+GPU Tesla T4 tokens 2048
+[Tesla T4] ours mtp=0 ctx=4096 peak_vram_mib=5994: {"512": {"tps": 630.0, "ttft_ms": 812.7, "first": 406}, "2048": {"tps": 618.8, "ttft_ms": 3309.9, "first": 466}}
+[Tesla T4] base mtp=0 ctx=4096 peak_vram_mib=6012: {"512": {"tps": 632.2, "ttft_ms": 809.9, "first": 406}, "2048": {"tps": 619.4, "ttft_ms": 3306.2, "first": 466}}
+[Tesla T4] ours mtp=0 ctx=4096 peak_vram_mib=5994: {"512": {"tps": 631.0, "ttft_ms": 811.4, "first": 406}, "2048": {"tps": 618.5, "ttft_ms": 3311.4, "first": 466}}
+[Tesla T4] base mtp=0 ctx=4096 peak_vram_mib=6012: {"512": {"tps": 632.1, "ttft_ms": 810.0, "first": 406}, "2048": {"tps": 619.2, "ttft_ms": 3307.5, "first": 466}}
+[Tesla T4] fork mtp=0: {"512": {"tps": 324.4973301855402, "first": 406}, "2048": {"tps": 333.56417885554913, "first": 466}}
+######## prefill exit 0
+######## vram 
+ours kernel stack/local bytes (count value): STACK:64 | STACK:96 | STACK:112 | 
+base kernel stack/local bytes (count value): STACK:64 | STACK:96 | STACK:112 | 
+GPU Tesla T4 long prompt 2048
+[Tesla T4] ctx=4096 mtp=0 fork {"decode_tps": 32.83568256908351, "prefill_tps": 328.44251213617537, "peak_mib": 6170}
+[Tesla T4] ctx=4096 mtp=1 fork {"decode_tps": 46.15235862782577, "prefill_tps": 305.24429977136487, "peak_mib": 6996}
+[Tesla T4] ctx=8192 mtp=0 fork {"decode_tps": 32.82895474413687, "prefill_tps": 319.8083648313862, "peak_mib": 6430}
+[Tesla T4] ctx=8192 mtp=1 fork {"decode_tps": 46.242004757377444, "prefill_tps": 310.6111471485426, "peak_mib": 7276}
+[Tesla T4] ctx=32768 mtp=0 fork {"decode_tps": 32.86053999150309, "prefill_tps": 328.1598484568075, "peak_mib": 7990}
+[Tesla T4] ctx=32768 mtp=1 fork {"decode_tps": 46.16164214502534, "prefill_tps": 308.16348855514207, "peak_mib": 8932}
+######## vram exit 0
+######## load 
+[Tesla T4] load rep 0 base mtp=0 5.839 s
+[Tesla T4] load rep 0 base mtp=1 4.313 s
+[Tesla T4] load rep 0 cur mtp=0 3.977 s
+[Tesla T4] load rep 0 cur mtp=1 4.474 s
+[Tesla T4] load rep 1 cur mtp=0 3.933 s
+[Tesla T4] load rep 1 cur mtp=1 4.534 s
+[Tesla T4] load rep 1 base mtp=0 3.958 s
+[Tesla T4] load rep 1 base mtp=1 4.548 s
+[Tesla T4] load rep 2 base mtp=0 4.173 s
+[Tesla T4] load rep 2 base mtp=1 4.218 s
+[Tesla T4] load rep 2 cur mtp=0 4.198 s
+[Tesla T4] load rep 2 cur mtp=1 4.523 s
+[Tesla T4] load rep 3 cur mtp=0 4.165 s
+[Tesla T4] load rep 3 cur mtp=1 4.458 s
+[Tesla T4] load rep 3 base mtp=0 4.151 s
+[Tesla T4] load rep 3 base mtp=1 4.445 s
+[Tesla T4] load median base mtp=0 4.173 s (runs 5.84, 3.96, 4.17, 4.15)
+[Tesla T4] load median base mtp=1 4.445 s (runs 4.31, 4.55, 4.22, 4.44)
+[Tesla T4] load median cur mtp=0 4.165 s (runs 3.98, 3.93, 4.20, 4.16)
+[Tesla T4] load median cur mtp=1 4.523 s (runs 4.47, 4.53, 4.52, 4.46)
+######## load exit 0
+
+# ================= L4 (Modal): gates and A/B of the merged source (bench/integrate_gates.py) =================
+######## consistency 
+engine env: 
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.4e-07', '1.4e-07', '1.5e-07', '1.5e-07', '1.5e-07', '1.9e-07'], 'B': ['1.7e-07', '1.4e-07', '1.4e-07', '8.4e-08', '1.3e-07', '1.3e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['1.2e-07', '1.3e-07', '1.3e-07', '1.7e-07', '1.7e-07', '2.4e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['2.3e-07', '2.4e-07', '2.4e-07', '2.9e-07', '2.9e-07', '2.9e-07'], 'B': ['6.5e-08', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '9.3e-08'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['1.6e-07', '2.5e-07', '2.3e-07', '2.1e-07', '2.1e-07', '1.7e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '4.3e-07', 511: '3.9e-07', 512: '4.1e-07', 513: '4.5e-07', 1500: '5.5e-07', 3000: '4.5e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '5.6e-07', 511: '4.6e-07', 512: '5.4e-07', 513: '6.1e-07', 1500: '5.0e-07', 3000: '4.2e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.3e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.3e-04', 1500: '2.3e-04', 3000: '1.7e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.095383 same argmax 12/15
+K=33: positions 4 max|logit diff| 0.066641 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.075966 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.078703 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.081371 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.087662 same argmax 114/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+tree steps: positions 132 (leaf rows 28) max|logit diff| leaf rows 0.000000 chain rows 0.000000 same argmax 132/132
+######## consistency exit 0
+######## consistency_kv8 
+engine env: TR_KV8=1
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.4e-07', '1.4e-07', '1.5e-07', '1.5e-07', '1.5e-07', '1.9e-07'], 'B': ['1.7e-07', '1.4e-07', '1.4e-07', '8.4e-08', '1.3e-07', '1.3e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['1.2e-07', '1.3e-07', '1.3e-07', '1.7e-07', '1.7e-07', '2.4e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['2.3e-07', '2.4e-07', '2.4e-07', '2.9e-07', '2.9e-07', '2.9e-07'], 'B': ['6.5e-08', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '9.3e-08'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['1.6e-07', '2.5e-07', '2.3e-07', '2.1e-07', '2.1e-07', '1.7e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '2.3e-04', 300: '2.3e-04', 511: '1.9e-04', 512: '1.9e-04', 513: '2.0e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-04', 5: '1.7e-04', 300: '2.3e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.4e-04', 1500: '2.1e-04', 3000: '1.8e-04'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.3e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.3e-04', 1500: '2.3e-04', 3000: '2.0e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.9e-04', 5: '2.6e-04', 300: '2.0e-04', 511: '2.1e-04', 512: '2.0e-04', 513: '2.0e-04', 1500: '2.4e-04', 3000: '1.5e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '1.7e-04', 5: '2.3e-04', 300: '2.0e-04', 511: '2.2e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '2.1e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.1e-04', 1500: '2.9e-04', 3000: '2.3e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.087358 same argmax 14/15
+K=33: positions 4 max|logit diff| 0.067265 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.069162 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.070512 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.086777 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.088185 same argmax 119/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+tree steps: positions 132 (leaf rows 28) max|logit diff| leaf rows 0.000000 chain rows 0.000000 same argmax 132/132
+######## consistency_kv8 exit 0
+######## validate 
+prompt toks 27 ref gen [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198]
+loaded 3.9 s; device GiB 5.7078537940979
+prompt done
+greedy agreement 24 / 24
+my greedy  [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+ref greedy [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+pos 0: max|dlogprob| 0.0474 mean 0.0201
+pos 1: max|dlogprob| 0.0602 mean 0.0275
+pos 2: max|dlogprob| 0.0371 mean 0.0160
+pos 3: max|dlogprob| 0.0304 mean 0.0157
+pos 4: max|dlogprob| 0.0426 mean 0.0190
+pos 5: max|dlogprob| 0.0545 mean 0.0176
+pos 6: max|dlogprob| 0.0463 mean 0.0128
+pos 7: max|dlogprob| 0.0720 mean 0.0230
+pos 8: max|dlogprob| 0.0595 mean 0.0173
+pos 9: max|dlogprob| 0.0484 mean 0.0240
+pos 10: max|dlogprob| 0.0388 mean 0.0144
+pos 11: max|dlogprob| 0.0355 mean 0.0172
+pos 12: max|dlogprob| 0.0469 mean 0.0170
+pos 13: max|dlogprob| 0.0558 mean 0.0263
+pos 14: max|dlogprob| 0.0573 mean 0.0152
+pos 15: max|dlogprob| 0.0471 mean 0.0275
+pos 16: max|dlogprob| 0.0488 mean 0.0222
+pos 17: max|dlogprob| 0.0692 mean 0.0394
+pos 18: max|dlogprob| 0.0678 mean 0.0393
+pos 19: max|dlogprob| 0.0496 mean 0.0144
+pos 20: max|dlogprob| 0.0311 mean 0.0129
+pos 21: max|dlogprob| 0.0762 mean 0.0339
+pos 22: max|dlogprob| 0.3247 mean 0.0992
+pos 23: max|dlogprob| 0.0569 mean 0.0233
+decode s/token 0.024914329702203922 -> 40.137543813251376 tok/s
+memory.used [MiB], memory.total [MiB]
+6071 MiB, 23034 MiB
+######## validate exit 0
+######## validate_long 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 32/32, mean |dlogprob| 0.0479 max 0.213
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0425 max 0.257
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 5/32, mean |dlogprob| 0.0265 max 0.109
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 31/32, mean |dlogprob| 0.0505 median 0.0411 max 0.254
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0504 median 0.0396 max 0.242
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0504 median 0.0396 max 0.242
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0541 median 0.0396 max 0.367
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0483 median 0.0342 max 0.261
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0483 median 0.0342 max 0.261
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 31/32, mean |dlogprob| 0.0273 median 0.0212 max 0.206
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 31/32, mean |dlogprob| 0.0232 median 0.0188 max 0.100
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 31/32, mean |dlogprob| 0.0232 median 0.0188 max 0.100
+######## validate_long exit 0
+######## validate_long_kv8 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 32/32, mean |dlogprob| 0.0479 max 0.213
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0425 max 0.257
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 5/32, mean |dlogprob| 0.0265 max 0.109
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0482 median 0.0338 max 0.252
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0431 median 0.0328 max 0.216
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0431 median 0.0328 max 0.216
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0528 median 0.0367 max 0.298
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0469 median 0.0332 max 0.263
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0469 median 0.0332 max 0.263
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 31/32, mean |dlogprob| 0.0263 median 0.0226 max 0.122
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0226 median 0.0203 max 0.087
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0226 median 0.0203 max 0.087
+######## validate_long_kv8 exit 0
+######## spec 
+NVIDIA L4 {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3, 5] variants [('cur', {}), ('kv8', {'TR_KV8': '1'}), ('base', {})]
+rep 0 cur done
+rep 0 kv8 done
+rep 0 base done
+rep 1 cur done
+rep 1 kv8 done
+rep 1 base done
+===== NVIDIA L4 variant cur
+[orig] D=0: decode-only 39.75 tok/s (runs 39.75, 39.58); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 84.00 tok/s (runs 84.00, 83.74); tokens 600; rounds 205, drafts/round 2.91, accept rate 0.658, tokens/round 2.917; P(>=k accepted) 0.868 0.610 0.439; leaves: chain failures with a leaf 22, leaf kept 12 (0.545, 0.059/round); all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 84.56 tok/s (runs 84.56, 83.92); tokens 600; rounds 185, drafts/round 4.12, accept rate 0.543, tokens/round 3.238; P(>=k accepted) 0.849 0.584 0.438 0.243 0.124; leaves: chain failures with a leaf 23, leaf kept 11 (0.478, 0.059/round); all outputs identical to plain greedy
+[broad] D=0: decode-only 39.70 tok/s (runs 39.70, 39.57); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.906/0.969; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 80.94 tok/s (runs 80.94, 80.15); tokens 1960; rounds 693, drafts/round 2.84, accept rate 0.646, tokens/round 2.833; P(>=k accepted) 0.896 0.569 0.368; leaves: chain failures with a leaf 125, leaf kept 67 (0.536, 0.097/round); all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 81.74 tok/s (runs 81.25, 81.74); tokens 1960; rounds 643, drafts/round 3.66, accept rate 0.560, tokens/round 3.051; P(>=k accepted) 0.877 0.535 0.328 0.190 0.121; leaves: chain failures with a leaf 121, leaf kept 62 (0.512, 0.096/round); all outputs identical to plain greedy
+===== NVIDIA L4 variant kv8
+[orig] D=0: decode-only 39.63 tok/s (runs 39.63, 39.58); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.880/0.935/0.985; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(2, 23)]
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 84.70 tok/s (runs 81.77, 84.70); tokens 600; rounds 214, drafts/round 2.63, accept rate 0.687, tokens/round 2.804; P(>=k accepted) 0.855 0.617 0.332; leaves: chain failures with a leaf 30, leaf kept 16 (0.533, 0.075/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(2, 23)]
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 85.20 tok/s (runs 84.16, 85.20); tokens 600; rounds 182, drafts/round 4.38, accept rate 0.527, tokens/round 3.308; P(>=k accepted) 0.846 0.566 0.423 0.313 0.159; leaves: chain failures with a leaf 23, leaf kept 12 (0.522, 0.066/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(2, 23)]
+[broad] D=0: decode-only 39.61 tok/s (runs 39.61, 39.57); tokens 1966; ids below 8K/16K/32K/64K: 0.760/0.843/0.910/0.969; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(3, 185), (4, 65), (6, 45), (7, 21), (9, 110)]
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 80.48 tok/s (runs 80.48, 80.48); tokens 1966; rounds 696, drafts/round 2.80, accept rate 0.652, tokens/round 2.825; P(>=k accepted) 0.894 0.575 0.356; leaves: chain failures with a leaf 129, leaf kept 68 (0.527, 0.098/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(3, 185), (4, 65), (6, 45), (7, 21), (9, 110)]
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 81.92 tok/s (runs 81.92, 81.43); tokens 1966; rounds 643, drafts/round 3.57, accept rate 0.580, tokens/round 3.068; P(>=k accepted) 0.883 0.551 0.339 0.182 0.114; leaves: chain failures with a leaf 123, leaf kept 67 (0.545, 0.104/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(3, 185), (4, 65), (6, 45), (7, 21), (9, 110)]
+===== NVIDIA L4 variant base
+[orig] D=0: decode-only 39.59 tok/s (runs 39.59, 39.57); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 82.36 tok/s (runs 82.35, 82.36); tokens 600; rounds 210, drafts/round 2.89, accept rate 0.640, tokens/round 2.848; P(>=k accepted) 0.814 0.614 0.419; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 82.55 tok/s (runs 82.55, 82.31); tokens 600; rounds 194, drafts/round 3.87, accept rate 0.543, tokens/round 3.098; P(>=k accepted) 0.809 0.613 0.412 0.211 0.052; all outputs identical to plain greedy
+[broad] D=0: decode-only 39.59 tok/s (runs 39.59, 39.58); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.906/0.969; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 77.62 tok/s (runs 77.62, 77.58); tokens 1960; rounds 735, drafts/round 2.76, accept rate 0.607, tokens/round 2.672; P(>=k accepted) 0.793 0.541 0.337; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 79.59 tok/s (runs 79.38, 79.59); tokens 1960; rounds 673, drafts/round 3.59, accept rate 0.534, tokens/round 2.917; P(>=k accepted) 0.776 0.517 0.337 0.190 0.097; all outputs identical to plain greedy
+4 MiB
+######## spec exit 0
+######## long 
+===== NVIDIA L4
+  base L=4096 RES 3 87.536 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6637
+  base L=16384 RES 3 79.350 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7453
+  base L=32000 RES 3 68.959 rounds 21 drafts/round 2.62 accepted/round 2.05 vram_mib 8485
+round 0 base         L=4096/D0 38.027  L=4096/D0/MiB 6175.000  L=4096/D3 87.536  L=4096/D3/MiB 6637.000  L=16384/D0 34.254  L=16384/D0/MiB 6943.000  L=16384/D3 79.350  L=16384/D3/MiB 7453.000  L=32000/D0 30.172  L=32000/D0/MiB 7903.000  L=32000/D3 68.959  L=32000/D3/MiB 8485.000
+  cur L=4096 RES 3 87.579 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6673
+  cur L=16384 RES 3 84.786 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6945
+  cur L=32000 RES 3 75.541 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7489
+round 0 cur          L=4096/D0 38.157  L=4096/D0/MiB 6111.000  L=4096/D3 87.579  L=4096/D3/MiB 6673.000  L=16384/D0 36.446  L=16384/D0/MiB 6367.000  L=16384/D3 84.786  L=16384/D3/MiB 6945.000  L=32000/D0 34.065  L=32000/D0/MiB 6879.000  L=32000/D3 75.541  L=32000/D3/MiB 7489.000
+  f16 L=4096 RES 3 87.519 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6673
+  f16 L=16384 RES 3 79.799 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7489
+  f16 L=32000 RES 3 68.379 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 8509
+round 0 f16          L=4096/D0 38.140  L=4096/D0/MiB 6111.000  L=4096/D3 87.519  L=4096/D3/MiB 6673.000  L=16384/D0 34.370  L=16384/D0/MiB 6879.000  L=16384/D3 79.799  L=16384/D3/MiB 7489.000  L=32000/D0 30.259  L=32000/D0/MiB 7839.000  L=32000/D3 68.379  L=32000/D3/MiB 8509.000
+  f16 L=4096 RES 3 87.583 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6673
+  f16 L=16384 RES 3 79.931 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 7489
+  f16 L=32000 RES 3 68.401 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 8509
+round 1 f16          L=4096/D0 38.157  L=4096/D0/MiB 6111.000  L=4096/D3 87.583  L=4096/D3/MiB 6673.000  L=16384/D0 34.369  L=16384/D0/MiB 6879.000  L=16384/D3 79.931  L=16384/D3/MiB 7489.000  L=32000/D0 30.259  L=32000/D0/MiB 7839.000  L=32000/D3 68.401  L=32000/D3/MiB 8509.000
+  cur L=4096 RES 3 87.498 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6673
+  cur L=16384 RES 3 84.760 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6945
+  cur L=32000 RES 3 75.504 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7489
+round 1 cur          L=4096/D0 38.144  L=4096/D0/MiB 6111.000  L=4096/D3 87.498  L=4096/D3/MiB 6673.000  L=16384/D0 36.449  L=16384/D0/MiB 6367.000  L=16384/D3 84.760  L=16384/D3/MiB 6945.000  L=32000/D0 34.070  L=32000/D0/MiB 6879.000  L=32000/D3 75.504  L=32000/D3/MiB 7489.000
+  base L=4096 RES 3 87.694 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6637
+  base L=16384 RES 3 79.483 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7453
+  base L=32000 RES 3 68.870 rounds 21 drafts/round 2.62 accepted/round 2.05 vram_mib 8485
+round 1 base         L=4096/D0 38.004  L=4096/D0/MiB 6175.000  L=4096/D3 87.694  L=4096/D3/MiB 6637.000  L=16384/D0 34.261  L=16384/D0/MiB 6943.000  L=16384/D3 79.483  L=16384/D3/MiB 7453.000  L=32000/D0 30.162  L=32000/D0/MiB 7903.000  L=32000/D3 68.870  L=32000/D3/MiB 8485.000
+median long-context decode tok/s [NVIDIA L4]:
+  base         L=16384/D0 34.261  L=16384/D0/MiB 6943.000  L=16384/D3 79.483  L=16384/D3/MiB 7453.000  L=32000/D0 30.172  L=32000/D0/MiB 7903.000  L=32000/D3 68.959  L=32000/D3/MiB 8485.000  L=4096/D0 38.027  L=4096/D0/MiB 6175.000  L=4096/D3 87.694  L=4096/D3/MiB 6637.000
+  cur          L=16384/D0 36.449  L=16384/D0/MiB 6367.000  L=16384/D3 84.786  L=16384/D3/MiB 6945.000  L=32000/D0 34.070  L=32000/D0/MiB 6879.000  L=32000/D3 75.541  L=32000/D3/MiB 7489.000  L=4096/D0 38.157  L=4096/D0/MiB 6111.000  L=4096/D3 87.579  L=4096/D3/MiB 6673.000
+  f16          L=16384/D0 34.370  L=16384/D0/MiB 6879.000  L=16384/D3 79.931  L=16384/D3/MiB 7489.000  L=32000/D0 30.259  L=32000/D0/MiB 7839.000  L=32000/D3 68.401  L=32000/D3/MiB 8509.000  L=4096/D0 38.157  L=4096/D0/MiB 6111.000  L=4096/D3 87.583  L=4096/D3/MiB 6673.000
+######## long exit 0
+######## prefill 
+GPU NVIDIA L4 tokens 2048
+[NVIDIA L4] ours mtp=0 ctx=4096 peak_vram_mib=6047: {"512": {"tps": 1382.3, "ttft_ms": 370.4, "first": 406}, "2048": {"tps": 1318.2, "ttft_ms": 1553.6, "first": 466}}
+[NVIDIA L4] base mtp=0 ctx=4096 peak_vram_mib=6099: {"512": {"tps": 1389.8, "ttft_ms": 368.4, "first": 406}, "2048": {"tps": 1321.8, "ttft_ms": 1549.4, "first": 466}}
+[NVIDIA L4] ours mtp=0 ctx=4096 peak_vram_mib=6047: {"512": {"tps": 1395.3, "ttft_ms": 366.9, "first": 406}, "2048": {"tps": 1320.9, "ttft_ms": 1550.5, "first": 466}}
+[NVIDIA L4] base mtp=0 ctx=4096 peak_vram_mib=6099: {"512": {"tps": 1392.7, "ttft_ms": 367.6, "first": 406}, "2048": {"tps": 1323.1, "ttft_ms": 1547.9, "first": 466}}
+[NVIDIA L4] fork mtp=0: {"512": {"tps": 768.0675899479155, "first": 406}, "2048": {"tps": 811.275782665239, "first": 466}}
+######## prefill exit 0
+######## vram 
+ours kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+base kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+GPU NVIDIA L4 long prompt 2048
+[NVIDIA L4] ctx=4096 mtp=0 fork {"decode_tps": 36.41763212464882, "prefill_tps": 752.1641245624925, "peak_mib": 6279}
+[NVIDIA L4] ctx=4096 mtp=1 fork {"decode_tps": 65.02423046668054, "prefill_tps": 684.620344924299, "peak_mib": 7095}
+[NVIDIA L4] ctx=8192 mtp=0 fork {"decode_tps": 36.422849984206145, "prefill_tps": 730.9242337073134, "peak_mib": 6539}
+[NVIDIA L4] ctx=8192 mtp=1 fork {"decode_tps": 65.06241193192585, "prefill_tps": 677.1329108085688, "peak_mib": 7375}
+[NVIDIA L4] ctx=32768 mtp=0 fork {"decode_tps": 36.41026964398903, "prefill_tps": 738.3191990390314, "peak_mib": 8099}
+[NVIDIA L4] ctx=32768 mtp=1 fork {"decode_tps": 64.87339308605326, "prefill_tps": 684.7844767918916, "peak_mib": 9031}
+######## vram exit 0
+######## load 
+[NVIDIA L4] load rep 0 base mtp=0 5.235 s
+[NVIDIA L4] load rep 0 base mtp=1 4.293 s
+[NVIDIA L4] load rep 0 cur mtp=0 3.837 s
+[NVIDIA L4] load rep 0 cur mtp=1 4.480 s
+[NVIDIA L4] load rep 1 cur mtp=0 3.900 s
+[NVIDIA L4] load rep 1 cur mtp=1 4.415 s
+[NVIDIA L4] load rep 1 base mtp=0 3.842 s
+[NVIDIA L4] load rep 1 base mtp=1 4.210 s
+[NVIDIA L4] load rep 2 base mtp=0 3.909 s
+[NVIDIA L4] load rep 2 base mtp=1 4.222 s
+[NVIDIA L4] load rep 2 cur mtp=0 3.893 s
+[NVIDIA L4] load rep 2 cur mtp=1 4.387 s
+[NVIDIA L4] load rep 3 cur mtp=0 3.838 s
+[NVIDIA L4] load rep 3 cur mtp=1 4.464 s
+[NVIDIA L4] load rep 3 base mtp=0 3.867 s
+[NVIDIA L4] load rep 3 base mtp=1 4.102 s
+[NVIDIA L4] load median base mtp=0 3.909 s (runs 5.24, 3.84, 3.91, 3.87)
+[NVIDIA L4] load median base mtp=1 4.222 s (runs 4.29, 4.21, 4.22, 4.10)
+[NVIDIA L4] load median cur mtp=0 3.893 s (runs 3.84, 3.90, 3.89, 3.84)
+[NVIDIA L4] load median cur mtp=1 4.464 s (runs 4.48, 4.41, 4.39, 4.46)
+######## load exit 0
+
+# ================= A10 (reports as A10G) (Modal): gates and A/B of the merged source (bench/integrate_gates.py) =================
+######## consistency 
+engine env: 
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.7e-07', '1.7e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.4e-07'], 'B': ['1.3e-07', '1.4e-07', '1.4e-07', '1.7e-07', '1.7e-07', '1.7e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['1.5e-07', '1.5e-07', '1.5e-07', '1.7e-07', '1.7e-07', '1.6e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['2.5e-07', '2.4e-07', '2.4e-07', '2.9e-07', '2.9e-07', '2.9e-07'], 'B': ['1.2e-07', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '9.3e-08'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['2.1e-07', '1.7e-07', '1.5e-07', '1.4e-07', '1.4e-07', '1.7e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '3.4e-07', 300: '5.1e-07', 511: '4.6e-07', 512: '4.7e-07', 513: '4.8e-07', 1500: '4.0e-07', 3000: '4.1e-07'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-07', 5: '2.9e-07', 300: '5.4e-07', 511: '5.0e-07', 512: '5.4e-07', 513: '5.3e-07', 1500: '4.2e-07', 3000: '4.2e-07'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.1e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.2e-04', 1500: '2.1e-04', 3000: '1.7e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.7e-04', 300: '2.6e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.4e-04', 1500: '2.5e-04', 3000: '1.7e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '2.0e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.2e-04', 513: '2.2e-04', 1500: '2.4e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.3e-04', 300: '2.2e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.7e-04', 1500: '2.3e-04', 3000: '2.1e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.099954 same argmax 13/15
+K=33: positions 4 max|logit diff| 0.061367 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.070082 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.070082 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.083398 same argmax 41/42
+17+then 4s: positions 121 max|logit diff| 0.084107 same argmax 116/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+tree steps: positions 132 (leaf rows 28) max|logit diff| leaf rows 0.000000 chain rows 0.000000 same argmax 132/132
+######## consistency exit 0
+######## consistency_kv8 
+engine env: TR_KV8=1
+layer 0: wide matmul vs decode matmul, max error / max|y|: {'A': ['1.7e-07', '1.7e-07', '2.0e-07', '2.0e-07', '2.0e-07', '2.4e-07'], 'B': ['1.3e-07', '1.4e-07', '1.4e-07', '1.7e-07', '1.7e-07', '1.7e-07'], 'C': ['1.9e-07', '2.2e-07', '2.2e-07', '2.1e-07', '2.1e-07', '2.2e-07'], 'D': ['1.5e-07', '1.5e-07', '1.5e-07', '1.7e-07', '1.7e-07', '1.6e-07']}
+layer 3: wide matmul vs decode matmul, max error / max|y|: {'A': ['2.5e-07', '2.4e-07', '2.4e-07', '2.9e-07', '2.9e-07', '2.9e-07'], 'B': ['1.2e-07', '1.1e-07', '9.3e-08', '9.3e-08', '9.3e-08', '9.3e-08'], 'C': ['2.7e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.4e-07', '3.2e-07'], 'D': ['2.1e-07', '1.7e-07', '1.5e-07', '1.4e-07', '1.4e-07', '1.7e-07']}
+attention (K=1) vs CPU reference, max error / max|out|: {0: '3.0e-08', 5: '2.3e-04', 300: '2.4e-04', 511: '2.0e-04', 512: '2.0e-04', 513: '2.0e-04', 1500: '2.1e-04', 3000: '2.4e-04'}
+attention (K=4) vs CPU reference, max error / max|out|: {0: '1.7e-04', 5: '1.7e-04', 300: '2.0e-04', 511: '2.2e-04', 512: '2.3e-04', 513: '2.3e-04', 1500: '2.7e-04', 3000: '2.1e-04'}
+attention (K=9) vs CPU reference, max error / max|out|: {0: '1.8e-04', 5: '2.0e-04', 300: '2.3e-04', 511: '2.4e-04', 512: '2.4e-04', 513: '2.3e-04', 1500: '2.3e-04', 3000: '2.0e-04'}
+attention (K=16) vs CPU reference, max error / max|out|: {0: '1.9e-04', 5: '2.6e-04', 300: '2.0e-04', 511: '2.1e-04', 512: '2.0e-04', 513: '2.0e-04', 1500: '2.4e-04', 3000: '1.5e-04'}
+attention (K=37) vs CPU reference, max error / max|out|: {0: '1.7e-04', 5: '2.3e-04', 300: '2.1e-04', 511: '2.1e-04', 512: '2.1e-04', 513: '2.1e-04', 1500: '2.6e-04', 3000: '1.8e-04'}
+attention (K=128) vs CPU reference, max error / max|out|: {0: '2.1e-04', 5: '2.4e-04', 300: '2.0e-04', 511: '2.3e-04', 512: '2.3e-04', 513: '2.1e-04', 1500: '2.9e-04', 3000: '2.3e-04'}
+K=1 run-to-run max diff 0.0
+K=2: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=4: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8: positions 17 max|logit diff| 0.000000 same argmax 17/17
+K=9: positions 15 max|logit diff| 0.090681 same argmax 13/15
+K=33: positions 4 max|logit diff| 0.063868 same argmax 4/4
+K=64: positions 2 max|logit diff| 0.097303 same argmax 2/2
+K=128: positions 1 max|logit diff| 0.073471 same argmax 1/1
+64+36+then 1s: positions 42 max|logit diff| 0.097303 same argmax 40/42
+17+then 4s: positions 121 max|logit diff| 0.098927 same argmax 116/121
+K=2 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=3 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=4 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=5 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=6 all rows: positions 138 max|logit diff| 0.000000 same argmax 138/138
+K=7 all rows: positions 140 max|logit diff| 0.000000 same argmax 140/140
+K=8 all rows: positions 136 max|logit diff| 0.000000 same argmax 136/136
+tree steps: positions 132 (leaf rows 28) max|logit diff| leaf rows 0.000000 chain rows 0.000000 same argmax 132/132
+######## consistency_kv8 exit 0
+######## validate 
+prompt toks 27 ref gen [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198]
+loaded 3.2 s; device GiB 5.7078537940979
+prompt done
+greedy agreement 24 / 24
+my greedy  [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+ref greedy [271, 248068, 198, 760, 1156, 6587, 1330, 2433, 25, 198, 16, 13, 14095, 22157, 24228, 3069, 279, 12515, 369, 6105, 13, 198, 17, 13]
+pos 0: max|dlogprob| 0.0292 mean 0.0178
+pos 1: max|dlogprob| 0.0785 mean 0.0223
+pos 2: max|dlogprob| 0.0589 mean 0.0192
+pos 3: max|dlogprob| 0.0593 mean 0.0174
+pos 4: max|dlogprob| 0.0567 mean 0.0155
+pos 5: max|dlogprob| 0.1337 mean 0.0366
+pos 6: max|dlogprob| 0.0380 mean 0.0126
+pos 7: max|dlogprob| 0.0427 mean 0.0162
+pos 8: max|dlogprob| 0.0437 mean 0.0192
+pos 9: max|dlogprob| 0.0193 mean 0.0088
+pos 10: max|dlogprob| 0.0540 mean 0.0200
+pos 11: max|dlogprob| 0.0497 mean 0.0276
+pos 12: max|dlogprob| 0.0306 mean 0.0154
+pos 13: max|dlogprob| 0.0489 mean 0.0254
+pos 14: max|dlogprob| 0.0782 mean 0.0188
+pos 15: max|dlogprob| 0.0401 mean 0.0213
+pos 16: max|dlogprob| 0.0234 mean 0.0100
+pos 17: max|dlogprob| 0.0830 mean 0.0181
+pos 18: max|dlogprob| 0.0494 mean 0.0196
+pos 19: max|dlogprob| 0.0539 mean 0.0166
+pos 20: max|dlogprob| 0.0914 mean 0.0385
+pos 21: max|dlogprob| 0.1050 mean 0.0461
+pos 22: max|dlogprob| 0.1685 mean 0.0634
+pos 23: max|dlogprob| 0.0678 mean 0.0252
+decode s/token 0.013908733021129261 -> 71.89727478993692 tok/s
+memory.used [MiB], memory.total [MiB]
+6109 MiB, 23028 MiB
+######## validate exit 0
+######## validate_long 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 32/32, mean |dlogprob| 0.0421 max 0.251
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0464 max 0.206
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 32/32, mean |dlogprob| 0.0270 max 0.123
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0471 median 0.0349 max 0.217
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 31/32, mean |dlogprob| 0.0411 median 0.0313 max 0.248
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 31/32, mean |dlogprob| 0.0411 median 0.0313 max 0.248
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0434 median 0.0351 max 0.230
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0471 median 0.0298 max 0.338
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0471 median 0.0298 max 0.338
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0284 median 0.0227 max 0.163
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0282 median 0.0219 max 0.140
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0282 median 0.0219 max 0.140
+######## validate_long exit 0
+######## validate_long_kv8 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 32/32, mean |dlogprob| 0.0421 max 0.251
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0464 max 0.206
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 32/32, mean |dlogprob| 0.0270 max 0.123
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0507 median 0.0398 max 0.218
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0457 median 0.0364 max 0.221
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0457 median 0.0364 max 0.221
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0500 median 0.0389 max 0.242
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0499 median 0.0375 max 0.234
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0499 median 0.0375 max 0.234
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0301 median 0.0216 max 0.277
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0292 median 0.0233 max 0.139
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0292 median 0.0233 max 0.139
+######## validate_long_kv8 exit 0
+######## spec 
+NVIDIA A10G {'orig': [10, 17, 41], 'broad': [40, 31, 54, 44, 28, 30, 30, 22, 29, 24, 29, 33]} drafts [0, 3, 5] variants [('cur', {}), ('kv8', {'TR_KV8': '1'}), ('base', {})]
+rep 0 cur done
+rep 0 kv8 done
+rep 0 base done
+rep 1 cur done
+rep 1 kv8 done
+rep 1 base done
+===== NVIDIA A10G variant cur
+[orig] D=0: decode-only 72.27 tok/s (runs 72.22, 72.27); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 144.08 tok/s (runs 144.04, 144.08); tokens 600; rounds 217, drafts/round 2.63, accept rate 0.670, tokens/round 2.760; P(>=k accepted) 0.857 0.581 0.323; leaves: chain failures with a leaf 22, leaf kept 12 (0.545, 0.055/round); all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 147.00 tok/s (runs 147.00, 145.30); tokens 600; rounds 194, drafts/round 3.73, accept rate 0.561, tokens/round 3.093; P(>=k accepted) 0.840 0.608 0.387 0.196 0.062; leaves: chain failures with a leaf 16, leaf kept 8 (0.500, 0.041/round); all outputs identical to plain greedy
+[broad] D=0: decode-only 72.27 tok/s (runs 72.25, 72.27); tokens 1966; ids below 8K/16K/32K/64K: 0.760/0.843/0.908/0.968; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 142.27 tok/s (runs 142.27, 142.03); tokens 1966; rounds 703, drafts/round 2.81, accept rate 0.638, tokens/round 2.791; P(>=k accepted) 0.876 0.568 0.347; leaves: chain failures with a leaf 107, leaf kept 55 (0.514, 0.078/round); all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 145.52 tok/s (runs 145.52, 144.87); tokens 1966; rounds 637, drafts/round 3.68, accept rate 0.567, tokens/round 3.085; P(>=k accepted) 0.882 0.554 0.349 0.203 0.097; leaves: chain failures with a leaf 110, leaf kept 58 (0.527, 0.091/round); all outputs identical to plain greedy
+===== NVIDIA A10G variant kv8
+[orig] D=0: decode-only 72.29 tok/s (runs 72.29, 72.27); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(1, 120)]
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 143.28 tok/s (runs 143.21, 143.28); tokens 600; rounds 217, drafts/round 2.64, accept rate 0.666, tokens/round 2.756; P(>=k accepted) 0.857 0.590 0.309; leaves: chain failures with a leaf 31, leaf kept 17 (0.548, 0.078/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(1, 120)]
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 145.67 tok/s (runs 145.67, 144.14); tokens 600; rounds 200, drafts/round 3.54, accept rate 0.564, tokens/round 2.995; P(>=k accepted) 0.820 0.610 0.440 0.095 0.030; leaves: chain failures with a leaf 15, leaf kept 6 (0.400, 0.030/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(1, 120)]
+[broad] D=0: decode-only 72.29 tok/s (runs 72.29, 72.27); tokens 1960; ids below 8K/16K/32K/64K: 0.753/0.842/0.910/0.968; all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(0, 10), (3, 63), (5, 193), (6, 182), (7, 21), (10, 73)]
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 75 of 75
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 143.59 tok/s (runs 143.19, 143.59); tokens 1960; rounds 696, drafts/round 2.81, accept rate 0.643, tokens/round 2.810; P(>=k accepted) 0.885 0.562 0.364; leaves: chain failures with a leaf 120, leaf kept 59 (0.492, 0.085/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(0, 10), (3, 63), (5, 193), (6, 182), (7, 21), (10, 73)]
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 75 of 75
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 144.78 tok/s (runs 144.18, 144.78); tokens 1960; rounds 646, drafts/round 3.61, accept rate 0.565, tokens/round 3.039; P(>=k accepted) 0.867 0.542 0.324 0.195 0.111; leaves: chain failures with a leaf 111, leaf kept 54 (0.486, 0.084/round); all outputs identical to plain greedy; differs from the first variant's plain greedy (prompt, first divergence): [(0, 10), (3, 63), (5, 193), (6, 182), (7, 21), (10, 73)]
+===== NVIDIA A10G variant base
+[orig] D=0: decode-only 72.24 tok/s (runs 72.24, 72.24); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+  [orig] D=3 prompt 0: match first-divergence at 200 of 200
+  [orig] D=3 prompt 1: match first-divergence at 200 of 200
+  [orig] D=3 prompt 2: match first-divergence at 200 of 200
+[orig] D=3: decode-only 144.22 tok/s (runs 142.99, 144.22); tokens 600; rounds 220, drafts/round 2.69, accept rate 0.639, tokens/round 2.718; P(>=k accepted) 0.800 0.555 0.364; all outputs identical to plain greedy
+  [orig] D=5 prompt 0: match first-divergence at 200 of 200
+  [orig] D=5 prompt 1: match first-divergence at 200 of 200
+  [orig] D=5 prompt 2: match first-divergence at 200 of 200
+[orig] D=5: decode-only 145.70 tok/s (runs 145.70, 145.66); tokens 600; rounds 195, drafts/round 3.92, accept rate 0.531, tokens/round 3.082; P(>=k accepted) 0.800 0.595 0.441 0.205 0.041; all outputs identical to plain greedy
+[broad] D=0: decode-only 72.27 tok/s (runs 72.27, 72.25); tokens 1966; ids below 8K/16K/32K/64K: 0.760/0.843/0.908/0.968; all outputs identical to plain greedy
+  [broad] D=3 prompt 0: match first-divergence at 200 of 200
+  [broad] D=3 prompt 1: match first-divergence at 200 of 200
+  [broad] D=3 prompt 2: match first-divergence at 87 of 87
+  [broad] D=3 prompt 3: match first-divergence at 200 of 200
+  [broad] D=3 prompt 4: match first-divergence at 200 of 200
+  [broad] D=3 prompt 5: match first-divergence at 200 of 200
+  [broad] D=3 prompt 6: match first-divergence at 200 of 200
+  [broad] D=3 prompt 7: match first-divergence at 81 of 81
+  [broad] D=3 prompt 8: match first-divergence at 153 of 153
+  [broad] D=3 prompt 9: match first-divergence at 200 of 200
+  [broad] D=3 prompt 10: match first-divergence at 200 of 200
+  [broad] D=3 prompt 11: match first-divergence at 45 of 45
+[broad] D=3: decode-only 140.11 tok/s (runs 139.17, 140.11); tokens 1966; rounds 738, drafts/round 2.73, accept rate 0.608, tokens/round 2.660; P(>=k accepted) 0.791 0.539 0.329; all outputs identical to plain greedy
+  [broad] D=5 prompt 0: match first-divergence at 200 of 200
+  [broad] D=5 prompt 1: match first-divergence at 200 of 200
+  [broad] D=5 prompt 2: match first-divergence at 87 of 87
+  [broad] D=5 prompt 3: match first-divergence at 200 of 200
+  [broad] D=5 prompt 4: match first-divergence at 200 of 200
+  [broad] D=5 prompt 5: match first-divergence at 200 of 200
+  [broad] D=5 prompt 6: match first-divergence at 200 of 200
+  [broad] D=5 prompt 7: match first-divergence at 81 of 81
+  [broad] D=5 prompt 8: match first-divergence at 153 of 153
+  [broad] D=5 prompt 9: match first-divergence at 200 of 200
+  [broad] D=5 prompt 10: match first-divergence at 200 of 200
+  [broad] D=5 prompt 11: match first-divergence at 45 of 45
+[broad] D=5: decode-only 142.07 tok/s (runs 142.07, 141.74); tokens 1966; rounds 678, drafts/round 3.46, accept rate 0.550, tokens/round 2.904; P(>=k accepted) 0.777 0.547 0.326 0.165 0.088; all outputs identical to plain greedy
+3 MiB
+######## spec exit 0
+######## long 
+===== NVIDIA A10G
+  base L=4096 RES 3 146.811 rounds 21 drafts/round 2.90 accepted/round 2.10 vram_mib 6701
+  base L=16384 RES 3 141.525 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7517
+  base L=32000 RES 3 122.533 rounds 21 drafts/round 2.62 accepted/round 2.05 vram_mib 8549
+round 0 base         L=4096/D0 69.093  L=4096/D0/MiB 6239.000  L=4096/D3 146.811  L=4096/D3/MiB 6701.000  L=16384/D0 61.986  L=16384/D0/MiB 7007.000  L=16384/D3 141.525  L=16384/D3/MiB 7517.000  L=32000/D0 55.306  L=32000/D0/MiB 7967.000  L=32000/D3 122.533  L=32000/D3/MiB 8549.000
+  cur L=4096 RES 3 155.223 rounds 20 drafts/round 2.85 accepted/round 2.25 vram_mib 6711
+  cur L=16384 RES 3 149.148 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6983
+  cur L=32000 RES 3 132.144 rounds 21 drafts/round 2.81 accepted/round 2.05 vram_mib 7527
+round 0 cur          L=4096/D0 69.346  L=4096/D0/MiB 6149.000  L=4096/D3 155.223  L=4096/D3/MiB 6711.000  L=16384/D0 66.232  L=16384/D0/MiB 6405.000  L=16384/D3 149.148  L=16384/D3/MiB 6983.000  L=32000/D0 61.909  L=32000/D0/MiB 6917.000  L=32000/D3 132.144  L=32000/D3/MiB 7527.000
+  f16 L=4096 RES 3 155.222 rounds 20 drafts/round 2.85 accepted/round 2.25 vram_mib 6711
+  f16 L=16384 RES 3 142.709 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 7527
+  f16 L=32000 RES 3 122.696 rounds 21 drafts/round 2.81 accepted/round 2.05 vram_mib 8547
+round 0 f16          L=4096/D0 69.308  L=4096/D0/MiB 6149.000  L=4096/D3 155.222  L=4096/D3/MiB 6711.000  L=16384/D0 62.396  L=16384/D0/MiB 6917.000  L=16384/D3 142.709  L=16384/D3/MiB 7527.000  L=32000/D0 55.416  L=32000/D0/MiB 7877.000  L=32000/D3 122.696  L=32000/D3/MiB 8547.000
+  f16 L=4096 RES 3 155.153 rounds 20 drafts/round 2.85 accepted/round 2.25 vram_mib 6711
+  f16 L=16384 RES 3 142.745 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 7527
+  f16 L=32000 RES 3 122.681 rounds 21 drafts/round 2.81 accepted/round 2.05 vram_mib 8547
+round 1 f16          L=4096/D0 69.359  L=4096/D0/MiB 6149.000  L=4096/D3 155.153  L=4096/D3/MiB 6711.000  L=16384/D0 62.369  L=16384/D0/MiB 6917.000  L=16384/D3 142.745  L=16384/D3/MiB 7527.000  L=32000/D0 55.488  L=32000/D0/MiB 7877.000  L=32000/D3 122.681  L=32000/D3/MiB 8547.000
+  cur L=4096 RES 3 155.230 rounds 20 drafts/round 2.85 accepted/round 2.25 vram_mib 6711
+  cur L=16384 RES 3 149.128 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6983
+  cur L=32000 RES 3 132.295 rounds 21 drafts/round 2.81 accepted/round 2.05 vram_mib 7527
+round 1 cur          L=4096/D0 69.372  L=4096/D0/MiB 6149.000  L=4096/D3 155.230  L=4096/D3/MiB 6711.000  L=16384/D0 66.170  L=16384/D0/MiB 6405.000  L=16384/D3 149.128  L=16384/D3/MiB 6983.000  L=32000/D0 61.922  L=32000/D0/MiB 6917.000  L=32000/D3 132.295  L=32000/D3/MiB 7527.000
+  base L=4096 RES 3 146.672 rounds 21 drafts/round 2.90 accepted/round 2.10 vram_mib 6701
+  base L=16384 RES 3 141.197 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7517
+  base L=32000 RES 3 122.662 rounds 21 drafts/round 2.62 accepted/round 2.05 vram_mib 8549
+round 1 base         L=4096/D0 69.039  L=4096/D0/MiB 6239.000  L=4096/D3 146.672  L=4096/D3/MiB 6701.000  L=16384/D0 62.187  L=16384/D0/MiB 7007.000  L=16384/D3 141.197  L=16384/D3/MiB 7517.000  L=32000/D0 55.250  L=32000/D0/MiB 7967.000  L=32000/D3 122.662  L=32000/D3/MiB 8549.000
+median long-context decode tok/s [NVIDIA A10G]:
+  base         L=16384/D0 62.187  L=16384/D0/MiB 7007.000  L=16384/D3 141.525  L=16384/D3/MiB 7517.000  L=32000/D0 55.306  L=32000/D0/MiB 7967.000  L=32000/D3 122.662  L=32000/D3/MiB 8549.000  L=4096/D0 69.093  L=4096/D0/MiB 6239.000  L=4096/D3 146.811  L=4096/D3/MiB 6701.000
+  cur          L=16384/D0 66.232  L=16384/D0/MiB 6405.000  L=16384/D3 149.148  L=16384/D3/MiB 6983.000  L=32000/D0 61.922  L=32000/D0/MiB 6917.000  L=32000/D3 132.295  L=32000/D3/MiB 7527.000  L=4096/D0 69.372  L=4096/D0/MiB 6149.000  L=4096/D3 155.230  L=4096/D3/MiB 6711.000
+  f16          L=16384/D0 62.396  L=16384/D0/MiB 6917.000  L=16384/D3 142.745  L=16384/D3/MiB 7527.000  L=32000/D0 55.488  L=32000/D0/MiB 7877.000  L=32000/D3 122.696  L=32000/D3/MiB 8547.000  L=4096/D0 69.359  L=4096/D0/MiB 6149.000  L=4096/D3 155.222  L=4096/D3/MiB 6711.000
+######## long exit 0
+######## prefill 
+GPU NVIDIA A10G tokens 2048
+[NVIDIA A10G] ours mtp=0 ctx=4096 peak_vram_mib=6085: {"512": {"tps": 1454.6, "ttft_ms": 352.0, "first": 406}, "2048": {"tps": 1437.4, "ttft_ms": 1424.8, "first": 466}}
+[NVIDIA A10G] base mtp=0 ctx=4096 peak_vram_mib=6163: {"512": {"tps": 1453.4, "ttft_ms": 352.3, "first": 406}, "2048": {"tps": 1436.0, "ttft_ms": 1426.2, "first": 466}}
+[NVIDIA A10G] ours mtp=0 ctx=4096 peak_vram_mib=6085: {"512": {"tps": 1454.4, "ttft_ms": 352.0, "first": 406}, "2048": {"tps": 1436.5, "ttft_ms": 1425.7, "first": 466}}
+[NVIDIA A10G] base mtp=0 ctx=4096 peak_vram_mib=6163: {"512": {"tps": 1453.0, "ttft_ms": 352.4, "first": 406}, "2048": {"tps": 1435.8, "ttft_ms": 1426.4, "first": 466}}
+[NVIDIA A10G] fork mtp=0: {"512": {"tps": 1076.381005238948, "first": 406}, "2048": {"tps": 1127.0147865660717, "first": 466}}
+######## prefill exit 0
+######## vram 
+ours kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+base kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+GPU NVIDIA A10G long prompt 2048
+[NVIDIA A10G] ctx=4096 mtp=0 fork {"decode_tps": 65.02644503595029, "prefill_tps": 1041.2239261869852, "peak_mib": 6355}
+[NVIDIA A10G] ctx=4096 mtp=1 fork {"decode_tps": 110.27388725377219, "prefill_tps": 948.8413294527205, "peak_mib": 7179}
+[NVIDIA A10G] ctx=8192 mtp=0 fork {"decode_tps": 65.07854410836619, "prefill_tps": 1045.390252654694, "peak_mib": 6615}
+[NVIDIA A10G] ctx=8192 mtp=1 fork {"decode_tps": 110.77421901752408, "prefill_tps": 934.320635301535, "peak_mib": 7451}
+[NVIDIA A10G] ctx=32768 mtp=0 fork {"decode_tps": 64.91202959469253, "prefill_tps": 958.1994832834426, "peak_mib": 8175}
+[NVIDIA A10G] ctx=32768 mtp=1 fork {"decode_tps": 110.45705195098911, "prefill_tps": 943.8979852755601, "peak_mib": 9107}
+######## vram exit 0
+######## load 
+[NVIDIA A10G] load rep 0 base mtp=0 4.175 s
+[NVIDIA A10G] load rep 0 base mtp=1 3.450 s
+[NVIDIA A10G] load rep 0 cur mtp=0 3.290 s
+[NVIDIA A10G] load rep 0 cur mtp=1 4.040 s
+[NVIDIA A10G] load rep 1 cur mtp=0 3.188 s
+[NVIDIA A10G] load rep 1 cur mtp=1 3.750 s
+[NVIDIA A10G] load rep 1 base mtp=0 3.271 s
+[NVIDIA A10G] load rep 1 base mtp=1 3.414 s
+[NVIDIA A10G] load rep 2 base mtp=0 3.227 s
+[NVIDIA A10G] load rep 2 base mtp=1 3.494 s
+[NVIDIA A10G] load rep 2 cur mtp=0 3.234 s
+[NVIDIA A10G] load rep 2 cur mtp=1 3.680 s
+[NVIDIA A10G] load rep 3 cur mtp=0 3.269 s
+[NVIDIA A10G] load rep 3 cur mtp=1 3.852 s
+[NVIDIA A10G] load rep 3 base mtp=0 3.402 s
+[NVIDIA A10G] load rep 3 base mtp=1 3.474 s
+[NVIDIA A10G] load median base mtp=0 3.402 s (runs 4.17, 3.27, 3.23, 3.40)
+[NVIDIA A10G] load median base mtp=1 3.474 s (runs 3.45, 3.41, 3.49, 3.47)
+[NVIDIA A10G] load median cur mtp=0 3.269 s (runs 3.29, 3.19, 3.23, 3.27)
+[NVIDIA A10G] load median cur mtp=1 3.852 s (runs 4.04, 3.75, 3.68, 3.85)
+######## load exit 0
+
+# ================= A10 (Modal): validate_long of this branch and of main on one machine, then perplexity (quality.py lm) =================
+######## validate_long 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 32/32, mean |dlogprob| 0.0426 max 0.209
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0507 max 0.399
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 32/32, mean |dlogprob| 0.0268 max 0.152
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0519 median 0.0400 max 0.227
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0425 median 0.0309 max 0.216
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0425 median 0.0309 max 0.216
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0440 median 0.0318 max 0.281
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0504 median 0.0352 max 0.339
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0504 median 0.0352 max 0.339
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0297 median 0.0237 max 0.119
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0243 median 0.0204 max 0.123
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0243 median 0.0204 max 0.123
+######## validate_long exit 0
+######## validate_long_base 
+fork ub=512 vs fork ub=64, prompt 300@0: same tokens for 32/32, mean |dlogprob| 0.0426 max 0.209
+fork ub=512 vs fork ub=64, prompt 1000@0: same tokens for 32/32, mean |dlogprob| 0.0507 max 0.399
+fork ub=512 vs fork ub=64, prompt 1000@2000: same tokens for 32/32, mean |dlogprob| 0.0268 max 0.152
+ours vs fork, prompt 300@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0519 median 0.0400 max 0.227
+ours vs fork, prompt 300@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0425 median 0.0309 max 0.216
+ours vs fork, prompt 300@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0425 median 0.0309 max 0.216
+ours vs fork, prompt 1000@0, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0440 median 0.0318 max 0.281
+ours vs fork, prompt 1000@0, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0504 median 0.0352 max 0.339
+ours vs fork, prompt 1000@0, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0504 median 0.0352 max 0.339
+ours vs fork, prompt 1000@2000, wide 128-token steps: argmax agreement 32/32, mean |dlogprob| 0.0297 median 0.0237 max 0.119
+ours vs fork, prompt 1000@2000, 4-token steps: argmax agreement 32/32, mean |dlogprob| 0.0243 median 0.0204 max 0.123
+ours vs fork, prompt 1000@2000, 1-token steps: argmax agreement 32/32, mean |dlogprob| 0.0243 median 0.0204 max 0.123
+######## validate_long_base exit 0
+######## lm 
+[NVIDIA A10] fork ub=512: ['0.05.085.082 I perplexity: 0.72 seconds per pass - ETA 0.27.857.112 I Final estimate: PPL = 9.7161 +/- 0.28241']
+[NVIDIA A10] fork ub=64: ['0.03.733.047 I perplexity: 0.88 seconds per pass - ETA 0.33.612.950 I Final estimate: PPL = 9.7170 +/- 0.28248']
+[NVIDIA A10] chunk 10: ppl so far {'fork': 13.0107, 'fork64': 13.026, 'ours': 13.0223}
+[NVIDIA A10] chunk 20: ppl so far {'fork': 12.1569, 'fork64': 12.1632, 'ours': 12.1562}
+[NVIDIA A10] chunk 30: ppl so far {'fork': 9.2931, 'fork64': 9.2955, 'ours': 9.2899}
+[NVIDIA A10] chunk 40: ppl so far {'fork': 9.7121, 'fork64': 9.713, 'ours': 9.7099}
+OUTLIER {"gpu": "NVIDIA A10", "chunk": 18, "pos": 434, "next_tok": 15, "kl_ours": 0.6531, "kl_fork64": 0.7659, "kl_ours_1tok": 0.1111, "kl_ours_all_wide": 0.658, "neighbour_kl_ours": [1e-05, 0.0, 0.0, 0.65312, 5e-05, 0.00255, 7e-05], "fork": [[15, -0.209], [16, -2.406], [248046, -2.645]], "fork64": [[15, -1.132], [248046, -1.543], [10657, -2.065]], "ours_1tok": [[15, -0.057], [16, -3.621], [248046, -4.024]], "ours_wide": [[15, -0.987], [248046, -1.616], [10657, -2.143]], "last_ids": [9254, 13364, 14223, 318, 220, 17]}
+OUTLIER {"gpu": "NVIDIA A10", "chunk": 14, "pos": 472, "next_tok": 18, "kl_ours": 0.1273, "kl_fork64": 0.35, "kl_ours_1tok": 0.4234, "kl_ours_all_wide": 0.2409, "neighbour_kl_ours": [0.00032, 0.00684, 0.00114, 0.12732, 3e-05, 0.00074, 0.00024], "fork": [[18, -0.667], [19, -0.787], [20, -4.303]], "fork64": [[18, -0.149], [19, -2.064], [20, -5.236]], "ours_1tok": [[18, -0.123], [19, -2.242], [20, -5.448]], "ours_wide": [[18, -0.201], [19, -1.778], [20, -5.102]], "last_ids": [23, 5869, 220, 17, 15, 16]}
+OUTLIER {"gpu": "NVIDIA A10", "chunk": 22, "pos": 492, "next_tok": 66158, "kl_ours": 0.1007, "kl_fork64": 0.0804, "kl_ours_1tok": 0.5939, "kl_ours_all_wide": 0.03, "neighbour_kl_ours": [1e-05, 0.00039, 0.0, 0.10066, 5e-05, 8e-05, 6e-05], "fork": [[66158, -0.354], [248046, -3.983], [34897, -4.293]], "fork64": [[66158, -0.168], [248046, -4.315], [34897, -5.127]], "ours_1tok": [[66158, -0.039], [2859, -5.286], [248046, -5.699]], "ours_wide": [[66158, -0.52], [248046, -3.813], [34897, -3.95]], "last_ids": [220, 18, 22, 21, 9324, 321]}
+OUTLIER {"gpu": "NVIDIA A10", "chunk": 39, "pos": 375, "next_tok": 24, "kl_ours": 0.0415, "kl_fork64": 0.0167, "kl_ours_1tok": 0.0033, "kl_ours_all_wide": 0.047, "neighbour_kl_ours": [8e-05, 0.0, 1e-05, 0.04147, 0.0, 0.00014, 5e-05], "fork": [[24, -0.387], [554, -1.458], [248046, -3.47]], "fork64": [[24, -0.524], [554, -1.193], [248046, -3.259]], "ours_1tok": [[24, -0.444], [554, -1.333], [248046, -3.379]], "ours_wide": [[24, -0.634], [554, -1.038], [248046, -3.175]], "last_ids": [24, 19, 21, 310, 220, 16]}
+OUTLIER {"gpu": "NVIDIA A10", "chunk": 14, "pos": 459, "next_tok": 15, "kl_ours": 0.02, "kl_fork64": 0.4355, "kl_ours_1tok": 0.0551, "kl_ours_all_wide": 0.0015, "neighbour_kl_ours": [0.00013, 0.0, 0.0, 0.01998, 0.0, 5e-05, 3e-05], "fork": [[15, -0.347], [3648, -1.573], [248046, -3.057]], "fork64": [[15, -0.037], [3648, -4.055], [248046, -4.946]], "ours_1tok": [[15, -0.185], [3648, -2.245], [248046, -3.511]], "ours_wide": [[15, -0.35], [3648, -1.606], [248046, -3.002]], "last_ids": [220, 16, 22, 6492, 220, 17]}
+LM {"gpu": "NVIDIA A10", "tokens": 10200, "ppl_exact": {"fork": 9.7161, "fork64": 9.717, "ours": 9.713838674098294}, "ppl_clamped": {"fork": 9.7120932689573, "fork64": 9.713021288679855, "ours": 9.709886914735433}, "ours_vs_fork": {"nll_diff": -0.00022720177968343105, "nll_diff_se": 0.0003930249987042336, "kl_mean": 0.000318315200973856, "kl_median": 9.314430890501412e-05, "kl_p99": 0.001982198477500124, "kl_max": 0.6531151068399942, "top1_agree": 0.993921568627451, "kl_mean_without_max": 0.0002543092404248786}, "fork64_vs_fork": {"nll_diff": 9.55484427657782e-05, "nll_diff_se": 0.00032592680630012615, "kl_mean": 0.0003829071603062757, "kl_median": 9.003539579120579e-05, "kl_p99": 0.001978854830752588, "kl_max": 0.7658829490301924, "top1_agree": 0.9931372549019608, "kl_mean_without_max": 0.00030785077812470044}}
+######## lm exit 0
+
+# ================= L4 (Modal): KV growth vs whole KV buffers at ctx 8192 (vram.py abkv, ABBA 6 reps): ours = grown, kvfull = TR_KV_FULL=1, lead = TR_KV_LEAD=1000000 =================
+######## abkv 
+ours kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+base kernel stack/local bytes (count value): STACK:40 | STACK:128 | STACK:256 | 
+GPU NVIDIA L4 long prompt 2048
+[NVIDIA L4] ab rep0 ours {"prefill_tps": 1350.77963568614, "decode_tps": 40.157165046178996, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] ab rep0 kvfull {"prefill_tps": 1343.2659550795308, "decode_tps": 40.035890902690795, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep0 lead {"prefill_tps": 1321.744961597554, "decode_tps": 39.955412381981134, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep1 lead {"prefill_tps": 1294.7285144648201, "decode_tps": 39.81567588947796, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep1 kvfull {"prefill_tps": 1302.019736283671, "decode_tps": 39.87764324687447, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep1 ours {"prefill_tps": 1310.1886155181812, "decode_tps": 39.9181004905766, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] ab rep2 ours {"prefill_tps": 1300.444787598961, "decode_tps": 39.83149667434067, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] ab rep2 kvfull {"prefill_tps": 1299.3396750869763, "decode_tps": 39.86412066871811, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep2 lead {"prefill_tps": 1307.001578912533, "decode_tps": 39.896793309026236, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep3 lead {"prefill_tps": 1300.9824827963066, "decode_tps": 39.873633218964116, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep3 kvfull {"prefill_tps": 1303.9614303791627, "decode_tps": 39.86075413713009, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep3 ours {"prefill_tps": 1304.736044420297, "decode_tps": 39.89352025520432, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] ab rep4 ours {"prefill_tps": 1301.6030586541049, "decode_tps": 39.871200322920494, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] ab rep4 kvfull {"prefill_tps": 1309.7083813741278, "decode_tps": 39.91243138545553, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep4 lead {"prefill_tps": 1312.795481259358, "decode_tps": 39.859126072990605, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep5 lead {"prefill_tps": 1291.2655057515117, "decode_tps": 39.83775163183253, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep5 kvfull {"prefill_tps": 1304.0344753513596, "decode_tps": 39.87194137244167, "tok_per_round": 1.0, "peak_mib": 6303, "fit": []}
+[NVIDIA L4] ab rep5 ours {"prefill_tps": 1305.1795193134612, "decode_tps": 39.84531633726493, "tok_per_round": 1.0, "peak_mib": 6047, "fit": []}
+[NVIDIA L4] AB {"ours": {"decode_tps": 39.89, "prefill_tps": 1305.18, "peak_mib": 6047}, "kvfull": {"decode_tps": 39.88, "prefill_tps": 1304.03, "peak_mib": 6303}, "lead": {"decode_tps": 39.87, "prefill_tps": 1307.0, "peak_mib": 6303}}
+######## abkv exit 0
+
+# ================= T4 (Modal): counterfactual credit A/B (c88b617): cur / cf0 = TR_SPEC_CF=0 / np = TR_NOPREWARM=1 (graphs captured on first use, as main) =================
+######## long 
+===== Tesla T4
+  cur L=4096 RES 3 71.639 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6541
+  cur L=16384 RES 3 64.857 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6813
+  cur L=32000 RES 3 56.755 rounds 21 drafts/round 2.71 accepted/round 2.05 vram_mib 7357
+round 0 cur          L=4096/D0 36.262  L=4096/D0/MiB 6057.000  L=4096/D3 71.639  L=4096/D3/MiB 6541.000  L=16384/D0 33.118  L=16384/D0/MiB 6313.000  L=16384/D3 64.857  L=16384/D3/MiB 6813.000  L=32000/D0 29.984  L=32000/D0/MiB 6825.000  L=32000/D3 56.755  L=32000/D3/MiB 7357.000
+  cf0 L=4096 RES 3 69.680 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6541
+  cf0 L=16384 RES 3 64.386 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6813
+  cf0 L=32000 RES 3 55.964 rounds 21 drafts/round 2.86 accepted/round 2.05 vram_mib 7357
+round 0 cf0          L=4096/D0 35.750  L=4096/D0/MiB 6057.000  L=4096/D3 69.680  L=4096/D3/MiB 6541.000  L=16384/D0 32.900  L=16384/D0/MiB 6313.000  L=16384/D3 64.386  L=16384/D3/MiB 6813.000  L=32000/D0 29.856  L=32000/D0/MiB 6825.000  L=32000/D3 55.964  L=32000/D3/MiB 7357.000
+  np L=4096 RES 3 68.428 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6449
+  np L=16384 RES 3 61.958 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6721
+  np L=32000 RES 3 56.881 rounds 21 drafts/round 2.52 accepted/round 2.05 vram_mib 7277
+round 0 np           L=4096/D0 35.580  L=4096/D0/MiB 6057.000  L=4096/D3 68.428  L=4096/D3/MiB 6449.000  L=16384/D0 32.696  L=16384/D0/MiB 6313.000  L=16384/D3 61.958  L=16384/D3/MiB 6721.000  L=32000/D0 29.742  L=32000/D0/MiB 6825.000  L=32000/D3 56.881  L=32000/D3/MiB 7277.000
+  np L=4096 RES 3 67.007 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6449
+  np L=16384 RES 3 63.715 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6721
+  np L=32000 RES 3 56.508 rounds 21 drafts/round 2.52 accepted/round 2.05 vram_mib 7277
+round 1 np           L=4096/D0 35.222  L=4096/D0/MiB 6057.000  L=4096/D3 67.007  L=4096/D3/MiB 6449.000  L=16384/D0 32.810  L=16384/D0/MiB 6313.000  L=16384/D3 63.715  L=16384/D3/MiB 6721.000  L=32000/D0 29.836  L=32000/D0/MiB 6825.000  L=32000/D3 56.508  L=32000/D3/MiB 7277.000
+  cf0 L=4096 RES 3 69.545 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6541
+  cf0 L=16384 RES 3 63.785 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6813
+  cf0 L=32000 RES 3 55.877 rounds 21 drafts/round 2.86 accepted/round 2.05 vram_mib 7357
+round 1 cf0          L=4096/D0 35.735  L=4096/D0/MiB 6057.000  L=4096/D3 69.545  L=4096/D3/MiB 6541.000  L=16384/D0 32.918  L=16384/D0/MiB 6313.000  L=16384/D3 63.785  L=16384/D3/MiB 6813.000  L=32000/D0 29.952  L=32000/D0/MiB 6825.000  L=32000/D3 55.877  L=32000/D3/MiB 7357.000
+  cur L=4096 RES 3 69.383 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6541
+  cur L=16384 RES 3 64.662 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6813
+  cur L=32000 RES 3 56.381 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7357
+round 1 cur          L=4096/D0 35.815  L=4096/D0/MiB 6057.000  L=4096/D3 69.383  L=4096/D3/MiB 6541.000  L=16384/D0 32.921  L=16384/D0/MiB 6313.000  L=16384/D3 64.662  L=16384/D3/MiB 6813.000  L=32000/D0 29.953  L=32000/D0/MiB 6825.000  L=32000/D3 56.381  L=32000/D3/MiB 7357.000
+median long-context decode tok/s [Tesla T4]:
+  cur          L=16384/D0 33.118  L=16384/D0/MiB 6313.000  L=16384/D3 64.857  L=16384/D3/MiB 6813.000  L=32000/D0 29.984  L=32000/D0/MiB 6825.000  L=32000/D3 56.755  L=32000/D3/MiB 7357.000  L=4096/D0 36.262  L=4096/D0/MiB 6057.000  L=4096/D3 71.639  L=4096/D3/MiB 6541.000
+  cf0          L=16384/D0 32.918  L=16384/D0/MiB 6313.000  L=16384/D3 64.386  L=16384/D3/MiB 6813.000  L=32000/D0 29.952  L=32000/D0/MiB 6825.000  L=32000/D3 55.964  L=32000/D3/MiB 7357.000  L=4096/D0 35.750  L=4096/D0/MiB 6057.000  L=4096/D3 69.680  L=4096/D3/MiB 6541.000
+  np           L=16384/D0 32.810  L=16384/D0/MiB 6313.000  L=16384/D3 63.715  L=16384/D3/MiB 6721.000  L=32000/D0 29.836  L=32000/D0/MiB 6825.000  L=32000/D3 56.881  L=32000/D3/MiB 7277.000  L=4096/D0 35.580  L=4096/D0/MiB 6057.000  L=4096/D3 68.428  L=4096/D3/MiB 6449.000
+######## long exit 0
+######## spec 
+===== Tesla T4 variant cur
+[orig] D=0: decode-only 37.48 tok/s (runs 37.48, 37.40); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 63.83 tok/s (runs 63.83, 62.93); tokens 600; rounds 216, drafts/round 2.81, accept rate 0.635, tokens/round 2.782; P(>=k accepted) 0.806 0.574 0.403; all outputs identical to plain greedy
+[orig] D=5: decode-only 64.23 tok/s (runs 63.73, 64.23); tokens 600; rounds 217, drafts/round 2.74, accept rate 0.646, tokens/round 2.770; P(>=k accepted) 0.816 0.567 0.387 0.000 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.41 tok/s (runs 37.41, 37.34); tokens 1966; ids below 8K/16K/32K/64K: 0.762/0.842/0.906/0.966; all outputs identical to plain greedy
+[broad] D=3: decode-only 62.68 tok/s (runs 61.51, 62.68); tokens 1966; rounds 806, drafts/round 2.14, accept rate 0.671, tokens/round 2.438; P(>=k accepted) 0.788 0.392 0.258; all outputs identical to plain greedy
+[broad] D=5: decode-only 62.61 tok/s (runs 61.34, 62.61); tokens 1966; rounds 810, drafts/round 2.12, accept rate 0.673, tokens/round 2.426; P(>=k accepted) 0.793 0.386 0.247 0.000 0.000; all outputs identical to plain greedy
+===== Tesla T4 variant cf0
+[orig] D=0: decode-only 37.43 tok/s (runs 37.38, 37.43); tokens 600; ids below 8K/16K/32K/64K: 0.832/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 64.30 tok/s (runs 64.27, 64.30); tokens 600; rounds 212, drafts/round 2.84, accept rate 0.645, tokens/round 2.835; P(>=k accepted) 0.811 0.604 0.420; all outputs identical to plain greedy
+[orig] D=5: decode-only 62.60 tok/s (runs 62.60, 62.46); tokens 600; rounds 223, drafts/round 2.67, accept rate 0.635, tokens/round 2.695; P(>=k accepted) 0.821 0.525 0.350 0.000 0.000; all outputs identical to plain greedy
+[broad] D=0: decode-only 37.38 tok/s (runs 37.35, 37.38); tokens 1966; ids below 8K/16K/32K/64K: 0.762/0.842/0.906/0.966; all outputs identical to plain greedy
+[broad] D=3: decode-only 62.49 tok/s (runs 61.78, 62.49); tokens 1966; rounds 777, drafts/round 2.31, accept rate 0.661, tokens/round 2.529; P(>=k accepted) 0.798 0.448 0.283; all outputs identical to plain greedy
+[broad] D=5: decode-only 62.69 tok/s (runs 62.03, 62.69); tokens 1966; rounds 740, drafts/round 2.59, accept rate 0.638, tokens/round 2.655; P(>=k accepted) 0.807 0.528 0.320 0.000 0.000; all outputs identical to plain greedy
+######## spec exit 0
+
+# ================= L4 (Modal): counterfactual credit A/B (c88b617): cur / cf0 = TR_SPEC_CF=0 / np = TR_NOPREWARM=1 (graphs captured on first use, as main) =================
+######## long 
+===== NVIDIA L4
+  cur L=4096 RES 3 87.695 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6673
+  cur L=16384 RES 3 83.638 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6945
+  cur L=32000 RES 3 75.155 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7489
+round 0 cur          L=4096/D0 38.149  L=4096/D0/MiB 6111.000  L=4096/D3 87.695  L=4096/D3/MiB 6673.000  L=16384/D0 36.346  L=16384/D0/MiB 6367.000  L=16384/D3 83.638  L=16384/D3/MiB 6945.000  L=32000/D0 33.985  L=32000/D0/MiB 6879.000  L=32000/D3 75.155  L=32000/D3/MiB 7489.000
+  cf0 L=4096 RES 3 86.965 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6673
+  cf0 L=16384 RES 3 83.292 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6945
+  cf0 L=32000 RES 3 74.404 rounds 21 drafts/round 2.86 accepted/round 2.05 vram_mib 7489
+round 0 cf0          L=4096/D0 38.092  L=4096/D0/MiB 6111.000  L=4096/D3 86.965  L=4096/D3/MiB 6673.000  L=16384/D0 36.302  L=16384/D0/MiB 6367.000  L=16384/D3 83.292  L=16384/D3/MiB 6945.000  L=32000/D0 33.998  L=32000/D0/MiB 6879.000  L=32000/D3 74.404  L=32000/D3/MiB 7489.000
+  np L=4096 RES 3 85.548 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6517
+  np L=16384 RES 3 82.973 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6775
+  np L=32000 RES 3 75.371 rounds 21 drafts/round 2.62 accepted/round 2.05 vram_mib 7331
+round 0 np           L=4096/D0 37.910  L=4096/D0/MiB 6111.000  L=4096/D3 85.548  L=4096/D3/MiB 6517.000  L=16384/D0 36.081  L=16384/D0/MiB 6367.000  L=16384/D3 82.973  L=16384/D3/MiB 6775.000  L=32000/D0 33.837  L=32000/D0/MiB 6879.000  L=32000/D3 75.371  L=32000/D3/MiB 7331.000
+  np L=4096 RES 3 85.700 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6517
+  np L=16384 RES 3 83.174 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6775
+  np L=32000 RES 3 75.565 rounds 21 drafts/round 2.62 accepted/round 2.05 vram_mib 7331
+round 1 np           L=4096/D0 37.893  L=4096/D0/MiB 6111.000  L=4096/D3 85.700  L=4096/D3/MiB 6517.000  L=16384/D0 35.972  L=16384/D0/MiB 6367.000  L=16384/D3 83.174  L=16384/D3/MiB 6775.000  L=32000/D0 33.833  L=32000/D0/MiB 6879.000  L=32000/D3 75.565  L=32000/D3/MiB 7331.000
+  cf0 L=4096 RES 3 87.120 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6673
+  cf0 L=16384 RES 3 83.476 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6945
+  cf0 L=32000 RES 3 74.485 rounds 21 drafts/round 2.86 accepted/round 2.05 vram_mib 7489
+round 1 cf0          L=4096/D0 37.986  L=4096/D0/MiB 6111.000  L=4096/D3 87.120  L=4096/D3/MiB 6673.000  L=16384/D0 36.296  L=16384/D0/MiB 6367.000  L=16384/D3 83.476  L=16384/D3/MiB 6945.000  L=32000/D0 33.989  L=32000/D0/MiB 6879.000  L=32000/D3 74.485  L=32000/D3/MiB 7489.000
+  cur L=4096 RES 3 87.114 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6673
+  cur L=16384 RES 3 83.851 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6945
+  cur L=32000 RES 3 75.223 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7489
+round 1 cur          L=4096/D0 38.042  L=4096/D0/MiB 6111.000  L=4096/D3 87.114  L=4096/D3/MiB 6673.000  L=16384/D0 36.293  L=16384/D0/MiB 6367.000  L=16384/D3 83.851  L=16384/D3/MiB 6945.000  L=32000/D0 33.999  L=32000/D0/MiB 6879.000  L=32000/D3 75.223  L=32000/D3/MiB 7489.000
+median long-context decode tok/s [NVIDIA L4]:
+  cur          L=16384/D0 36.346  L=16384/D0/MiB 6367.000  L=16384/D3 83.851  L=16384/D3/MiB 6945.000  L=32000/D0 33.999  L=32000/D0/MiB 6879.000  L=32000/D3 75.223  L=32000/D3/MiB 7489.000  L=4096/D0 38.149  L=4096/D0/MiB 6111.000  L=4096/D3 87.695  L=4096/D3/MiB 6673.000
+  cf0          L=16384/D0 36.302  L=16384/D0/MiB 6367.000  L=16384/D3 83.476  L=16384/D3/MiB 6945.000  L=32000/D0 33.998  L=32000/D0/MiB 6879.000  L=32000/D3 74.485  L=32000/D3/MiB 7489.000  L=4096/D0 38.092  L=4096/D0/MiB 6111.000  L=4096/D3 87.120  L=4096/D3/MiB 6673.000
+  np           L=16384/D0 36.081  L=16384/D0/MiB 6367.000  L=16384/D3 83.174  L=16384/D3/MiB 6775.000  L=32000/D0 33.837  L=32000/D0/MiB 6879.000  L=32000/D3 75.565  L=32000/D3/MiB 7331.000  L=4096/D0 37.910  L=4096/D0/MiB 6111.000  L=4096/D3 85.700  L=4096/D3/MiB 6517.000
+######## long exit 0
+######## spec 
+===== NVIDIA L4 variant cur
+[orig] D=0: decode-only 39.55 tok/s (runs 39.55, 39.51); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 82.70 tok/s (runs 81.97, 82.70); tokens 600; rounds 209, drafts/round 2.91, accept rate 0.639, tokens/round 2.861; P(>=k accepted) 0.823 0.612 0.426; leaves: chain failures with a leaf 12, leaf kept 3 (0.250, 0.014/round); all outputs identical to plain greedy
+[orig] D=5: decode-only 84.35 tok/s (runs 84.35, 81.94); tokens 600; rounds 182, drafts/round 4.27, accept rate 0.536, tokens/round 3.291; P(>=k accepted) 0.863 0.577 0.418 0.291 0.143; leaves: chain failures with a leaf 30, leaf kept 15 (0.500, 0.082/round); all outputs identical to plain greedy
+[broad] D=0: decode-only 39.47 tok/s (runs 39.44, 39.47); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.906/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 80.15 tok/s (runs 80.12, 80.15); tokens 1960; rounds 689, drafts/round 2.87, accept rate 0.644, tokens/round 2.849; P(>=k accepted) 0.898 0.573 0.377; leaves: chain failures with a leaf 129, leaf kept 67 (0.519, 0.097/round); all outputs identical to plain greedy
+[broad] D=5: decode-only 81.73 tok/s (runs 81.73, 81.12); tokens 1960; rounds 642, drafts/round 3.52, accept rate 0.585, tokens/round 3.062; P(>=k accepted) 0.886 0.547 0.333 0.182 0.114; leaves: chain failures with a leaf 116, leaf kept 64 (0.552, 0.100/round); all outputs identical to plain greedy
+===== NVIDIA L4 variant cf0
+[orig] D=0: decode-only 39.50 tok/s (runs 39.50, 39.49); tokens 600; ids below 8K/16K/32K/64K: 0.833/0.890/0.940/0.988; all outputs identical to plain greedy
+[orig] D=3: decode-only 83.11 tok/s (runs 83.11, 82.69); tokens 600; rounds 205, drafts/round 2.92, accept rate 0.656, tokens/round 2.917; P(>=k accepted) 0.859 0.610 0.449; leaves: chain failures with a leaf 24, leaf kept 12 (0.500, 0.059/round); all outputs identical to plain greedy
+[orig] D=5: decode-only 83.57 tok/s (runs 83.57, 82.19); tokens 600; rounds 188, drafts/round 3.95, accept rate 0.556, tokens/round 3.197; P(>=k accepted) 0.856 0.580 0.426 0.271 0.064; leaves: chain failures with a leaf 28, leaf kept 13 (0.464, 0.069/round); all outputs identical to plain greedy
+[broad] D=0: decode-only 39.46 tok/s (runs 39.44, 39.46); tokens 1960; ids below 8K/16K/32K/64K: 0.760/0.839/0.906/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 80.58 tok/s (runs 80.40, 80.58); tokens 1960; rounds 691, drafts/round 2.82, accept rate 0.650, tokens/round 2.836; P(>=k accepted) 0.900 0.569 0.368; leaves: chain failures with a leaf 120, leaf kept 67 (0.558, 0.097/round); all outputs identical to plain greedy
+[broad] D=5: decode-only 81.63 tok/s (runs 81.03, 81.63); tokens 1960; rounds 646, drafts/round 3.57, accept rate 0.570, tokens/round 3.031; P(>=k accepted) 0.876 0.545 0.303 0.178 0.128; leaves: chain failures with a leaf 121, leaf kept 63 (0.521, 0.098/round); all outputs identical to plain greedy
+######## spec exit 0
+
+# ================= A10 (Modal): counterfactual credit A/B (c88b617): cur / cf0 = TR_SPEC_CF=0 / np = TR_NOPREWARM=1 (graphs captured on first use, as main) =================
+######## long 
+===== NVIDIA A10
+  cur L=4096 RES 3 142.610 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6700
+  cur L=16384 RES 3 134.476 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6972
+  cur L=32000 RES 3 118.574 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7516
+round 0 cur          L=4096/D0 67.226  L=4096/D0/MiB 6138.000  L=4096/D3 142.610  L=4096/D3/MiB 6700.000  L=16384/D0 64.067  L=16384/D0/MiB 6394.000  L=16384/D3 134.476  L=16384/D3/MiB 6972.000  L=32000/D0 59.734  L=32000/D0/MiB 6906.000  L=32000/D3 118.574  L=32000/D3/MiB 7516.000
+  cf0 L=4096 RES 3 140.455 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6700
+  cf0 L=16384 RES 3 132.980 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6972
+  cf0 L=32000 RES 3 116.426 rounds 21 drafts/round 2.86 accepted/round 2.05 vram_mib 7516
+round 0 cf0          L=4096/D0 66.792  L=4096/D0/MiB 6138.000  L=4096/D3 140.455  L=4096/D3/MiB 6700.000  L=16384/D0 63.805  L=16384/D0/MiB 6394.000  L=16384/D3 132.980  L=16384/D3/MiB 6972.000  L=32000/D0 59.615  L=32000/D0/MiB 6906.000  L=32000/D3 116.426  L=32000/D3/MiB 7516.000
+  np L=4096 RES 3 137.315 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6542
+  np L=16384 RES 3 131.416 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6802
+  np L=32000 RES 3 119.641 rounds 21 drafts/round 2.52 accepted/round 2.05 vram_mib 7358
+round 0 np           L=4096/D0 66.369  L=4096/D0/MiB 6138.000  L=4096/D3 137.315  L=4096/D3/MiB 6542.000  L=16384/D0 63.470  L=16384/D0/MiB 6394.000  L=16384/D3 131.416  L=16384/D3/MiB 6802.000  L=32000/D0 59.333  L=32000/D0/MiB 6906.000  L=32000/D3 119.641  L=32000/D3/MiB 7358.000
+  np L=4096 RES 3 137.628 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6544
+  np L=16384 RES 3 131.373 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6802
+  np L=32000 RES 3 119.643 rounds 21 drafts/round 2.52 accepted/round 2.05 vram_mib 7358
+round 1 np           L=4096/D0 66.272  L=4096/D0/MiB 6138.000  L=4096/D3 137.628  L=4096/D3/MiB 6544.000  L=16384/D0 63.428  L=16384/D0/MiB 6394.000  L=16384/D3 131.373  L=16384/D3/MiB 6802.000  L=32000/D0 59.285  L=32000/D0/MiB 6906.000  L=32000/D3 119.643  L=32000/D3/MiB 7358.000
+  cf0 L=4096 RES 3 140.387 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6700
+  cf0 L=16384 RES 3 132.194 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6972
+  cf0 L=32000 RES 3 116.155 rounds 21 drafts/round 2.86 accepted/round 2.05 vram_mib 7516
+round 1 cf0          L=4096/D0 66.582  L=4096/D0/MiB 6138.000  L=4096/D3 140.387  L=4096/D3/MiB 6700.000  L=16384/D0 63.690  L=16384/D0/MiB 6394.000  L=16384/D3 132.194  L=16384/D3/MiB 6972.000  L=32000/D0 59.514  L=32000/D0/MiB 6906.000  L=32000/D3 116.155  L=32000/D3/MiB 7516.000
+  cur L=4096 RES 3 140.345 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6700
+  cur L=16384 RES 3 132.364 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6972
+  cur L=32000 RES 3 117.319 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7516
+round 1 cur          L=4096/D0 66.579  L=4096/D0/MiB 6138.000  L=4096/D3 140.345  L=4096/D3/MiB 6700.000  L=16384/D0 63.667  L=16384/D0/MiB 6394.000  L=16384/D3 132.364  L=16384/D3/MiB 6972.000  L=32000/D0 59.496  L=32000/D0/MiB 6906.000  L=32000/D3 117.319  L=32000/D3/MiB 7516.000
+median long-context decode tok/s [NVIDIA A10]:
+  cur          L=16384/D0 64.067  L=16384/D0/MiB 6394.000  L=16384/D3 134.476  L=16384/D3/MiB 6972.000  L=32000/D0 59.734  L=32000/D0/MiB 6906.000  L=32000/D3 118.574  L=32000/D3/MiB 7516.000  L=4096/D0 67.226  L=4096/D0/MiB 6138.000  L=4096/D3 142.610  L=4096/D3/MiB 6700.000
+  cf0          L=16384/D0 63.805  L=16384/D0/MiB 6394.000  L=16384/D3 132.980  L=16384/D3/MiB 6972.000  L=32000/D0 59.615  L=32000/D0/MiB 6906.000  L=32000/D3 116.426  L=32000/D3/MiB 7516.000  L=4096/D0 66.792  L=4096/D0/MiB 6138.000  L=4096/D3 140.455  L=4096/D3/MiB 6700.000
+  np           L=16384/D0 63.470  L=16384/D0/MiB 6394.000  L=16384/D3 131.416  L=16384/D3/MiB 6802.000  L=32000/D0 59.333  L=32000/D0/MiB 6906.000  L=32000/D3 119.643  L=32000/D3/MiB 7358.000  L=4096/D0 66.369  L=4096/D0/MiB 6138.000  L=4096/D3 137.628  L=4096/D3/MiB 6544.000
+######## long exit 0
+######## spec 
+===== NVIDIA A10 variant cur
+[orig] D=0: decode-only 69.52 tok/s (runs 69.52, 69.37); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+[orig] D=3: decode-only 130.29 tok/s (runs 129.40, 130.29); tokens 600; rounds 205, drafts/round 2.97, accept rate 0.648, tokens/round 2.922; P(>=k accepted) 0.859 0.610 0.454; leaves: chain failures with a leaf 24, leaf kept 10 (0.417, 0.049/round); all outputs identical to plain greedy
+[orig] D=5: decode-only 129.50 tok/s (runs 129.50, 129.22); tokens 600; rounds 197, drafts/round 3.53, accept rate 0.581, tokens/round 3.051; P(>=k accepted) 0.838 0.604 0.426 0.152 0.030; leaves: chain failures with a leaf 19, leaf kept 7 (0.368, 0.036/round); all outputs identical to plain greedy
+[broad] D=0: decode-only 69.43 tok/s (runs 69.43, 69.33); tokens 1964; ids below 8K/16K/32K/64K: 0.759/0.841/0.909/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 124.38 tok/s (runs 124.38, 123.50); tokens 1964; rounds 730, drafts/round 2.65, accept rate 0.641, tokens/round 2.695; P(>=k accepted) 0.853 0.508 0.333; leaves: chain failures with a leaf 78, leaf kept 40 (0.513, 0.055/round); all outputs identical to plain greedy
+[broad] D=5: decode-only 127.70 tok/s (runs 126.29, 127.70); tokens 1964; rounds 694, drafts/round 3.00, accept rate 0.612, tokens/round 2.837; P(>=k accepted) 0.850 0.486 0.285 0.122 0.094; leaves: chain failures with a leaf 89, leaf kept 45 (0.506, 0.065/round); all outputs identical to plain greedy
+===== NVIDIA A10 variant cf0
+[orig] D=0: decode-only 69.42 tok/s (runs 69.42, 69.32); tokens 600; ids below 8K/16K/32K/64K: 0.822/0.888/0.940/0.985; all outputs identical to plain greedy
+[orig] D=3: decode-only 130.14 tok/s (runs 130.01, 130.14); tokens 600; rounds 210, drafts/round 2.83, accept rate 0.654, tokens/round 2.852; P(>=k accepted) 0.848 0.610 0.395; leaves: chain failures with a leaf 22, leaf kept 10 (0.455, 0.048/round); all outputs identical to plain greedy
+[orig] D=5: decode-only 128.79 tok/s (runs 128.79, 126.46); tokens 600; rounds 198, drafts/round 3.44, accept rate 0.590, tokens/round 3.030; P(>=k accepted) 0.854 0.586 0.359 0.136 0.096; leaves: chain failures with a leaf 20, leaf kept 11 (0.550, 0.056/round); all outputs identical to plain greedy
+[broad] D=0: decode-only 69.37 tok/s (runs 69.37, 69.30); tokens 1964; ids below 8K/16K/32K/64K: 0.759/0.841/0.909/0.969; all outputs identical to plain greedy
+[broad] D=3: decode-only 125.53 tok/s (runs 125.53, 124.33); tokens 1964; rounds 707, drafts/round 2.79, accept rate 0.637, tokens/round 2.775; P(>=k accepted) 0.864 0.562 0.349; leaves: chain failures with a leaf 90, leaf kept 43 (0.478, 0.061/round); all outputs identical to plain greedy
+[broad] D=5: decode-only 126.77 tok/s (runs 126.77, 125.79); tokens 1964; rounds 670, drafts/round 3.19, accept rate 0.608, tokens/round 2.940; P(>=k accepted) 0.873 0.534 0.296 0.148 0.090; leaves: chain failures with a leaf 115, leaf kept 62 (0.539, 0.093/round); all outputs identical to plain greedy
+######## spec exit 0
