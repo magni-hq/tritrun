@@ -3,7 +3,7 @@
 project:
   name: tritrun
   emoji: "🌳"
-  tagline: A Ternary Bonsai engine, 1.34× faster than PrismML's.
+  tagline: A Ternary Bonsai engine, 1.34× faster than the vendor's.
   repo: amw720386/tritrun
 hero:
   title: tritrun
@@ -32,16 +32,16 @@ numbers:
   preL4_2k:      {file: results/release.json, path: prefill.gpu=L4.gain_2048_pct, unit: "%", fmt: "{:+.0f}"}
 
 intro: |
-  tritrun is a standalone CUDA inference engine for PrismML's
+  tritrun is a standalone CUDA inference engine for the vendor's
   [Ternary-Bonsai-2.5-27B](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) in its PTQ1_0 GGUF: weights of -1, 0 and +1, about 6 GB in all, so a
   27B model fits on a 16 GB T4. It is aimed at the small and mid-range cards where decode is limited by memory bandwidth, and it
-  is compared with PrismML's own llama.cpp fork, the only other engine that runs this file on NVIDIA, at the fork's best settings.
+  is compared with the vendor's own llama.cpp fork, the only other engine that runs this file on NVIDIA, at the fork's best settings.
 
-  [![Launch video: the title over one bonsai, which clones into two that slide apart, PrismML's fork on the left and tritrun on the right, on one RTX 5090; each opens a blossom per token at its measured rate in real time, and after 5 seconds the fork has 1,207 and tritrun 1,618, 1.34× faster. Then a block of 128 ternary weights, +1 standing, 0 flat and -1 sunk, is read once and four tokens light together; the camera pulls back to the 64 layers a step reads; it ends on the two crowns, tritrun's extra blossoms in blue](assets/launch-poster.jpg)](assets/launch.mp4)
+  [![Launch video: the title over one bonsai, which clones into two that slide apart, the vendor's fork on the left and tritrun on the right, on one RTX 5090; each opens a blossom per token at its measured rate in real time, and after 5 seconds the fork has 1,207 and tritrun 1,618, 1.34× faster. Then a block of 128 ternary weights, +1 standing, 0 flat and -1 sunk, is read once and four tokens light together; the camera pulls back to the 64 layers a step reads; it ends on the two crowns, tritrun's extra blossoms in blue](assets/launch-poster.jpg)](assets/launch.mp4)
 
   *Launch video (26 s, with sound). Click to play. The 128-weight block, the 64 layers and the two decode rates are the real ones, and the race runs in real time at each engine's average rate. The bonsai, the trit values and the pace of the explainer shots are illustrative. Made with [`media/edit.py`](media/edit.py) from [`media/film_bonsai.py`](media/film_bonsai.py) and [`media/film.py`](media/film.py).*
 
-  <p align="center"><img src="assets/against.gif" width="720" alt="Two bonsai on one RTX 5090 open a blossom per token: the PrismML llama.cpp fork at 241.4 tokens per second and tritrun at 323.6, reaching 1,207 and 1,618 tokens after 5 seconds"></p>
+  <p align="center"><img src="assets/against.gif" width="720" alt="Two bonsai on one RTX 5090 open a blossom per token: the vendor llama.cpp fork at 241.4 tokens per second and tritrun at 323.6, reaching 1,207 and 1,618 tokens after 5 seconds"></p>
 
   *Decode with 3 MTP drafts on an RTX 5090, in real time at each engine's measured average rate.*
 

@@ -1,4 +1,4 @@
-"""Build the engine on a Modal T4, compare against the PrismML fork on identical tokens (greedy tokens + top-10 logprobs)."""
+"""Build the engine on a Modal T4, compare against the vendor fork on identical tokens (greedy tokens + top-10 logprobs)."""
 import ctypes, json, os, subprocess, sys, time
 import modal
 from modal_common import VOL, GGUF, image, GPU, gpu_arch

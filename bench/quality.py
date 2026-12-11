@@ -1,4 +1,4 @@
-"""Quality against the PrismML fork, always with a control arm: the fork at another physical batch size (its own rounding noise).
+"""Quality against the vendor fork, always with a control arm: the fork at another physical batch size (its own rounding noise).
 
 lm     WikiText-2 test: perplexity, KL divergence and top-1 agreement on identical tokens, from the fork's saved full distributions.
 mmlu   random sample of MMLU test questions, zero-shot, scored on the next-token log-probabilities of A/B/C/D.

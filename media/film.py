@@ -270,7 +270,7 @@ def overlay(t, pts, data):
     if t >= CUT:
         el = max(0.0, min(RACE_LEN, t - RACE0))
         k = _e((t - CUT) / 0.3)
-        for key, name, tps in (("fork", "PrismML's llama.cpp fork", fork), ("ours", "tritrun", ours)):
+        for key, name, tps in (("fork", "The vendor's llama.cpp fork", fork), ("ours", "tritrun", ours)):
             if key in pts:
                 x, y = pts[key]
                 o = key == "ours"
