@@ -2,7 +2,7 @@
 
     modal run media/edit.py --bonsai <dir>/film.mp4 --mid <dir>/film.mp4 --music bed.wav --out <dir>
 
-open  media/film_bonsai.py  0.0 to 12.3  the title over one bonsai; it clones into two that slide apart, PrismML's fork
+open  media/film_bonsai.py  0.0 to 12.3  the title over one bonsai; it clones into two that slide apart, the vendor's fork
                                          on the left and tritrun on the right, and both decode for 5 s, a blossom per token
 mid   media/film.py         0.6 to 10.5  the block read once for four tokens, and the 64 layers
 end   media/film_bonsai.py 12.3 to 17.0  back on the two crowns: tritrun's extra blossoms, the ratio and the repository

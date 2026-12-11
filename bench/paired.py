@@ -1,4 +1,4 @@
-"""Paired benchmark: PrismML fork (llama-server) vs tritrun in the SAME container and GPU, alternating, same prompt tokens.
+"""Paired benchmark: the vendor fork (llama-server) vs tritrun in the SAME container and GPU, alternating, same prompt tokens.
 Reports decode-only tok/s and peak VRAM per configuration (nvidia-smi polled)."""
 import ctypes, json, os, subprocess, sys, time, threading
 import modal

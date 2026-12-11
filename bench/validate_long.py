@@ -1,4 +1,4 @@
-"""Long-prompt agreement with the PrismML fork: prefill real text (wide 128-token steps, and 1-token steps), then teacher-force
+"""Long-prompt agreement with the vendor fork: prefill real text (wide 128-token steps, and 1-token steps), then teacher-force
 the fork's greedy continuation and compare top-10 log-probabilities and argmax.  Shows whether the wide path is any further from
 the fork than the one-token path (and than the fork is from itself at a different batch size)."""
 import ctypes, json, os, subprocess, sys, time

@@ -5,7 +5,7 @@ src/engine.cu.
     modal run <toolkit>/film/render_modal.py --film media/film_bonsai.py --data results/release.json --out <dir> --w 1080 --h 1080
 
  0.0  one bonsai in a shallow pot, the title; blossoms open on it, then fold away
- 4.0  the tree clones into two that slide apart: PrismML's llama.cpp fork on the left, tritrun on the right
+ 4.0  the tree clones into two that slide apart: the vendor's llama.cpp fork on the left, tritrun on the right
  6.0  both on one RTX 5090, a blossom per token at the measured rates, in real time, for 5 s
 11.7  the two crowns after the same 5 s; what ours made beyond the fork's count turns blue, then the repository
 """
@@ -475,7 +475,7 @@ def overlay(t, pts, data):
     else:
         el = max(0.0, min(RACE_LEN, t - RACE0))
         k = _e((t - SPLIT1 + 0.3) / 0.4)
-        for key, name, tps in (("fork", "PrismML's llama.cpp fork", fork), ("ours", "tritrun", ours)):
+        for key, name, tps in (("fork", "The vendor's llama.cpp fork", fork), ("ours", "tritrun", ours)):
             if key in pts:
                 x, y = pts[key]
                 o = key == "ours"

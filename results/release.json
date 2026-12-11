@@ -160,25 +160,25 @@
   },
   {
    "gpu": "T4",
-   "engine": "PrismML llama.cpp fork",
+   "engine": "The vendor's llama.cpp fork",
    "plain": 33.1,
    "mtp": 46.8
   },
   {
    "gpu": "L4",
-   "engine": "PrismML llama.cpp fork",
+   "engine": "The vendor's llama.cpp fork",
    "plain": 36.0,
    "mtp": 63.7
   },
   {
    "gpu": "A10",
-   "engine": "PrismML llama.cpp fork",
+   "engine": "The vendor's llama.cpp fork",
    "plain": 61.6,
    "mtp": 99.5
   },
   {
    "gpu": "RTX 5090",
-   "engine": "PrismML llama.cpp fork",
+   "engine": "The vendor's llama.cpp fork",
    "plain": 161.8,
    "mtp": 241.4
   }
@@ -210,25 +210,25 @@
   },
   {
    "gpu": "T4",
-   "engine": "PrismML llama.cpp fork",
+   "engine": "The vendor's llama.cpp fork",
    "t512": 331,
    "t2048": 341
   },
   {
    "gpu": "L4",
-   "engine": "PrismML llama.cpp fork",
+   "engine": "The vendor's llama.cpp fork",
    "t512": 741,
    "t2048": 788
   },
   {
    "gpu": "A10",
-   "engine": "PrismML llama.cpp fork",
+   "engine": "The vendor's llama.cpp fork",
    "t512": 913,
    "t2048": 951
   },
   {
    "gpu": "RTX 5090",
-   "engine": "PrismML llama.cpp fork",
+   "engine": "The vendor's llama.cpp fork",
    "t512": 2899,
    "t2048": 3174
   }

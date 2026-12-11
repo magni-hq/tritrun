@@ -66,10 +66,10 @@ def main():
            "sources": {c: v for c, v in CARDS.items()}}
     # chart rows, one per engine and card
     out["decode_rows"] = [r for d in decode for r in (
-        {"gpu": d["gpu"], "engine": "PrismML llama.cpp fork", "plain": d["fork_plain"], "mtp": d["fork_mtp"]},
+        {"gpu": d["gpu"], "engine": "The vendor's llama.cpp fork", "plain": d["fork_plain"], "mtp": d["fork_mtp"]},
         {"gpu": d["gpu"], "engine": "tritrun", "plain": d["ours_plain"], "mtp": d["ours_mtp"]})]
     out["prefill_rows"] = [r for p in prefill for r in (
-        {"gpu": p["gpu"], "engine": "PrismML llama.cpp fork", "t512": p["fork_512"], "t2048": p["fork_2048"]},
+        {"gpu": p["gpu"], "engine": "The vendor's llama.cpp fork", "t512": p["fork_512"], "t2048": p["fork_2048"]},
         {"gpu": p["gpu"], "engine": "tritrun", "t512": p["ours_512"], "t2048": p["ours_2048"]})]
     for k in ("decode_rows", "prefill_rows"):   # ours first, so it takes the accent colour
         out[k].sort(key=lambda r: r["engine"] != "tritrun")
