@@ -148,6 +148,8 @@ bash build.sh
 python -m tritrun.cli Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf "Write a haiku about autumn." --drafts 3
 ```
 
+The paired benchmarks (`bench/`) also run the vendor's llama.cpp fork from its release assets. Set `PRISM_RELEASES` to that fork's GitHub `releases/download` URL before you run them.
+
 <a id="caveats"></a>
 
 ## ⚠️ Honest caveats

@@ -7,7 +7,10 @@ REPO = "prism-ml/Ternary-Bonsai-2.5-27B-GGUF"
 REV = "28a7093cc25bc151cc2b284c5570f12ce343fdcf"
 GGUF = "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"
 PRISM_TAG = "prism-b12178-03ec600"
-PRISM_URL = ("https://github.com/PrismML-Eng/llama.cpp/releases/download/"
+PRISM_RELEASES = os.environ.get("PRISM_RELEASES", "")  # the vendor fork's release-download base URL (see README)
+if modal.is_local() and not PRISM_RELEASES:
+    raise SystemExit("set PRISM_RELEASES to the vendor llama.cpp fork's releases/download URL (see README)")
+PRISM_URL = (f"{PRISM_RELEASES}/"
              f"{PRISM_TAG}/llama-{PRISM_TAG}-bin-linux-cuda-12.4-x64.tar.gz")
 
 image = (

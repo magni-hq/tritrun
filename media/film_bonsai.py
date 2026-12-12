@@ -491,5 +491,5 @@ def overlay(t, pts, data):
         a = _e((t - END - 0.5) / 0.45)
         out.append({"text": "TRITRUN, OPEN SOURCE", "x": 0.06, "y": 0.81, "size": 28, "mono": True, "color": MUTED, "a": a})
         out.append({"text": f"{ours / fork:.2f}× faster.", "x": 0.06, "y": 0.88, "size": 64, "a": a})
-        out.append({"text": "github.com/amw720386/tritrun", "x": 0.06, "y": 0.94, "size": 26, "weight": "Regular", "color": MUTED, "a": _e((t - END - 1.0) / 0.45)})
+        out.append({"text": "github.com/magni-hq/tritrun", "x": 0.06, "y": 0.94, "size": 26, "weight": "Regular", "color": MUTED, "a": _e((t - END - 1.0) / 0.45)})
     return out

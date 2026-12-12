@@ -4,7 +4,7 @@ project:
   name: tritrun
   emoji: "🌳"
   tagline: A Ternary Bonsai engine, 1.34× faster than the vendor's.
-  repo: amw720386/tritrun
+  repo: magni-hq/tritrun
 hero:
   title: tritrun
   subtitle: Ternary-Bonsai-2.5-27B · one CUDA engine · T4 to RTX 5090

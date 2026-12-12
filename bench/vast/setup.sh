@@ -14,7 +14,7 @@ EOF
 )"
 mkdir -p /w /opt/prism
 ln -sfn "$ROOT/src" /src
-URL="https://github.com/PrismML-Eng/llama.cpp/releases/download/$TAG/llama-$TAG-bin-linux-cuda-12.8-x64.tar.gz"
+URL="${PRISM_RELEASES:?set PRISM_RELEASES to the vendor llama.cpp fork releases/download URL, see README}/$TAG/llama-$TAG-bin-linux-cuda-12.8-x64.tar.gz"
 curl -sL "$URL" | tar xz -C /opt/prism --strip-components=1
 HF_HUB_ENABLE_HF_TRANSFER=1 python - <<EOF
 from huggingface_hub import hf_hub_download
