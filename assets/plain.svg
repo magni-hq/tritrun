@@ -28,6 +28,6 @@
 <text x="855.5" y="146.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#e6edf6">162</text>
 <text x="840" y="394" text-anchor="middle" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14" fill="#e6edf6">RTX 5090</text>
 <rect x="70" y="416" width="14" height="14" rx="3" fill="#3b82f6"/><text x="90" y="428" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#8a98ad">tritrun</text>
-<rect x="166.5" y="416" width="14" height="14" rx="3" fill="#8a98ad"/><text x="186.5" y="428" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#8a98ad">PrismML llama.cpp fork</text>
+<rect x="166.5" y="416" width="14" height="14" rx="3" fill="#8a98ad"/><text x="186.5" y="428" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#8a98ad">the vendor&#39;s llama.cpp fork</text>
 <text x="948" y="446" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#8a98ad">source: results/release.json · higher is better</text>
 </svg>
