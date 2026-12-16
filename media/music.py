@@ -11,7 +11,7 @@ import modal
 image = (modal.Image.debian_slim(python_version="3.11").apt_install("git", "ffmpeg", "libsndfile1")
          .pip_install("git+https://github.com/ace-step/ACE-Step.git", "soundfile"))
 vol = modal.Volume.from_name("ace-step-ckpt", create_if_missing=True)
-app = modal.App("explainer-music", image=image)
+app = modal.App("bonsai25-explainer-music", image=image)
 
 PROMPT = ("cinematic electronic, instrumental, warm wide evolving synth pads, flowing continuous sixteenth-note arpeggio, "
           "deep sustained sub bass, soft steady pulse, smooth seamless build to an uplifting swell, modern tech product film, "

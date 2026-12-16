@@ -18,7 +18,7 @@ import tarfile
 
 import modal
 
-app = modal.App("launch-edit", image=modal.Image.debian_slim(python_version="3.11").apt_install("ffmpeg"))
+app = modal.App("bonsai25-launch-edit", image=modal.Image.debian_slim(python_version="3.11").apt_install("ffmpeg"))
 X = 0.6
 # (part, file, span in that file's own time)
 PARTS = [("open", "bonsai", 0.0, 12.3), ("mid", "mid", 0.6, 10.5), ("end", "bonsai", 12.3, None)]

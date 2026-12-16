@@ -23,7 +23,8 @@ DURATION = 17.0
 S = {}
 LAYERS, BLOCK = 64, 128          # src/engine.cu: NL = 64 (every 4th layer is attention), 128-weight trit blocks
 TWIGS = 7                        # twigs per branch pad (illustrative)
-SLOTS = 1800                     # blossom places on a crown
+SLOTS = 1800                     # blossom places on a crown, at least; raised to what the faster engine makes in the race
+EXTRA = 3                        # places per twig beyond the first 4, from a second generator (the tree stays the same)
 SPLIT0, SPLIT1 = 4.0, 5.5        # the one tree becomes two
 CUT = SPLIT0
 RACE0, RACE_LEN = 6.0, 5.0
@@ -212,6 +213,7 @@ def build(assets, data):
     sc = kit.stage()
     S.update(sc=sc, cam=sc.camera, data=data)
     rng = np.random.default_rng(27)
+    rng2 = np.random.default_rng(28)
     clay, blue = kit.clay("clay", rough=0.62), kit.flat("blue", kit.BLUE, 1.0)
     cclay = kit.clay("cclay", rough=0.62, clip=True)     # the crown is cut open in front of the twig
     S["blue"], S["cclay"] = blue, cclay
@@ -258,6 +260,9 @@ def build(assets, data):
             for _ in range(4):
                 k = int(rng.integers(30, BLOCK))
                 slots.append(C[k] + N[k] * 0.022 * ln / 0.25 + unit(np.cross(d, [0, 0, 1.0])) * rng.uniform(-0.05, 0.05) * ln)
+            for _ in range(EXTRA):
+                k = int(rng2.integers(30, BLOCK))
+                slots.append(C[k] + N[k] * 0.022 * ln / 0.25 + unit(np.cross(d, [0, 0, 1.0])) * rng2.uniform(-0.05, 0.05) * ln)
         tree["pad"].append(obj(f"pad{i}", m, LEAF_A if pad["attn"] else LEAF, mat=cclay))
     sv, sf, Lv, trits, C, N, ln = S["hero_twig"]
     hm = Mesh()
@@ -304,7 +309,9 @@ def build(assets, data):
     S["buds_x"].o.color = (.05, .05, .052, 1)
     # blossoms: the tokens. One random order of places, shared by every crown, so the fork's set is a subset of ours
     slots = np.array(slots)
-    order = rng.permutation(len(slots))[:SLOTS]
+    n_slots = max(SLOTS, int(max(rate(data)) * RACE_LEN) + 1)
+    assert len(slots) >= n_slots, (len(slots), n_slots)
+    order = rng.permutation(len(slots))[:n_slots]
     S["slots"] = slots[order]
     S["bl_w"] = Inst("blw", sv_, sf_, 60, cclay)
     S["bl_b"] = Inst("blb", sv_, sf_, 8, blue)
@@ -318,9 +325,9 @@ def build(assets, data):
             sc.collection.objects.link(c)
             c.location = (x, 0, 0)
             objs.append(c)
-        w = Inst(f"{side_}w", sv_, sf_, SLOTS, clay)
+        w = Inst(f"{side_}w", sv_, sf_, n_slots, clay)
         w.o.color = (.70, .71, .72, 1)
-        f = Inst(f"{side_}f", sv_, sf_, 460, blue if side_ == "ours" else grey_flash)
+        f = Inst(f"{side_}f", sv_, sf_, n_slots, blue if side_ == "ours" else grey_flash)
         S["race"].append({"x": x, "objs": objs, "w": w, "f": f})
     # light: rims from behind, a little from the top, almost nothing in front
     S["L"] = {
