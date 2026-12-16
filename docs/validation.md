@@ -1,8 +1,54 @@
 # Validation and quality
 
-Everything behind the README's correctness and quality claims. Raw output is in `results/`.
+Everything behind the README's correctness and quality claims. Raw output is in `results/`. The first section is the released
+source; the sections after it are earlier builds, kept because the larger samples (MMLU, GSM8K, the offset study) were run
+there.
 
-## Validation
+## This release
+
+Gates of the released source on RTX 5090, T4, L4 and A10 (`results/integrate3.log`; the A10 of the gate run reports as A10G),
+and perplexity on T4 and L4 (`results/release3.log`).
+
+* **Exact where it should be.** Steps of 1, 2, 4 and 8 tokens, every row of 2- to 8-token steps, and the draft-tree check (132
+  positions, 28 leaf rows) give bit-identical logits, and repeated runs are bit-identical, on all four cards, with the default
+  cache and with the 8-bit cache forced (`TR_KV8=1`). Wider steps add group sums in a different order: largest logit difference
+  0.06 to 0.13 against 1-token steps, with the same top token in 40 to 42 of 42 and 114 to 121 of 121 positions (on RTX 5090, T4
+  and L4 identical to the previous version's values).
+* **Speculative output equals plain greedy output**, default and `TR_KV8=1`, with up to 3 and up to 5 drafts, on 3 raw and 12 chat
+  prompts of 200 tokens, on all four cards. With `TR_KV8=1` the greedy text itself can differ from the
+  FP16 cache's on some prompts, as expected of a different cache format.
+* **Against the fork, short prompt:** 24 of 24 greedy tokens agree on each card.
+* **Against the fork, 300- and 1000-token prompts** (`bench/validate_long.py`: the fork's greedy continuation of 32 tokens,
+  teacher-forced, for 300@0, 1000@0 and 1000@2000, with 128-token, 4-token and 1-token steps): RTX 5090 and A10 32/32 in every
+  case; T4 31/32 on 300@0 at every step width, where the fork at `-ub 64` agrees with itself at `-ub 512` on only 7 of 32
+  free-running tokens; L4 31/32 on 1000@2000 at every width, where the fork agrees with itself on 5 of 32, and on 300@0 with
+  128-token steps, where it agrees on 32. The previous version gave the same counts (`results/integrate2.log`). With
+  `TR_KV8=1` on the RTX 5090, 31/32 on 1000@2000 with 128-token steps. Mean log-probability differences are 0.02 to 0.06
+  (the fork against itself: 0.03 to 0.05).
+* **Perplexity**, WikiText-2, 10,200 scored tokens; control = the fork at `-ub 64`:
+
+| GPU | Fork | Control | tritrun | NLL, tritrun - fork | Control - fork | Top-1 agreement, tritrun / control | Median KL, tritrun / control |
+|---|---:|---:|---:|---|---|---|---|
+| T4 | 9.7154 | 9.7145 | 9.7163 | +0.00010 ± 0.00038 | -0.00009 | 99.40% / 99.48% | 9.2e-5 / 9.2e-5 |
+| L4 | 9.7147 | 9.7167 | 9.7126 | -0.00023 ± 0.00039 | +0.00020 | 99.35% / 99.41% | 9.5e-5 / 9.2e-5 |
+| A10 | 9.7161 | 9.7170 | 9.7138 | -0.00023 ± 0.00039 | +0.00010 | 99.39% / 99.31% | 9.3e-5 / 9.0e-5 |
+| RTX 5090 | 9.7107 | 9.7167 | 9.7175 | +0.00070 ± 0.00040 | +0.00062 | 99.32% / 99.40% | 9.7e-5 / 9.0e-5 |
+
+  On the RTX 5090 tritrun's 9.7175 is 0.0068 above the fork at its default batch size, 1.7 standard errors of the mean
+  log-likelihood difference. The fork moves almost as far on its own: at `-ub 64` it gives 9.7167, 0.0060 above itself, and
+  tritrun is 0.0008 from that control. The value is the same as the previous version's (`results/integrate2.log`), the median
+  KL is the control's, and the mean KL of 0.00039 includes one token (chunk 1, position 303, KL 1.5) that is numerically
+  unstable in the fork as well; without it the mean is 0.00024. On T4 tritrun is 0.0009 above the fork (0.26 standard
+  errors); on L4 and A10 it is below both the fork and the control.
+* **The 8-bit K/V cache** (default above a context of 8,192), A10, `results/kv8.log`: WikiText-2 in 8 windows of 4,096 tokens
+  (16,376 scored tokens at positions 2,048 to 4,095), with the cache format forced: perplexity fork F16 11.5562, fork `q8_0`
+  11.5729, tritrun F16 11.5638, tritrun 8-bit 11.5576; top-1 agreement with the fork's F16 99.19% for both of tritrun's formats
+  (fork `q8_0` 99.29%); median KL 1.16e-4 against 1.05e-4 with tritrun's F16 cache (99th percentile 0.0033 against 0.0029).
+  Teacher-forced against the fork's F16 continuation for prompts of 1,000 to 12,000 tokens: 32/32 on all four, like the fork's
+  own `q8_0`.
+* **KV mapped as it fills** gives the same tokens as whole buffers (T4, 16K context, an 8,300-token prompt; `results/vram.log`).
+
+## Earlier builds: validation
 
 * Against the fork on real 300- and 1000-token prompts, teacher-forced greedy tokens that agree, out of 96, for
   128-token and one-token prefill: T4 95 / 95, L4 95 / 94, A10 96 / 95. The fork does not always agree with
@@ -20,7 +66,7 @@ Everything behind the README's correctness and quality claims. Raw output is in 
   cards.
 * The tokenizer built from the GGUF agrees with the fork's on 7 test strings.
 
-## Quality
+## Earlier builds: quality
 
 Same model file, compared with the fork and with a control: the fork against itself at another physical batch
 size, which shows how far its own rounding moves the results. Prompts use the fork's chat template with thinking
@@ -58,8 +104,8 @@ disabled and the fork's tokenizer, so both engines get identical ids.
   looked bad, one stayed outside the fork's range on T4 for every step split: log-probability -0.26 to -0.34
   against -0.03 to -0.24.
 
-The tables were measured before the prefill and decode changes listed under "How it works" in the README. Re-run on the current
-version (`results/quality_current.log`), fork / fork control / ours:
+The tables above were measured before the prefill and decode changes of the first release. Re-run on that release
+(`results/quality_current.log`), fork / fork control / ours:
 
 | Test | Fork | Control | Ours | Hardware |
 |---|---|---|---|---|
