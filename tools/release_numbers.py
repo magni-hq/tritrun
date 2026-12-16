@@ -137,7 +137,11 @@ def main():
         "vram_mtp_saving_min": min(g(vram, "mtp_saving_mib")), "vram_mtp_saving_max": max(g(vram, "mtp_saving_mib")),
         "vram_plain_saving_min": min(g(vram, "plain_saving_mib")), "vram_plain_saving_max": max(g(vram, "plain_saving_mib")),
         "mtp_ratio_5090": round(next(d for d in decode if d["gpu"] == "RTX 5090")["ours_mtp"] / next(d for d in decode if d["gpu"] == "RTX 5090")["fork_mtp"], 2),
+        "long_plain_gain_min": min(g(long_, "plain_gain_pct")), "long_plain_gain_max": max(g(long_, "plain_gain_pct")),
+        "tok_per_round_min": min(g(decode, "tok_per_round")), "tok_per_round_max": max(g(decode, "tok_per_round")),
     }
+    top = max(long_, key=lambda r: (r["gpu"] == "RTX 5090", r["L"]))     # the longest context measured on the RTX 5090
+    out["long_top"] = dict(top, fork_best=max(top["fork_f16"], top["fork_q8"]), fork_best_mib=min(top["fork_f16_mib"], top["fork_q8_mib"]))
     json.dump(out, open(os.path.join(RES, "release.json"), "w", encoding="utf-8", newline="\n"), indent=1)
     for k in ("decode", "prefill", "long", "vram"):
         for r in out[k]:

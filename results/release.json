@@ -635,6 +635,27 @@
   "vram_mtp_saving_max": 2720,
   "vram_plain_saving_min": 176,
   "vram_plain_saving_max": 2236,
-  "mtp_ratio_5090": 1.68
+  "mtp_ratio_5090": 1.68,
+  "long_plain_gain_min": 9.12,
+  "long_plain_gain_max": 39.14,
+  "tok_per_round_min": 2.3,
+  "tok_per_round_max": 2.86
+ },
+ "long_top": {
+  "gpu": "RTX 5090",
+  "L": 64000,
+  "ctx_label": "64K",
+  "fork_f16": 116.3,
+  "fork_q8": 127.9,
+  "ours_plain": 173.3,
+  "ours_mtp": 357.3,
+  "plain_gain_pct": 35.55,
+  "fork_f16_mib": 10860,
+  "fork_q8_mib": 8980,
+  "ours_plain_mib": 8148,
+  "ours_mtp_mib": 8734,
+  "kv": "8-bit",
+  "fork_best": 127.9,
+  "fork_best_mib": 8980
  }
 }
