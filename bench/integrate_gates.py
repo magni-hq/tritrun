@@ -12,7 +12,7 @@ import os, sys
 import modal
 from modal_common import VOL, image
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-_img = (image.pip_install("pyarrow").add_local_python_source("modal_common", "consistency", "validate", "validate_long", "spec_test", "mvm_steps", "prefill", "vram", "quality")
+_img = (image.pip_install("pyarrow").add_local_python_source("modal_common", "consistency", "validate", "validate_long", "spec_test", "mvm_steps", "prefill", "vram", "quality", "fork_long")
         .add_local_dir(os.path.join(ROOT, "src"), "/src"))
 if os.environ.get("BASE_SRC"): _img = _img.add_local_dir(os.environ["BASE_SRC"], "/src_base")
 app = modal.App("bonsai25-integrate-gates", image=_img)
@@ -28,6 +28,7 @@ PARTS = {
     "validate_long_kv": L + "import validate_long; validate_long.run_kv()",
     "spec": "import spec_test; spec_test._body(drafts='{spec_d}', sets='orig,broad', variants='{spec_variants}', reps={reps})",
     "long": "import mvm_steps; mvm_steps.run({long_variants}, rounds={long_rounds}, longs='{longs}')",
+    "fork_long": "import fork_long; fork_long.run('{longs}')",
     "steps": "import mvm_steps; mvm_steps.run(['base=base:', 'cur=src:'], rounds=3, ks='1,2,4,8')",
     "prefill": "import prefill; prefill.run(False, True, '512,2048', '0')",
     "vram": "import vram; vram.run('mem', '{vram_ctxs}', 1)",
