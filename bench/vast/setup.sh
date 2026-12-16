@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepare a rented CUDA 12.8+ machine (e.g. vast.ai, pytorch/pytorch:*-cuda12.8-*-devel image) to run the bench
+# Prepare a rented CUDA 12.8+ machine (e.g. a pytorch/pytorch:*-cuda12.8-*-devel image) to run the bench
 # scripts without Modal: weights in /w, engine source in /src, fork binaries (CUDA 12.8 build) in /opt/prism.
 # Run from the repository root: bash bench/vast/setup.sh
 set -euo pipefail
