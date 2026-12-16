@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 460" width="980" height="460" role="img" aria-label="Peak VRAM with MTP, RTX 5090">
+<rect width="980" height="460" rx="16" fill="#05080f"/>
+<text x="32" y="44" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-weight="700" font-size="22" fill="#e6edf6">Peak VRAM with MTP, RTX 5090</text>
+<text x="32" y="68" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#8a98ad">MiB · load, 2,048-token prefill, 4 chat prompts, 2,048 + 64 · context set, not filled · same machine</text>
+<line x1="70" x2="950" y1="372" y2="372" stroke="#1c2636"/><text x="60" y="376" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#8a98ad">0</text>
+<line x1="70" x2="950" y1="304" y2="304" stroke="#1c2636"/><text x="60" y="308" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#8a98ad">2.5e+03</text>
+<line x1="70" x2="950" y1="236" y2="236" stroke="#1c2636"/><text x="60" y="240" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#8a98ad">5e+03</text>
+<line x1="70" x2="950" y1="168" y2="168" stroke="#1c2636"/><text x="60" y="172" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#8a98ad">7.5e+03</text>
+<line x1="70" x2="950" y1="100" y2="100" stroke="#1c2636"/><text x="60" y="104" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#8a98ad">1e+04</text>
+<rect x="182.7" y="190.0" width="31.0" height="182.0" rx="4" fill="#3b82f6"/>
+<text x="198.2" y="184.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#e6edf6">6,692</text>
+<rect x="216.7" y="166.8" width="31.0" height="205.2" rx="4" fill="#8a98ad"/>
+<text x="232.2" y="160.8" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#e6edf6">7,544</text>
+<text x="217" y="394" text-anchor="middle" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14" fill="#e6edf6">4K</text>
+<rect x="476.0" y="190.0" width="31.0" height="182.0" rx="4" fill="#3b82f6"/>
+<text x="491.5" y="184.0" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#e6edf6">6,692</text>
+<rect x="510.0" y="159.2" width="31.0" height="212.8" rx="4" fill="#8a98ad"/>
+<text x="525.5" y="153.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#e6edf6">7,824</text>
+<text x="510" y="394" text-anchor="middle" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14" fill="#e6edf6">8K</text>
+<rect x="769.3" y="188.1" width="31.0" height="183.9" rx="4" fill="#3b82f6"/>
+<text x="784.8" y="182.1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#e6edf6">6,760</text>
+<rect x="803.3" y="114.1" width="31.0" height="257.9" rx="4" fill="#8a98ad"/>
+<text x="818.8" y="108.1" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#e6edf6">9,480</text>
+<text x="803" y="394" text-anchor="middle" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="14" fill="#e6edf6">32K</text>
+<rect x="70" y="416" width="14" height="14" rx="3" fill="#3b82f6"/><text x="90" y="428" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#8a98ad">tritrun</text>
+<rect x="166.5" y="416" width="14" height="14" rx="3" fill="#8a98ad"/><text x="186.5" y="428" font-family="ui-sans-serif,system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif" font-size="13" fill="#8a98ad">PrismML llama.cpp fork</text>
+<text x="948" y="446" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#8a98ad">source: results/release.json · lower is better</text>
+</svg>

@@ -3,7 +3,7 @@
 project:
   name: tritrun
   emoji: "🌳"
-  tagline: A Ternary Bonsai engine, 1.34× faster than PrismML's.
+  tagline: A Ternary Bonsai engine, up to 1.68× faster than PrismML's.
   repo: amw720386/tritrun
 hero:
   title: tritrun
@@ -13,23 +13,33 @@ badges:
   - {label: model, message: Ternary-Bonsai-2.5-27B, color: 6f42c1}
   - {label: format, message: PTQ1_0 GGUF, color: blue}
   - {label: GPU, message: "T4 · L4 · A10 · RTX 5090", color: 76b900}
+  - {label: context, message: "tested to 64K", color: 56627a}
 
 numbers:
   mtp5090:       {file: results/release.json, path: decode.gpu=RTX 5090.ours_mtp, fmt: "{:.1f}"}
   mtp5090_fork:  {file: results/release.json, path: decode.gpu=RTX 5090.fork_mtp, fmt: "{:.1f}"}
-  mtp5090_gain:  {file: results/release.json, path: decode.gpu=RTX 5090.mtp_gain_pct, unit: "%", fmt: "{:.0f}"}
-  mtpT4_gain:    {file: results/release.json, path: decode.gpu=T4.mtp_gain_pct, unit: "%", fmt: "{:.0f}"}
-  mtpL4_gain:    {file: results/release.json, path: decode.gpu=L4.mtp_gain_pct, unit: "%", fmt: "{:.0f}"}
-  mtpA10_gain:   {file: results/release.json, path: decode.gpu=A10.mtp_gain_pct, unit: "%", fmt: "{:.0f}"}
-  plainT4_gain:  {file: results/release.json, path: decode.gpu=T4.plain_gain_pct, unit: "%", fmt: "{:.0f}"}
-  plain5090_gain: {file: results/release.json, path: decode.gpu=RTX 5090.plain_gain_pct, unit: "%", fmt: "{:.0f}"}
-  vramA10:       {file: results/release.json, path: decode.gpu=A10.mtp_vram_saving_pct, unit: "%", fmt: "{:.0f}"}
-  vram5090:      {file: results/release.json, path: decode.gpu=RTX 5090.mtp_vram_saving_pct, unit: "%", fmt: "{:.0f}"}
-  vramT4:        {file: results/release.json, path: decode.gpu=T4.mtp_vram_saving_pct, unit: "%", fmt: "{:.0f}"}
-  round5090:     {file: results/release.json, path: decode.gpu=RTX 5090.tok_per_round, fmt: "{:.2f}"}
-  pre5090_gain:  {file: results/release.json, path: prefill.gpu=RTX 5090.gain_512_pct, unit: "%", fmt: "{:.0f}"}
-  preA10_2k:     {file: results/release.json, path: prefill.gpu=A10.gain_2048_pct, unit: "%", fmt: "{:+.0f}"}
-  preL4_2k:      {file: results/release.json, path: prefill.gpu=L4.gain_2048_pct, unit: "%", fmt: "{:+.0f}"}
+  ratio5090:     {file: results/release.json, path: range.mtp_ratio_5090, unit: "×", fmt: "{:.2f}"}
+  plain_min:     {file: results/release.json, path: range.plain_gain_min, unit: "%", fmt: "{:.0f}"}
+  plain_max:     {file: results/release.json, path: range.plain_gain_max, unit: "%", fmt: "{:.0f}"}
+  mtp_min:       {file: results/release.json, path: range.mtp_gain_min, unit: "%", fmt: "{:.0f}"}
+  mtp_max:       {file: results/release.json, path: range.mtp_gain_max, unit: "%", fmt: "{:.0f}"}
+  round_min:     {file: results/release.json, path: range.tok_per_round_min, fmt: "{:.1f}"}
+  round_max:     {file: results/release.json, path: range.tok_per_round_max, fmt: "{:.1f}"}
+  pre512_min:    {file: results/release.json, path: range.pre512_ratio_min, unit: "×", fmt: "{:.2f}"}
+  pre512_max:    {file: results/release.json, path: range.pre512_ratio_max, unit: "×", fmt: "{:.2f}"}
+  pre2k_min:     {file: results/release.json, path: range.pre2048_ratio_min, unit: "×", fmt: "{:.2f}"}
+  pre2k_max:     {file: results/release.json, path: range.pre2048_ratio_max, unit: "×", fmt: "{:.2f}"}
+  vram_mtp_min:  {file: results/release.json, path: range.vram_mtp_saving_min, unit: " MiB", fmt: "{:,.0f}"}
+  vram_mtp_max:  {file: results/release.json, path: range.vram_mtp_saving_max, unit: " MiB", fmt: "{:,.0f}"}
+  vram_pl_min:   {file: results/release.json, path: range.vram_plain_saving_min, unit: " MiB", fmt: "{:,.0f}"}
+  vram_pl_max:   {file: results/release.json, path: range.vram_plain_saving_max, unit: " MiB", fmt: "{:,.0f}"}
+  long_min:      {file: results/release.json, path: range.long_plain_gain_min, unit: "%", fmt: "{:.0f}"}
+  long_max:      {file: results/release.json, path: range.long_plain_gain_max, unit: "%", fmt: "{:.0f}"}
+  top_mtp:       {file: results/release.json, path: long_top.ours_mtp, fmt: "{:.0f}"}
+  top_plain:     {file: results/release.json, path: long_top.ours_plain, fmt: "{:.0f}"}
+  top_fork:      {file: results/release.json, path: long_top.fork_best, fmt: "{:.0f}"}
+  top_mib:       {file: results/release.json, path: long_top.ours_mtp_mib, fmt: "{:,.0f}"}
+  top_fork_mib:  {file: results/release.json, path: long_top.fork_best_mib, fmt: "{:,.0f}"}
 
 intro: |
   tritrun is a standalone CUDA inference engine for PrismML's
@@ -37,17 +47,22 @@ intro: |
   27B model fits on a 16 GB T4. It is aimed at the small and mid-range cards where decode is limited by memory bandwidth, and it
   is compared with PrismML's own llama.cpp fork, the only other engine that runs this file on NVIDIA, at the fork's best settings.
 
-  [![Launch video: the title over one bonsai, which clones into two that slide apart, PrismML's fork on the left and tritrun on the right, on one RTX 5090; each opens a blossom per token at its measured rate in real time, and after 5 seconds the fork has 1,207 and tritrun 1,618, 1.34× faster. Then a block of 128 ternary weights, +1 standing, 0 flat and -1 sunk, is read once and four tokens light together; the camera pulls back to the 64 layers a step reads; it ends on the two crowns, tritrun's extra blossoms in blue](assets/launch-poster.jpg)](assets/launch.mp4)
+  [![Launch video: the title over one bonsai, which clones into two that slide apart, PrismML's fork on the left and tritrun on the right, on one RTX 5090; each opens a blossom per token at its measured rate in real time, and after 5 seconds the fork has 1,280 and tritrun 2,156, 1.68× faster. Then a block of 128 ternary weights, +1 standing, 0 flat and -1 sunk, is read once and four tokens light together; the camera pulls back to the 64 layers a step reads; it ends on the two crowns, tritrun's extra blossoms in blue](assets/launch-poster.jpg)](assets/launch.mp4)
 
   *Launch video (26 s, with sound). Click to play. The 128-weight block, the 64 layers and the two decode rates are the real ones, and the race runs in real time at each engine's average rate. The bonsai, the trit values and the pace of the explainer shots are illustrative. Made with [`media/edit.py`](media/edit.py) from [`media/film_bonsai.py`](media/film_bonsai.py) and [`media/film.py`](media/film.py).*
 
-  <p align="center"><img src="assets/against.gif" width="720" alt="Two bonsai on one RTX 5090 open a blossom per token: the PrismML llama.cpp fork at 241.4 tokens per second and tritrun at 323.6, reaching 1,207 and 1,618 tokens after 5 seconds"></p>
+  <p align="center"><img src="assets/against.gif" width="720" alt="Two bonsai on one RTX 5090 open a blossom per token: the PrismML llama.cpp fork at 256.1 tokens per second and tritrun at 431.3, reaching 1,280 and 2,156 tokens after 5 seconds"></p>
 
-  *Decode with 3 MTP drafts on an RTX 5090, in real time at each engine's measured average rate.*
+  *Decode with MTP drafts on an RTX 5090 (each engine with up to 3 drafts per round at its best setting), in real time at each engine's measured average rate.*
+
+  **What is new in this release:** MTP drafting that picks its draft count from measured round times and verifies a second-choice
+  draft next to the chain (a draft-tree leaf); prefill {{ n.pre512_min }} to {{ n.pre512_max }} the fork's speed at 512 tokens; a K/V cache that is
+  mapped as the context fills and stored in 8 bits above 8,192 tokens, so peak VRAM stays below the fork's at every tested context; and
+  contexts up to the model's trained length (tested to 64K tokens), where decode stays ahead of the fork.
 
 tables:
   - id: decode
-    title: Decode, tokens per second (higher is better)
+    title: Decode, tokens per second (higher is better), context 4,096
     file: results/release.json
     rows_path: decode
     columns:
@@ -58,6 +73,7 @@ tables:
       - {key: fork_mtp, title: "MTP, fork", align: right, fmt: "{:.1f}"}
       - {key: ours_mtp, title: "MTP, tritrun", align: right, fmt: "{:.1f}"}
       - {key: mtp_gain_pct, title: "Gain", align: right, fmt: "+{:.0f}%"}
+      - {key: tok_per_round, title: "tritrun tokens / round", align: right, fmt: "{:.2f}"}
       - {key: fork_mtp_vram, title: "MTP VRAM MiB, fork", align: right, fmt: "{:,.0f}"}
       - {key: ours_mtp_vram, title: "MTP VRAM MiB, tritrun", align: right, fmt: "{:,.0f}"}
   - id: prefill
@@ -72,10 +88,38 @@ tables:
       - {key: ours_512, title: "512, tritrun", align: right, fmt: "{:,.0f}"}
       - {key: fork_2048, title: "2,048, fork", align: right, fmt: "{:,.0f}"}
       - {key: ours_2048, title: "2,048, tritrun", align: right, fmt: "{:,.0f}"}
+      - {key: gain_2048_pct, title: "Gain at 2,048", align: right, fmt: "+{:.0f}%"}
+  - id: long
+    title: Decode at long context, tokens per second (higher is better)
+    file: results/release.json
+    rows_path: long
+    columns:
+      - {key: gpu, title: GPU}
+      - {key: ctx_label, title: Context, align: right}
+      - {key: fork_f16, title: "Plain, fork F16 KV", align: right, fmt: "{:.1f}"}
+      - {key: fork_q8, title: "Plain, fork q8_0 KV", align: right, fmt: "{:.1f}"}
+      - {key: ours_plain, title: "Plain, tritrun", align: right, fmt: "{:.1f}"}
+      - {key: plain_gain_pct, title: "Gain", align: right, fmt: "+{:.0f}%"}
+      - {key: ours_mtp, title: "MTP, tritrun", align: right, fmt: "{:.1f}"}
+      - {key: kv, title: "tritrun KV", align: right}
+      - {key: fork_q8_mib, title: "Plain peak MiB, fork q8_0", align: right, fmt: "{:,.0f}"}
+      - {key: ours_plain_mib, title: "Plain peak MiB, tritrun", align: right, fmt: "{:,.0f}"}
+  - id: vram
+    title: Peak VRAM by context, MiB (lower is better)
+    file: results/release.json
+    rows_path: vram
+    columns:
+      - {key: gpu, title: GPU}
+      - {key: ctx_label, title: Context, align: right}
+      - {key: fork_plain, title: "Plain, fork", align: right, fmt: "{:,.0f}"}
+      - {key: ours_plain, title: "Plain, tritrun", align: right, fmt: "{:,.0f}"}
+      - {key: fork_mtp, title: "MTP, fork", align: right, fmt: "{:,.0f}"}
+      - {key: ours_mtp, title: "MTP, tritrun", align: right, fmt: "{:,.0f}"}
+      - {key: mtp_saving_mib, title: "MTP saving", align: right, fmt: "{:,.0f}"}
 charts:
   - id: mtp
     type: gbar
-    title: Decode with MTP, 3 drafts
+    title: Decode with MTP drafts
     subtitle: tokens per second · greedy · 200 new tokens · best of 2 · same machine for both engines
     file: results/release.json
     rows_path: decode_rows
@@ -93,16 +137,38 @@ charts:
     series: engine
     y: plain
     fmt: "{:.0f}"
+  - id: longctx
+    type: gbar
+    title: Plain decode at long context, RTX 5090
+    subtitle: tokens per second · 64 tokens after a context of this length · fork at its faster KV type · same machine
+    file: results/release.json
+    rows_path: long_rows
+    cat: ctx
+    series: engine
+    y: plain
+    fmt: "{:.0f}"
+  - id: vramctx
+    type: gbar
+    title: Peak VRAM with MTP, RTX 5090
+    subtitle: MiB · load, 2,048-token prefill, 4 chat prompts, 2,048 + 64 · context set, not filled · same machine
+    file: results/release.json
+    rows_path: vram_rows
+    cat: ctx
+    series: engine
+    y: mtp
+    fmt: "{:,.0f}"
+    better: lower
+    ymax: 10000
 diagrams:
   - id: step
     title: One decode step with drafts
     nodes:
       - {id: w, label: trit block, sub: "128 weights, -1 / 0 / +1", col: 0, row: 0, kind: io}
       - {id: d, label: decode once, sub: "into registers", col: 1, row: 0}
-      - {id: x, label: dp4a against every token, sub: "1 real + 3 draft tokens, int8", col: 2, row: 0}
-      - {id: v, label: verify drafts, sub: "keep the agreeing prefix", col: 2, row: 1}
+      - {id: x, label: every token in the step, sub: "1 real + up to 3 drafts + 1 leaf", col: 2, row: 0}
+      - {id: v, label: verify drafts, sub: "keep the agreeing prefix or leaf", col: 2, row: 1}
       - {id: r, label: roll back, sub: "replay recorded inputs", col: 1, row: 1}
-      - {id: o, label: tokens out, sub: "about 2.8 per step", col: 0, row: 1, kind: io}
+      - {id: o, label: tokens out, sub: "2.3 to 2.9 per step", col: 0, row: 1, kind: io}
     edges:
       - {from: w, to: d}
       - {from: d, to: x}
@@ -116,9 +182,10 @@ sections:
     id: results
     body: |
       The fork is `prism-b12178-03ec600` with flash attention, FP16 KV, 4096 context and one slot. Each fork figure is its best
-      setting among those tried: `-ub 512` and `-ub 64`, and MTP with 3 drafts at cut-off 0.1 and 0. Both engines ran in the same
-      container on the same GPU with the same prompt token ids. Decode is 4 short prompts, greedy, 200 new tokens, the better of 2
-      repetitions. VRAM is peak `nvidia-smi` memory against the fork at `-ub 64`, its leanest setting.
+      setting among those tried: `-ub 512` and `-ub 64`, and MTP with up to 3 drafts at cut-off 0.1 and 0. tritrun's MTP figure is its
+      default: it chooses between 0 and 3 drafts per round (and at most one leaf) from what it has measured. Both engines ran in the
+      same container on the same GPU with the same prompt token ids. Decode is 4 short prompts, greedy, 200 new tokens, the better of
+      2 repetitions. VRAM is peak `nvidia-smi` memory against the fork at `-ub 64`, its leanest setting.
     charts: [mtp, plain]
     tables: [decode]
     after: |
@@ -131,11 +198,35 @@ sections:
       `prompt_per_second` at its default batch size. The first generated token agreed in every case.
     tables: [prefill]
     after: |
-      - ✅ **Decode:** faster on every card, {{ n.plainT4_gain }} to {{ n.plain5090_gain }} plain and {{ n.mtpA10_gain }} to {{ n.mtp5090_gain }} with MTP, where one read of the weights serves every draft.
-      - ✅ **Memory:** {{ n.vramT4 }} to {{ n.vram5090 }} less VRAM with MTP on.
-      - ✅ **Prefill:** faster at 64 and 512 tokens on every card, {{ n.pre5090_gain }} at 512 on the RTX 5090.
-      - 🟰 **Level:** prefill at 2,048 tokens on A10 ({{ n.preA10_2k }} here, and -6% in another container) and close on L4 ({{ n.preL4_2k }}).
-      - 🧪 **Not measured:** H100, B200, consumer RTX 30 and 40 series, contexts over 2,048 tokens, thinking mode.
+      At 64 tokens the fork's figure includes a fixed cost per request that dominates such a short prompt, so that column says
+      little about either engine's matmuls.
+  - title: Long context
+    emoji: "📏"
+    id: long-context
+    body: |
+      `--ctx` now goes up to the model's trained context (the default stays 4,096). Up to 8,192 the K/V cache is FP16, bit for bit as
+      before; above it, it is stored in 8 bits by default (int8 with one FP16 scale per 32 values, as the fork's `q8_0`), which about halves
+      what attention reads. The cache is reserved up front but mapped 4,096 positions at a time as the context fills.
+
+      Plain decode is compared at the same depth on the same machine: tritrun with a prompt of that length (the context set to it
+      plus 256), the fork with `llama-bench` (`-d`, 64 tokens generated) and each of its K/V types. The fork has no MTP figure here
+      because `llama-bench` does not run speculative decoding. Peaks are with the context filled.
+    charts: [longctx]
+    tables: [long]
+  - title: How much memory?
+    emoji: "💾"
+    id: memory
+    body: |
+      Peak VRAM, both engines on one machine per card (`bench/vram.py`: load, a 2,048-token prefill, 4 chat prompts of 200 tokens,
+      then 2,048 + 64), with the context set but not filled; the fork with F16 KV.
+    charts: [vramctx]
+    tables: [vram]
+    after: |
+      - ✅ **Decode:** faster on every card, {{ n.plain_min }} to {{ n.plain_max }} plain and {{ n.mtp_min }} to {{ n.mtp_max }} with MTP ({{ n.ratio5090 }} on the RTX 5090), where one read of the weights serves every draft.
+      - ✅ **Prefill:** {{ n.pre512_min }} to {{ n.pre512_max }} the fork's speed at 512 tokens and {{ n.pre2k_min }} to {{ n.pre2k_max }} at 2,048, on every card.
+      - ✅ **Long context:** plain decode {{ n.long_min }} to {{ n.long_max }} faster than the fork at its better K/V type, at every tested depth; on the RTX 5090 at 64K tokens {{ n.top_plain }} tok/s plain and {{ n.top_mtp }} with MTP, against the fork's {{ n.top_fork }} plain.
+      - ✅ **Memory:** below the fork at every tested context, by {{ n.vram_pl_min }} to {{ n.vram_pl_max }} plain and {{ n.vram_mtp_min }} to {{ n.vram_mtp_max }} with MTP; at 64K on the RTX 5090, {{ n.top_mib }} MiB with MTP on against the fork's {{ n.top_fork_mib }} plain with `q8_0` KV.
+      - 🧪 **Not measured:** H100, B200, consumer RTX 30 and 40 series, contexts over 64K, the fork's MTP at long context, thinking mode.
   - title: How it works
     emoji: "🧩"
     id: how-it-works
@@ -147,26 +238,29 @@ sections:
     emoji: "🎯"
     id: accuracy
     body: |
-      Same model file, against the fork and against a control: the fork at another batch size, which shows how far its own
-      rounding moves the results. Prompts use the fork's chat template with thinking off and the fork's tokenizer, so both engines
-      get identical ids. Current build (`results/quality_current.log`):
+      Same model file, against the fork and against a control: the fork at another batch size (`-ub 64`), which shows how far its
+      own rounding moves the results. Prompts use the fork's chat template with thinking off and the fork's tokenizer, so both
+      engines get identical ids. Perplexity is this release (`results/integrate3.log`, `results/release3.log`); MMLU and GSM8K were
+      measured on the first release (`results/quality_current.log`) and not re-run.
 
       | Test | Fork | Control | tritrun | GPU |
       |---|---:|---:|---:|---|
-      | WikiText-2 perplexity, 10,200 tokens | 9.7154 | 9.7145 | 9.7150 | T4 |
-      | | 9.7147 | 9.7167 | 9.7195 | L4 |
-      | | 9.7161 | 9.7170 | 9.7146 | A10 |
-      | | 9.7107 | 9.7167 | 9.7173 | RTX 5090 |
-      | MMLU, 1,000 questions, correct | 777 | 778 / 776 | 778 | A10 |
+      | WikiText-2 perplexity, 10,200 tokens | 9.7154 | 9.7145 | 9.7163 | T4 |
+      | | 9.7147 | 9.7167 | 9.7126 | L4 |
+      | | 9.7161 | 9.7170 | 9.7138 | A10 |
+      | | 9.7107 | 9.7167 | 9.7175 | RTX 5090 |
+      | MMLU, 1,000 questions, correct (first release) | 777 | 778 / 776 | 778 | A10 |
       | | 777 | 776 / 779 | 778 | RTX 5090 |
-      | GSM8K, 300 questions, correct | 282 | 283 | 280 | A10 |
+      | GSM8K, 300 questions, correct (first release) | 282 | 283 | 280 | A10 |
       | | 282 | 282 | 284 | RTX 5090 |
 
-      - 🟰 **Level with the fork,** within the fork's own run-to-run spread on every card: median KL 9e-5 for both tritrun and the control, and top-1 agreement 99.3 to 99.4% (control 99.3 to 99.5%).
-      - ✅ **Exact where it should be:** steps of 1, 2, 4 and 8 tokens give bit-identical logits, repeated runs are bit-identical, and speculative output equals plain greedy output, on all four cards.
-      - 🧪 **Not shown:** accuracy differences of about a point or less on these samples, thinking mode, long contexts, other samplers, MMLU and GSM8K on T4 and L4.
+      - 🟰 **Level with the fork:** median KL 9e-5 on every card (control 9e-5), top-1 agreement 99.3 to 99.4% (control 99.3 to 99.5%). On the RTX 5090 tritrun is 0.0068 above the fork at its default batch size, 1.7 standard errors, but the fork itself moves 0.0060 at `-ub 64`, and tritrun is 0.0008 from that control.
+      - ✅ **Exact where it should be:** steps of 1, 2, 4 and 8 tokens and draft-tree leaf rows give bit-identical logits, repeated runs are bit-identical, and speculative output equals plain greedy output, on all four cards, with either K/V cache format.
+      - 🟰 **8-bit K/V cache** (A10, 4,096-token windows, the format forced): perplexity 11.5576, against 11.5638 with tritrun's FP16 cache and the fork's 11.5562 (F16) and 11.5729 (`q8_0`); median KL 1.16e-4 against 1.05e-4.
+      - 🟰 **Long prompts:** 31 or 32 of 32 teacher-forced tokens agree with the fork after 300- and 1,000-token prompts; most of the 31s are on prompts where the fork's own output changes with its batch size.
+      - 🧪 **Not shown:** accuracy differences of about a point or less on these samples, thinking mode, other samplers, MMLU and GSM8K on T4 and L4 or on this release.
 
-      Every check, the earlier build's tables and the outlier analysis: [docs/validation.md](docs/validation.md).
+      Every check, the earlier builds' tables and the outlier analysis: [docs/validation.md](docs/validation.md).
 quickstart:
   - title: Linux, an NVIDIA GPU (Turing or newer), CUDA 12 (12.8 or newer for RTX 50-series), Python 3.10+
     shell: |
@@ -175,14 +269,17 @@ quickstart:
       bash build.sh
       python -m tritrun.cli Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf "Write a haiku about autumn." --drafts 3
 caveats:
-  - "`--drafts 0` is plain decode. The prompt goes through a minimal ChatML template, not the full template in the GGUF (no tools, no reasoning controls)."
-  - "Greedy only, one sequence, text only, context up to 8192, no KV quantization, no server. Linux and NVIDIA only."
+  - "`--drafts` is the most drafts per round (default 3; 0 is plain decode); the engine picks fewer when they do not pay. The prompt goes through a minimal ChatML template, not the full template in the GGUF (no tools, no reasoning controls)."
+  - "Greedy only, one sequence, text only, no server. Linux and NVIDIA only."
+  - "Contexts were tested to 64K tokens on the RTX 5090 and 32K on T4, L4 and A10. Above 8,192 the K/V cache is 8-bit by default (`TR_KV8=0` forces FP16, `TR_KV8=1` forces 8 bits); its accuracy was checked on A10 at 4,096-token windows and with prompts up to 12,000 tokens ([details](docs/validation.md))."
+  - "With MTP on, loading takes 0.07 to 0.38 s longer than before, because every decode graph is now captured at load."
+  - "Draft-tree leaves are off on T4 (sm_75) and beyond 8K positions, where a leaf costs more than it keeps. On the T4 the engine also drafts less: 2.3 tokens per round against 2.8 to 2.9 on the other cards."
   - "The final numbers come from one machine per card, and machines of one type differ by several percent ([details](docs/benchmarks.md))."
-  - "`build.sh` (the multi-architecture build) was run on the RTX 5090 machine with CUDA 12.8 and produced code for sm_75 to sm_120. The benchmarks compile one architecture at a time with the same flags. B200 (sm_100) and H100 were not tested."
+  - "`build.sh` (the multi-architecture build) was run on an RTX 5090 machine with CUDA 12.8 and produced code for sm_75 to sm_120. The benchmarks compile one architecture at a time with the same flags. B200 (sm_100) and H100 were not tested."
 repo_map:
   - {path: src/, desc: "the CUDA engine and the GGUF reader"}
   - {path: tritrun/, desc: "Python package and command line"}
-  - {path: bench/, desc: "Modal harnesses for speed, correctness and quality"}
+  - {path: bench/, desc: "Modal harnesses for speed, correctness and quality (bench/vast runs them on a rented machine)"}
   - {path: results/, desc: "raw logs; release.json is what this page reads"}
   - {path: tools/release_numbers.py, desc: "raw logs to release.json"}
   - {path: docs/, desc: "benchmarks and validation in full"}
