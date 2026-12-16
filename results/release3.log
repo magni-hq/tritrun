@@ -1,0 +1,202 @@
+# release3: PrismML llama.cpp fork vs tritrun on the released source (main 276bf04; src/ identical to c36cbdd: adaptive MTP drafting
+# with draft-tree leaves, 8-bit KV above a context of 8192, KV mapped on demand).  Fork = prism-b12178-03ec600, flash attention, one slot.
+# Each card: one machine, both engines in the same container, alternating, the same prompt token ids.  T4 / L4 / A10: Modal (CUDA 12.4;
+# this A10 reports as "NVIDIA A10").  RTX 5090: one rented instance (CUDA 12.8, driver 580.173.02, 600 W limit).
+# Commands (from bench/):
+#   modal run paired.py --which t4,l4,a10          (decode: 4 raw prompts x 200 new tokens, greedy, 2 reps; ours_mtp3 = adaptive, up to 3 drafts)
+#   modal run prefill.py --which t4,l4,a10         (prefill: real text, 64 / 512 / 2048 tokens, best of 3; MTP off and on)
+#   modal run integrate_gates.py --which t4,l4,a10 --log rel_long --parts long,fork_long --long-variants "['cur=src:']"
+#       --longs 4096,16384,32000                   (long context: ours = mvm_steps, prompt of L tokens then 64 decoded, median of 2;
+#                                                   fork = llama-bench tg64 at depth L, F16 and q8_0 K/V, -r 2)
+#   RTX 5090 (after bench/vast/setup.sh): python bench/vast/run.py paired; python bench/vast/run.py prefill;
+#       PYTHONPATH=bench/vast:bench python bench/integrate_gates.py --local --log rel_long --parts long,fork_long
+#       --long-variants "['cur=src:']" --longs 4096,16384,32000,64000
+# tools/release_numbers.py reads the sections below (r_paired_*, r_prefill_*, r_long_*) into results/release.json.
+# r_paired_t4.log
+GPU Tesla T4, 15360 MiB
+[Tesla T4, 15360 MiB] rep0 fork_plain: {"decode_tps": 33.360420604846944, "prefill_tps": 76.34549740931212, "vram_mib": 6174}
+[Tesla T4, 15360 MiB] rep0 fork_plain_ub64: {"decode_tps": 33.298102553410885, "prefill_tps": 90.05998211821078, "vram_mib": 6038}
+[Tesla T4, 15360 MiB] rep0 ours_plain: {"decode_tps": 37.793097953234074, "prefill_tps": 241.38914746716662, "accept": 0.0, "tok_per_round": 1.0, "vram_mib": 5994}
+[Tesla T4, 15360 MiB] rep0 fork_mtp_p0.1: {"decode_tps": 47.06022426314572, "prefill_tps": 68.92537043234478, "vram_mib": 6978}
+[Tesla T4, 15360 MiB] rep0 fork_mtp_p0: {"decode_tps": 47.10798209425601, "prefill_tps": 70.71027190229374, "vram_mib": 6978}
+[Tesla T4, 15360 MiB] rep0 fork_mtp_p0_ub64: {"decode_tps": 47.44552690096137, "prefill_tps": 76.09470949240244, "vram_mib": 6738}
+[Tesla T4, 15360 MiB] rep0 ours_mtp3: {"decode_tps": 60.88213318850695, "prefill_tps": 246.96284157575465, "accept": 0.6962406015037594, "tok_per_round": 2.3738872403560833, "vram_mib": 6474}
+[Tesla T4, 15360 MiB] rep1 fork_plain: {"decode_tps": 33.199077646625284, "prefill_tps": 89.8038057338107, "vram_mib": 6174}
+[Tesla T4, 15360 MiB] rep1 fork_plain_ub64: {"decode_tps": 33.25924420945125, "prefill_tps": 93.05089211141444, "vram_mib": 6038}
+[Tesla T4, 15360 MiB] rep1 ours_plain: {"decode_tps": 37.82350632353562, "prefill_tps": 261.34099790863706, "accept": 0.0, "tok_per_round": 1.0, "vram_mib": 5994}
+[Tesla T4, 15360 MiB] rep1 fork_mtp_p0.1: {"decode_tps": 47.05000580479446, "prefill_tps": 73.79640727081325, "vram_mib": 6978}
+[Tesla T4, 15360 MiB] rep1 fork_mtp_p0: {"decode_tps": 47.04866101863175, "prefill_tps": 70.22269902212777, "vram_mib": 6978}
+[Tesla T4, 15360 MiB] rep1 fork_mtp_p0_ub64: {"decode_tps": 47.36030530347211, "prefill_tps": 72.13571247921753, "vram_mib": 6738}
+[Tesla T4, 15360 MiB] rep1 ours_mtp3: {"decode_tps": 60.05822705472983, "prefill_tps": 247.00336859228275, "accept": 0.7112903225806452, "tok_per_round": 2.2284122562674096, "vram_mib": 6474}
+SUMMARY {"fork_plain": {"decode_tps": 33.360420604846944, "prefill_tps": 89.8038057338107, "vram_mib": 6174}, "fork_plain_ub64": {"decode_tps": 33.298102553410885, "prefill_tps": 93.05089211141444, "vram_mib": 6038}, "ours_plain": {"decode_tps": 37.82350632353562, "prefill_tps": 261.34099790863706, "vram_mib": 5994}, "fork_mtp_p0.1": {"decode_tps": 47.06022426314572, "prefill_tps": 73.79640727081325, "vram_mib": 6978}, "fork_mtp_p0": {"decode_tps": 47.10798209425601, "prefill_tps": 70.71027190229374, "vram_mib": 6978}, "fork_mtp_p0_ub64": {"decode_tps": 47.44552690096137, "prefill_tps": 76.09470949240244, "vram_mib": 6738}, "ours_mtp3": {"decode_tps": 60.88213318850695, "prefill_tps": 247.00336859228275, "vram_mib": 6474}}
+# r_prefill_t4.log
+GPU Tesla T4 tokens 2048
+[Tesla T4] ours mtp=0 ctx=4096 peak_vram_mib=5994: {"64": {"tps": 579.4, "ttft_ms": 110.5, "first": 11}, "512": {"tps": 634.6, "ttft_ms": 806.8, "first": 406}, "2048": {"tps": 621.9, "ttft_ms": 3293.0, "first": 466}}
+[Tesla T4] ours mtp=1 ctx=4096 peak_vram_mib=6474: {"64": {"tps": 547.9, "ttft_ms": 116.8, "first": 11}, "512": {"tps": 592.8, "ttft_ms": 863.8, "first": 406}, "2048": {"tps": 579.4, "ttft_ms": 3534.8, "first": 466}}
+[Tesla T4] fork mtp=0: {"64": {"tps": 200.65337756068195, "first": 11}, "512": {"tps": 321.2905841150672, "first": 406}, "2048": {"tps": 329.2030777915875, "first": 466}}
+[Tesla T4] fork mtp=1: {"64": {"tps": 174.44491084229637, "first": 11}, "512": {"tps": 302.8874282195248, "first": 406}, "2048": {"tps": 313.546622606834, "first": 466}}
+# r_long_t4.log
+######## long 
+===== Tesla T4
+  cur L=4096 RES 3 54.351 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6542
+  cur L=16384 RES 3 50.253 rounds 20 drafts/round 2.80 accepted/round 2.20 vram_mib 6814
+  cur L=32000 RES 3 48.092 rounds 21 drafts/round 2.71 accepted/round 2.05 vram_mib 7358
+round 0 cur          L=4096/D0 33.981  L=4096/D0/MiB 6058.000  L=4096/D3 54.351  L=4096/D3/MiB 6542.000  L=16384/D0 30.829  L=16384/D0/MiB 6314.000  L=16384/D3 50.253  L=16384/D3/MiB 6814.000  L=32000/D0 27.580  L=32000/D0/MiB 6826.000  L=32000/D3 48.092  L=32000/D3/MiB 7358.000
+  cur L=4096 RES 3 53.160 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6542
+  cur L=16384 RES 3 51.625 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6814
+  cur L=32000 RES 3 48.957 rounds 21 drafts/round 2.67 accepted/round 2.05 vram_mib 7358
+round 1 cur          L=4096/D0 32.975  L=4096/D0/MiB 6058.000  L=4096/D3 53.160  L=4096/D3/MiB 6542.000  L=16384/D0 30.820  L=16384/D0/MiB 6314.000  L=16384/D3 51.625  L=16384/D3/MiB 6814.000  L=32000/D0 27.776  L=32000/D0/MiB 6826.000  L=32000/D3 48.957  L=32000/D3/MiB 7358.000
+median long-context decode tok/s [Tesla T4]:
+  cur          L=16384/D0 30.829  L=16384/D0/MiB 6314.000  L=16384/D3 51.625  L=16384/D3/MiB 6814.000  L=32000/D0 27.776  L=32000/D0/MiB 6826.000  L=32000/D3 48.957  L=32000/D3/MiB 7358.000  L=4096/D0 33.981  L=4096/D0/MiB 6058.000  L=4096/D3 54.351  L=4096/D3/MiB 6542.000
+######## long exit 0
+######## fork_long 
+===== Tesla T4
+fork KV f16   depth   4096: tg64 27.586821 tok/s  peak VRAM 6546 MiB
+fork KV f16   depth  16384: tg64 26.857326 tok/s  peak VRAM 7326 MiB
+fork KV f16   depth  32000: tg64 24.159639 tok/s  peak VRAM 8318 MiB
+fork KV q8_0  depth   4096: tg64 26.098943 tok/s  peak VRAM 6420 MiB
+fork KV q8_0  depth  16384: tg64 20.069296 tok/s  peak VRAM 6840 MiB
+fork KV q8_0  depth  32000: tg64 14.521831 tok/s  peak VRAM 7374 MiB
+######## fork_long exit 0
+# r_paired_l4.log
+GPU NVIDIA L4, 23034 MiB
+[NVIDIA L4, 23034 MiB] rep0 fork_plain: {"decode_tps": 35.76641686357942, "prefill_tps": 85.35792738611403, "vram_mib": 6276}
+[NVIDIA L4, 23034 MiB] rep0 fork_plain_ub64: {"decode_tps": 35.62050995123507, "prefill_tps": 90.63876303205227, "vram_mib": 6140}
+[NVIDIA L4, 23034 MiB] rep0 ours_plain: {"decode_tps": 39.786730478850934, "prefill_tps": 389.9079645281125, "accept": 0.0, "tok_per_round": 1.0, "vram_mib": 6046}
+[NVIDIA L4, 23034 MiB] rep0 fork_mtp_p0.1: {"decode_tps": 62.271982379519855, "prefill_tps": 74.06197827574792, "vram_mib": 7088}
+[NVIDIA L4, 23034 MiB] rep0 fork_mtp_p0: {"decode_tps": 63.353349824210305, "prefill_tps": 83.25676385974346, "vram_mib": 7088}
+[NVIDIA L4, 23034 MiB] rep0 fork_mtp_p0_ub64: {"decode_tps": 63.55214548865562, "prefill_tps": 82.42107437359984, "vram_mib": 6848}
+[NVIDIA L4, 23034 MiB] rep0 ours_mtp3: {"decode_tps": 80.25025274302935, "prefill_tps": 495.6369135469357, "accept": 0.6289537712895377, "tok_per_round": 2.8398576512455516, "vram_mib": 6604}
+[NVIDIA L4, 23034 MiB] rep1 fork_plain: {"decode_tps": 36.080174115704246, "prefill_tps": 106.92045890776244, "vram_mib": 6276}
+[NVIDIA L4, 23034 MiB] rep1 fork_plain_ub64: {"decode_tps": 36.04469812903236, "prefill_tps": 107.03200256876806, "vram_mib": 6140}
+[NVIDIA L4, 23034 MiB] rep1 ours_plain: {"decode_tps": 39.833797413628915, "prefill_tps": 521.0549120642954, "accept": 0.0, "tok_per_round": 1.0, "vram_mib": 6046}
+[NVIDIA L4, 23034 MiB] rep1 fork_mtp_p0.1: {"decode_tps": 62.95631028804479, "prefill_tps": 82.69790455466183, "vram_mib": 7088}
+[NVIDIA L4, 23034 MiB] rep1 fork_mtp_p0: {"decode_tps": 62.746973066410845, "prefill_tps": 84.49522754666579, "vram_mib": 7088}
+[NVIDIA L4, 23034 MiB] rep1 fork_mtp_p0_ub64: {"decode_tps": 62.91947628344721, "prefill_tps": 82.09920749536089, "vram_mib": 6848}
+[NVIDIA L4, 23034 MiB] rep1 ours_mtp3: {"decode_tps": 80.4353985829165, "prefill_tps": 488.6403571290084, "accept": 0.6292270531400966, "tok_per_round": 2.8741007194244603, "vram_mib": 6604}
+SUMMARY {"fork_plain": {"decode_tps": 36.080174115704246, "prefill_tps": 106.92045890776244, "vram_mib": 6276}, "fork_plain_ub64": {"decode_tps": 36.04469812903236, "prefill_tps": 107.03200256876806, "vram_mib": 6140}, "ours_plain": {"decode_tps": 39.833797413628915, "prefill_tps": 521.0549120642954, "vram_mib": 6046}, "fork_mtp_p0.1": {"decode_tps": 62.95631028804479, "prefill_tps": 82.69790455466183, "vram_mib": 7088}, "fork_mtp_p0": {"decode_tps": 63.353349824210305, "prefill_tps": 84.49522754666579, "vram_mib": 7088}, "fork_mtp_p0_ub64": {"decode_tps": 63.55214548865562, "prefill_tps": 82.42107437359984, "vram_mib": 6848}, "ours_mtp3": {"decode_tps": 80.4353985829165, "prefill_tps": 495.6369135469357, "vram_mib": 6604}}
+# r_prefill_l4.log
+GPU NVIDIA L4 tokens 2048
+[NVIDIA L4] ours mtp=0 ctx=4096 peak_vram_mib=6049: {"64": {"tps": 1140.0, "ttft_ms": 56.1, "first": 11}, "512": {"tps": 1343.3, "ttft_ms": 381.2, "first": 406}, "2048": {"tps": 1328.3, "ttft_ms": 1541.8, "first": 466}}
+[NVIDIA L4] ours mtp=1 ctx=4096 peak_vram_mib=6607: {"64": {"tps": 1326.2, "ttft_ms": 48.3, "first": 11}, "512": {"tps": 1296.5, "ttft_ms": 394.9, "first": 406}, "2048": {"tps": 1261.7, "ttft_ms": 1623.2, "first": 466}}
+[NVIDIA L4] fork mtp=0: {"64": {"tps": 371.4494654610036, "first": 11}, "512": {"tps": 769.2423263570666, "first": 406}, "2048": {"tps": 798.5628987209346, "first": 466}}
+[NVIDIA L4] fork mtp=1: {"64": {"tps": 294.61182590282414, "first": 11}, "512": {"tps": 685.9537570705488, "first": 406}, "2048": {"tps": 738.3764299283292, "first": 466}}
+# r_long_l4.log
+######## long 
+===== NVIDIA L4
+  cur L=4096 RES 3 88.519 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6675
+  cur L=16384 RES 3 85.027 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6947
+  cur L=32000 RES 3 75.734 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7491
+round 0 cur          L=4096/D0 38.226  L=4096/D0/MiB 6113.000  L=4096/D3 88.519  L=4096/D3/MiB 6675.000  L=16384/D0 36.597  L=16384/D0/MiB 6369.000  L=16384/D3 85.027  L=16384/D3/MiB 6947.000  L=32000/D0 34.095  L=32000/D0/MiB 6881.000  L=32000/D3 75.734  L=32000/D3/MiB 7491.000
+  cur L=4096 RES 3 87.638 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6675
+  cur L=16384 RES 3 84.790 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6947
+  cur L=32000 RES 3 75.453 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7491
+round 1 cur          L=4096/D0 38.135  L=4096/D0/MiB 6113.000  L=4096/D3 87.638  L=4096/D3/MiB 6675.000  L=16384/D0 36.461  L=16384/D0/MiB 6369.000  L=16384/D3 84.790  L=16384/D3/MiB 6947.000  L=32000/D0 34.061  L=32000/D0/MiB 6881.000  L=32000/D3 75.453  L=32000/D3/MiB 7491.000
+median long-context decode tok/s [NVIDIA L4]:
+  cur          L=16384/D0 36.597  L=16384/D0/MiB 6369.000  L=16384/D3 85.027  L=16384/D3/MiB 6947.000  L=32000/D0 34.095  L=32000/D0/MiB 6881.000  L=32000/D3 75.734  L=32000/D3/MiB 7491.000  L=4096/D0 38.226  L=4096/D0/MiB 6113.000  L=4096/D3 88.519  L=4096/D3/MiB 6675.000
+######## long exit 0
+######## fork_long 
+===== NVIDIA L4
+fork KV f16   depth   4096: tg64 34.850666 tok/s  peak VRAM 6647 MiB
+fork KV f16   depth  16384: tg64 31.011084 tok/s  peak VRAM 7427 MiB
+fork KV f16   depth  32000: tg64 27.864689 tok/s  peak VRAM 8419 MiB
+fork KV q8_0  depth   4096: tg64 35.032747 tok/s  peak VRAM 6521 MiB
+fork KV q8_0  depth  16384: tg64 32.913384 tok/s  peak VRAM 6941 MiB
+fork KV q8_0  depth  32000: tg64 30.442023 tok/s  peak VRAM 7475 MiB
+######## fork_long exit 0
+# r_paired_a10.log
+GPU NVIDIA A10, 23028 MiB
+[NVIDIA A10, 23028 MiB] rep0 fork_plain: {"decode_tps": 61.354459514377915, "prefill_tps": 127.49498468524101, "vram_mib": 6329}
+[NVIDIA A10, 23028 MiB] rep0 fork_plain_ub64: {"decode_tps": 61.27237916206039, "prefill_tps": 133.54958712260174, "vram_mib": 6193}
+[NVIDIA A10, 23028 MiB] rep0 ours_plain: {"decode_tps": 69.81258514638559, "prefill_tps": 547.718827069665, "accept": 0.0, "tok_per_round": 1.0, "vram_mib": 6073}
+[NVIDIA A10, 23028 MiB] rep0 fork_mtp_p0.1: {"decode_tps": 99.67715814441502, "prefill_tps": 104.44284774120322, "vram_mib": 7141}
+[NVIDIA A10, 23028 MiB] rep0 fork_mtp_p0: {"decode_tps": 97.52698388781081, "prefill_tps": 68.42042786673349, "vram_mib": 7149}
+[NVIDIA A10, 23028 MiB] rep0 fork_mtp_p0_ub64: {"decode_tps": 99.41883477397438, "prefill_tps": 113.77624735778653, "vram_mib": 6909}
+[NVIDIA A10, 23028 MiB] rep0 ours_mtp3: {"decode_tps": 128.3710650502097, "prefill_tps": 668.1166203347934, "accept": 0.6294046172539489, "tok_per_round": 2.8368794326241136, "vram_mib": 6631}
+[NVIDIA A10, 23028 MiB] rep1 fork_plain: {"decode_tps": 61.00091676752786, "prefill_tps": 139.20592245726965, "vram_mib": 6329}
+[NVIDIA A10, 23028 MiB] rep1 fork_plain_ub64: {"decode_tps": 60.712413115793666, "prefill_tps": 115.25456678863284, "vram_mib": 6193}
+[NVIDIA A10, 23028 MiB] rep1 ours_plain: {"decode_tps": 69.7194759466887, "prefill_tps": 695.5538886326943, "accept": 0.0, "tok_per_round": 1.0, "vram_mib": 6073}
+[NVIDIA A10, 23028 MiB] rep1 fork_mtp_p0.1: {"decode_tps": 98.259323796529, "prefill_tps": 96.54609261678296, "vram_mib": 7141}
+[NVIDIA A10, 23028 MiB] rep1 fork_mtp_p0: {"decode_tps": 99.37519090905815, "prefill_tps": 101.45595405878822, "vram_mib": 7141}
+[NVIDIA A10, 23028 MiB] rep1 fork_mtp_p0_ub64: {"decode_tps": 99.69259787445412, "prefill_tps": 132.14792925786998, "vram_mib": 6901}
+[NVIDIA A10, 23028 MiB] rep1 ours_mtp3: {"decode_tps": 128.1603662651443, "prefill_tps": 667.5192229546589, "accept": 0.6212664277180406, "tok_per_round": 2.857142857142857, "vram_mib": 6631}
+SUMMARY {"fork_plain": {"decode_tps": 61.354459514377915, "prefill_tps": 139.20592245726965, "vram_mib": 6329}, "fork_plain_ub64": {"decode_tps": 61.27237916206039, "prefill_tps": 133.54958712260174, "vram_mib": 6193}, "ours_plain": {"decode_tps": 69.81258514638559, "prefill_tps": 695.5538886326943, "vram_mib": 6073}, "fork_mtp_p0.1": {"decode_tps": 99.67715814441502, "prefill_tps": 104.44284774120322, "vram_mib": 7141}, "fork_mtp_p0": {"decode_tps": 99.37519090905815, "prefill_tps": 101.45595405878822, "vram_mib": 7149}, "fork_mtp_p0_ub64": {"decode_tps": 99.69259787445412, "prefill_tps": 132.14792925786998, "vram_mib": 6909}, "ours_mtp3": {"decode_tps": 128.3710650502097, "prefill_tps": 668.1166203347934, "vram_mib": 6631}}
+# r_prefill_a10.log
+GPU NVIDIA A10 tokens 2048
+[NVIDIA A10] ours mtp=0 ctx=4096 peak_vram_mib=6071: {"64": {"tps": 1427.8, "ttft_ms": 44.8, "first": 11}, "512": {"tps": 1645.7, "ttft_ms": 311.1, "first": 406}, "2048": {"tps": 1614.1, "ttft_ms": 1268.8, "first": 466}}
+[NVIDIA A10] ours mtp=1 ctx=4096 peak_vram_mib=6629: {"64": {"tps": 1575.2, "ttft_ms": 40.6, "first": 11}, "512": {"tps": 1554.8, "ttft_ms": 329.3, "first": 406}, "2048": {"tps": 1525.0, "ttft_ms": 1342.9, "first": 466}}
+[NVIDIA A10] fork mtp=0: {"64": {"tps": 513.767359717428, "first": 11}, "512": {"tps": 918.110628744394, "first": 406}, "2048": {"tps": 949.6847909000907, "first": 466}}
+[NVIDIA A10] fork mtp=1: {"64": {"tps": 410.0487573600548, "first": 11}, "512": {"tps": 843.5189898860096, "first": 406}, "2048": {"tps": 902.0142930507021, "first": 466}}
+# r_long_a10.log
+######## long 
+===== NVIDIA A10G
+  cur L=4096 RES 3 155.255 rounds 20 drafts/round 2.85 accepted/round 2.25 vram_mib 6711
+  cur L=16384 RES 3 148.891 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6983
+  cur L=32000 RES 3 131.653 rounds 21 drafts/round 2.81 accepted/round 2.05 vram_mib 7527
+round 0 cur          L=4096/D0 69.190  L=4096/D0/MiB 6149.000  L=4096/D3 155.255  L=4096/D3/MiB 6711.000  L=16384/D0 66.268  L=16384/D0/MiB 6405.000  L=16384/D3 148.891  L=16384/D3/MiB 6983.000  L=32000/D0 61.881  L=32000/D0/MiB 6917.000  L=32000/D3 131.653  L=32000/D3/MiB 7527.000
+  cur L=4096 RES 3 155.158 rounds 20 drafts/round 2.85 accepted/round 2.25 vram_mib 6711
+  cur L=16384 RES 3 148.831 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6983
+  cur L=32000 RES 3 132.485 rounds 21 drafts/round 2.76 accepted/round 2.05 vram_mib 7527
+round 1 cur          L=4096/D0 69.120  L=4096/D0/MiB 6149.000  L=4096/D3 155.158  L=4096/D3/MiB 6711.000  L=16384/D0 66.219  L=16384/D0/MiB 6405.000  L=16384/D3 148.831  L=16384/D3/MiB 6983.000  L=32000/D0 61.849  L=32000/D0/MiB 6917.000  L=32000/D3 132.485  L=32000/D3/MiB 7527.000
+median long-context decode tok/s [NVIDIA A10G]:
+  cur          L=16384/D0 66.268  L=16384/D0/MiB 6405.000  L=16384/D3 148.891  L=16384/D3/MiB 6983.000  L=32000/D0 61.881  L=32000/D0/MiB 6917.000  L=32000/D3 132.485  L=32000/D3/MiB 7527.000  L=4096/D0 69.190  L=4096/D0/MiB 6149.000  L=4096/D3 155.255  L=4096/D3/MiB 6711.000
+######## long exit 0
+######## fork_long 
+===== NVIDIA A10G
+fork KV f16   depth   4096: tg64 62.433523 tok/s  peak VRAM 6717 MiB
+fork KV f16   depth  16384: tg64 56.899449 tok/s  peak VRAM 7497 MiB
+fork KV f16   depth  32000: tg64 50.909448 tok/s  peak VRAM 8489 MiB
+fork KV q8_0  depth   4096: tg64 61.384777 tok/s  peak VRAM 6591 MiB
+fork KV q8_0  depth  16384: tg64 55.896390 tok/s  peak VRAM 7011 MiB
+fork KV q8_0  depth  32000: tg64 49.785145 tok/s  peak VRAM 7545 MiB
+######## fork_long exit 0
+# r_paired_5090.log
+GPU NVIDIA GeForce RTX 5090, 32607 MiB
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep0 fork_plain: {"decode_tps": 172.8427336374645, "prefill_tps": 99.50212970522195, "vram_mib": 6666}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep0 fork_plain_ub64: {"decode_tps": 173.30688381441522, "prefill_tps": 103.46714668774239, "vram_mib": 6530}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep0 ours_plain: {"decode_tps": 228.78711053290297, "prefill_tps": 1691.4381466825953, "accept": 0.0, "tok_per_round": 1.0, "vram_mib": 6228}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep0 fork_mtp_p0.1: {"decode_tps": 253.47739298501318, "prefill_tps": 90.95053167708397, "vram_mib": 7494}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep0 fork_mtp_p0: {"decode_tps": 254.0459194350527, "prefill_tps": 91.60551354823473, "vram_mib": 7494}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep0 fork_mtp_p0_ub64: {"decode_tps": 255.09203561212362, "prefill_tps": 91.98959076823499, "vram_mib": 7254}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep0 ours_mtp3: {"decode_tps": 431.261828632234, "prefill_tps": 2199.7841636009325, "accept": 0.64625, "tok_per_round": 2.8204225352112675, "vram_mib": 6694}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep1 fork_plain: {"decode_tps": 172.80793672291782, "prefill_tps": 106.0773367687054, "vram_mib": 6666}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep1 fork_plain_ub64: {"decode_tps": 170.33660429295088, "prefill_tps": 102.80878556812382, "vram_mib": 6530}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep1 ours_plain: {"decode_tps": 234.06520082654407, "prefill_tps": 2224.681662312646, "accept": 0.0, "tok_per_round": 1.0, "vram_mib": 6228}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep1 fork_mtp_p0.1: {"decode_tps": 256.08366765589653, "prefill_tps": 88.37223663742576, "vram_mib": 7494}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep1 fork_mtp_p0: {"decode_tps": 247.8756284034486, "prefill_tps": 83.16808269512686, "vram_mib": 7494}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep1 fork_mtp_p0_ub64: {"decode_tps": 255.22395583094226, "prefill_tps": 94.28453938026658, "vram_mib": 7254}
+[NVIDIA GeForce RTX 5090, 32607 MiB] rep1 ours_mtp3: {"decode_tps": 430.3494368874375, "prefill_tps": 2152.1082583366147, "accept": 0.6283292978208233, "tok_per_round": 2.8404255319148937, "vram_mib": 6694}
+SUMMARY {"fork_plain": {"decode_tps": 172.8427336374645, "prefill_tps": 106.0773367687054, "vram_mib": 6666}, "fork_plain_ub64": {"decode_tps": 173.30688381441522, "prefill_tps": 103.46714668774239, "vram_mib": 6530}, "ours_plain": {"decode_tps": 234.06520082654407, "prefill_tps": 2224.681662312646, "vram_mib": 6228}, "fork_mtp_p0.1": {"decode_tps": 256.08366765589653, "prefill_tps": 90.95053167708397, "vram_mib": 7494}, "fork_mtp_p0": {"decode_tps": 254.0459194350527, "prefill_tps": 91.60551354823473, "vram_mib": 7494}, "fork_mtp_p0_ub64": {"decode_tps": 255.22395583094226, "prefill_tps": 94.28453938026658, "vram_mib": 7254}, "ours_mtp3": {"decode_tps": 431.261828632234, "prefill_tps": 2199.7841636009325, "vram_mib": 6694}}
+# r_prefill_5090.log
+GPU NVIDIA GeForce RTX 5090 tokens 2048
+[NVIDIA GeForce RTX 5090] ours mtp=0 ctx=4096 peak_vram_mib=6228: {"64": {"tps": 5104.3, "ttft_ms": 12.5, "first": 11}, "512": {"tps": 6259.6, "ttft_ms": 81.8, "first": 406}, "2048": {"tps": 6172.4, "ttft_ms": 331.8, "first": 466}}
+[NVIDIA GeForce RTX 5090] ours mtp=1 ctx=4096 peak_vram_mib=6694: {"64": {"tps": 4945.7, "ttft_ms": 12.9, "first": 11}, "512": {"tps": 6030.6, "ttft_ms": 84.9, "first": 406}, "2048": {"tps": 5958.2, "ttft_ms": 343.7, "first": 466}}
+[NVIDIA GeForce RTX 5090] fork mtp=0: {"64": {"tps": 436.97042939172354, "first": 11}, "512": {"tps": 3380.385839352445, "first": 406}, "2048": {"tps": 3636.4734020735714, "first": 466}}
+[NVIDIA GeForce RTX 5090] fork mtp=1: {"64": {"tps": 398.75637854441464, "first": 11}, "512": {"tps": 1961.7685036534108, "first": 406}, "2048": {"tps": 2684.690447850412, "first": 466}}
+# r_long_5090.log
+######## long 
+===== NVIDIA GeForce RTX 5090
+  cur L=4096 RES 3 465.010 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 6762
+  cur L=16384 RES 3 451.332 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7034
+  cur L=32000 RES 3 398.842 rounds 21 drafts/round 2.90 accepted/round 2.05 vram_mib 7578
+  cur L=64000 RES 3 344.401 rounds 22 drafts/round 2.86 accepted/round 1.95 vram_mib 8734
+round 0 cur          L=4096/D0 221.412  L=4096/D0/MiB 6292.000  L=4096/D3 465.010  L=4096/D3/MiB 6762.000  L=16384/D0 210.676  L=16384/D0/MiB 6548.000  L=16384/D3 451.332  L=16384/D3/MiB 7034.000  L=32000/D0 196.537  L=32000/D0/MiB 7060.000  L=32000/D3 398.842  L=32000/D3/MiB 7578.000  L=64000/D0 172.912  L=64000/D0/MiB 8148.000  L=64000/D3 344.401  L=64000/D3/MiB 8734.000
+  cur L=4096 RES 3 457.136 rounds 20 drafts/round 2.85 accepted/round 2.20 vram_mib 6762
+  cur L=16384 RES 3 448.724 rounds 20 drafts/round 2.90 accepted/round 2.20 vram_mib 7034
+  cur L=32000 RES 3 402.526 rounds 21 drafts/round 2.90 accepted/round 2.05 vram_mib 7578
+  cur L=64000 RES 3 357.301 rounds 22 drafts/round 2.50 accepted/round 1.95 vram_mib 8734
+round 1 cur          L=4096/D0 222.136  L=4096/D0/MiB 6292.000  L=4096/D3 457.136  L=4096/D3/MiB 6762.000  L=16384/D0 209.743  L=16384/D0/MiB 6548.000  L=16384/D3 448.724  L=16384/D3/MiB 7034.000  L=32000/D0 195.118  L=32000/D0/MiB 7060.000  L=32000/D3 402.526  L=32000/D3/MiB 7578.000  L=64000/D0 173.322  L=64000/D0/MiB 8148.000  L=64000/D3 357.301  L=64000/D3/MiB 8734.000
+median long-context decode tok/s [NVIDIA GeForce RTX 5090]:
+  cur          L=16384/D0 210.676  L=16384/D0/MiB 6548.000  L=16384/D3 451.332  L=16384/D3/MiB 7034.000  L=32000/D0 196.537  L=32000/D0/MiB 7060.000  L=32000/D3 402.526  L=32000/D3/MiB 7578.000  L=4096/D0 222.136  L=4096/D0/MiB 6292.000  L=4096/D3 465.010  L=4096/D3/MiB 6762.000  L=64000/D0 173.322  L=64000/D0/MiB 8148.000  L=64000/D3 357.301  L=64000/D3/MiB 8734.000
+######## long exit 0
+######## fork_long 
+===== NVIDIA GeForce RTX 5090
+fork KV f16   depth   4096: tg64 165.938037 tok/s  peak VRAM 7058 MiB
+fork KV f16   depth  16384: tg64 148.077468 tok/s  peak VRAM 7838 MiB
+fork KV f16   depth  32000: tg64 134.275558 tok/s  peak VRAM 8830 MiB
+fork KV f16   depth  64000: tg64 116.271530 tok/s  peak VRAM 10860 MiB
+fork KV q8_0  depth   4096: tg64 158.871392 tok/s  peak VRAM 6932 MiB
+fork KV q8_0  depth  16384: tg64 151.415396 tok/s  peak VRAM 7352 MiB
+fork KV q8_0  depth  32000: tg64 143.608248 tok/s  peak VRAM 7886 MiB
+fork KV q8_0  depth  64000: tg64 127.863829 tok/s  peak VRAM 8980 MiB
+######## fork_long exit 0

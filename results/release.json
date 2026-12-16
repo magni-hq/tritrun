@@ -2,235 +2,639 @@
  "decode": [
   {
    "gpu": "T4",
-   "fork_plain": 33.1,
-   "ours_plain": 35.6,
-   "plain_gain_pct": 7.71,
-   "fork_mtp": 46.8,
-   "ours_mtp": 60.1,
-   "mtp_gain_pct": 28.38,
+   "fork_plain": 33.4,
+   "ours_plain": 37.8,
+   "plain_gain_pct": 13.38,
+   "fork_mtp": 47.4,
+   "ours_mtp": 60.9,
+   "mtp_gain_pct": 28.32,
    "fork_plain_vram": 6038,
-   "ours_plain_vram": 6024,
+   "ours_plain_vram": 5994,
    "fork_mtp_vram": 6738,
-   "ours_mtp_vram": 6396,
-   "mtp_vram_saving_pct": 5.08,
-   "tok_per_round": 2.81
+   "ours_mtp_vram": 6474,
+   "mtp_vram_saving_pct": 3.92,
+   "tok_per_round": 2.3
   },
   {
    "gpu": "L4",
-   "fork_plain": 36.0,
-   "ours_plain": 38.8,
-   "plain_gain_pct": 7.61,
-   "fork_mtp": 63.7,
-   "ours_mtp": 73.7,
-   "mtp_gain_pct": 15.74,
-   "fork_plain_vram": 6145,
-   "ours_plain_vram": 6115,
-   "fork_mtp_vram": 6853,
-   "ours_mtp_vram": 6487,
-   "mtp_vram_saving_pct": 5.34,
-   "tok_per_round": 2.79
+   "fork_plain": 36.1,
+   "ours_plain": 39.8,
+   "plain_gain_pct": 10.4,
+   "fork_mtp": 63.6,
+   "ours_mtp": 80.4,
+   "mtp_gain_pct": 26.57,
+   "fork_plain_vram": 6140,
+   "ours_plain_vram": 6046,
+   "fork_mtp_vram": 6848,
+   "ours_mtp_vram": 6604,
+   "mtp_vram_saving_pct": 3.56,
+   "tok_per_round": 2.86
   },
   {
    "gpu": "A10",
-   "fork_plain": 61.6,
-   "ours_plain": 66.4,
-   "plain_gain_pct": 7.77,
-   "fork_mtp": 99.5,
-   "ours_mtp": 112.7,
-   "mtp_gain_pct": 13.18,
-   "fork_plain_vram": 6191,
-   "ours_plain_vram": 6153,
-   "fork_mtp_vram": 6899,
-   "ours_mtp_vram": 6525,
-   "mtp_vram_saving_pct": 5.42,
-   "tok_per_round": 2.8
+   "fork_plain": 61.4,
+   "ours_plain": 69.8,
+   "plain_gain_pct": 13.79,
+   "fork_mtp": 99.7,
+   "ours_mtp": 128.4,
+   "mtp_gain_pct": 28.77,
+   "fork_plain_vram": 6193,
+   "ours_plain_vram": 6073,
+   "fork_mtp_vram": 6909,
+   "ours_mtp_vram": 6631,
+   "mtp_vram_saving_pct": 4.02,
+   "tok_per_round": 2.85
   },
   {
    "gpu": "RTX 5090",
-   "fork_plain": 161.8,
-   "ours_plain": 179.3,
-   "plain_gain_pct": 10.81,
-   "fork_mtp": 241.4,
-   "ours_mtp": 323.6,
-   "mtp_gain_pct": 34.03,
-   "fork_plain_vram": 6562,
-   "ours_plain_vram": 6418,
-   "fork_mtp_vram": 7284,
-   "ours_mtp_vram": 6790,
-   "mtp_vram_saving_pct": 6.78,
-   "tok_per_round": 2.78
+   "fork_plain": 173.3,
+   "ours_plain": 234.1,
+   "plain_gain_pct": 35.06,
+   "fork_mtp": 256.1,
+   "ours_mtp": 431.3,
+   "mtp_gain_pct": 68.41,
+   "fork_plain_vram": 6530,
+   "ours_plain_vram": 6228,
+   "fork_mtp_vram": 7254,
+   "ours_mtp_vram": 6694,
+   "mtp_vram_saving_pct": 7.72,
+   "tok_per_round": 2.83
   }
  ],
  "prefill": [
   {
    "gpu": "T4",
-   "fork_64": 208,
-   "ours_64": 352,
-   "gain_64_pct": 69.63,
-   "fork_512": 331,
-   "ours_512": 412,
-   "gain_512_pct": 24.45,
-   "fork_2048": 341,
-   "ours_2048": 403,
-   "gain_2048_pct": 18.19
+   "fork_64": 201,
+   "ours_64": 579,
+   "gain_64_pct": 188.76,
+   "fork_512": 321,
+   "ours_512": 635,
+   "gain_512_pct": 97.52,
+   "fork_2048": 329,
+   "ours_2048": 622,
+   "gain_2048_pct": 88.91
   },
   {
    "gpu": "L4",
-   "fork_64": 367,
-   "ours_64": 745,
-   "gain_64_pct": 103.17,
-   "fork_512": 741,
-   "ours_512": 827,
-   "gain_512_pct": 11.51,
-   "fork_2048": 788,
-   "ours_2048": 811,
-   "gain_2048_pct": 2.96
+   "fork_64": 371,
+   "ours_64": 1140,
+   "gain_64_pct": 206.91,
+   "fork_512": 769,
+   "ours_512": 1343,
+   "gain_512_pct": 74.63,
+   "fork_2048": 799,
+   "ours_2048": 1328,
+   "gain_2048_pct": 66.34
   },
   {
    "gpu": "A10",
-   "fork_64": 500,
-   "ours_64": 998,
-   "gain_64_pct": 99.43,
-   "fork_512": 913,
-   "ours_512": 994,
-   "gain_512_pct": 8.91,
-   "fork_2048": 951,
-   "ours_2048": 966,
-   "gain_2048_pct": 1.56
+   "fork_64": 514,
+   "ours_64": 1428,
+   "gain_64_pct": 177.91,
+   "fork_512": 918,
+   "ours_512": 1646,
+   "gain_512_pct": 79.25,
+   "fork_2048": 950,
+   "ours_2048": 1614,
+   "gain_2048_pct": 69.96
   },
   {
    "gpu": "RTX 5090",
-   "fork_64": 553,
-   "ours_64": 3461,
-   "gain_64_pct": 525.94,
-   "fork_512": 2899,
-   "ours_512": 4043,
-   "gain_512_pct": 39.48,
-   "fork_2048": 3174,
-   "ours_2048": 3531,
-   "gain_2048_pct": 11.24
+   "fork_64": 437,
+   "ours_64": 5104,
+   "gain_64_pct": 1068.11,
+   "fork_512": 3380,
+   "ours_512": 6260,
+   "gain_512_pct": 85.17,
+   "fork_2048": 3636,
+   "ours_2048": 6172,
+   "gain_2048_pct": 69.74
+  }
+ ],
+ "long": [
+  {
+   "gpu": "T4",
+   "L": 4096,
+   "ctx_label": "4K",
+   "fork_f16": 27.6,
+   "fork_q8": 26.1,
+   "ours_plain": 34.0,
+   "ours_mtp": 54.4,
+   "plain_gain_pct": 23.18,
+   "fork_f16_mib": 6546,
+   "fork_q8_mib": 6420,
+   "ours_plain_mib": 6058,
+   "ours_mtp_mib": 6542,
+   "kv": "FP16"
+  },
+  {
+   "gpu": "T4",
+   "L": 16384,
+   "ctx_label": "16K",
+   "fork_f16": 26.9,
+   "fork_q8": 20.1,
+   "ours_plain": 30.8,
+   "ours_mtp": 51.6,
+   "plain_gain_pct": 14.79,
+   "fork_f16_mib": 7326,
+   "fork_q8_mib": 6840,
+   "ours_plain_mib": 6314,
+   "ours_mtp_mib": 6814,
+   "kv": "8-bit"
+  },
+  {
+   "gpu": "T4",
+   "L": 32000,
+   "ctx_label": "32K",
+   "fork_f16": 24.2,
+   "fork_q8": 14.5,
+   "ours_plain": 27.8,
+   "ours_mtp": 49.0,
+   "plain_gain_pct": 14.97,
+   "fork_f16_mib": 8318,
+   "fork_q8_mib": 7374,
+   "ours_plain_mib": 6826,
+   "ours_mtp_mib": 7358,
+   "kv": "8-bit"
+  },
+  {
+   "gpu": "L4",
+   "L": 4096,
+   "ctx_label": "4K",
+   "fork_f16": 34.9,
+   "fork_q8": 35.0,
+   "ours_plain": 38.2,
+   "ours_mtp": 88.5,
+   "plain_gain_pct": 9.12,
+   "fork_f16_mib": 6647,
+   "fork_q8_mib": 6521,
+   "ours_plain_mib": 6113,
+   "ours_mtp_mib": 6675,
+   "kv": "FP16"
+  },
+  {
+   "gpu": "L4",
+   "L": 16384,
+   "ctx_label": "16K",
+   "fork_f16": 31.0,
+   "fork_q8": 32.9,
+   "ours_plain": 36.6,
+   "ours_mtp": 85.0,
+   "plain_gain_pct": 11.19,
+   "fork_f16_mib": 7427,
+   "fork_q8_mib": 6941,
+   "ours_plain_mib": 6369,
+   "ours_mtp_mib": 6947,
+   "kv": "8-bit"
+  },
+  {
+   "gpu": "L4",
+   "L": 32000,
+   "ctx_label": "32K",
+   "fork_f16": 27.9,
+   "fork_q8": 30.4,
+   "ours_plain": 34.1,
+   "ours_mtp": 75.7,
+   "plain_gain_pct": 12.0,
+   "fork_f16_mib": 8419,
+   "fork_q8_mib": 7475,
+   "ours_plain_mib": 6881,
+   "ours_mtp_mib": 7491,
+   "kv": "8-bit"
+  },
+  {
+   "gpu": "A10",
+   "L": 4096,
+   "ctx_label": "4K",
+   "fork_f16": 62.4,
+   "fork_q8": 61.4,
+   "ours_plain": 69.2,
+   "ours_mtp": 155.3,
+   "plain_gain_pct": 10.82,
+   "fork_f16_mib": 6717,
+   "fork_q8_mib": 6591,
+   "ours_plain_mib": 6149,
+   "ours_mtp_mib": 6711,
+   "kv": "FP16"
+  },
+  {
+   "gpu": "A10",
+   "L": 16384,
+   "ctx_label": "16K",
+   "fork_f16": 56.9,
+   "fork_q8": 55.9,
+   "ours_plain": 66.3,
+   "ours_mtp": 148.9,
+   "plain_gain_pct": 16.47,
+   "fork_f16_mib": 7497,
+   "fork_q8_mib": 7011,
+   "ours_plain_mib": 6405,
+   "ours_mtp_mib": 6983,
+   "kv": "8-bit"
+  },
+  {
+   "gpu": "A10",
+   "L": 32000,
+   "ctx_label": "32K",
+   "fork_f16": 50.9,
+   "fork_q8": 49.8,
+   "ours_plain": 61.9,
+   "ours_mtp": 132.5,
+   "plain_gain_pct": 21.55,
+   "fork_f16_mib": 8489,
+   "fork_q8_mib": 7545,
+   "ours_plain_mib": 6917,
+   "ours_mtp_mib": 7527,
+   "kv": "8-bit"
+  },
+  {
+   "gpu": "RTX 5090",
+   "L": 4096,
+   "ctx_label": "4K",
+   "fork_f16": 165.9,
+   "fork_q8": 158.9,
+   "ours_plain": 222.1,
+   "ours_mtp": 465.0,
+   "plain_gain_pct": 33.87,
+   "fork_f16_mib": 7058,
+   "fork_q8_mib": 6932,
+   "ours_plain_mib": 6292,
+   "ours_mtp_mib": 6762,
+   "kv": "FP16"
+  },
+  {
+   "gpu": "RTX 5090",
+   "L": 16384,
+   "ctx_label": "16K",
+   "fork_f16": 148.1,
+   "fork_q8": 151.4,
+   "ours_plain": 210.7,
+   "ours_mtp": 451.3,
+   "plain_gain_pct": 39.14,
+   "fork_f16_mib": 7838,
+   "fork_q8_mib": 7352,
+   "ours_plain_mib": 6548,
+   "ours_mtp_mib": 7034,
+   "kv": "8-bit"
+  },
+  {
+   "gpu": "RTX 5090",
+   "L": 32000,
+   "ctx_label": "32K",
+   "fork_f16": 134.3,
+   "fork_q8": 143.6,
+   "ours_plain": 196.5,
+   "ours_mtp": 402.5,
+   "plain_gain_pct": 36.86,
+   "fork_f16_mib": 8830,
+   "fork_q8_mib": 7886,
+   "ours_plain_mib": 7060,
+   "ours_mtp_mib": 7578,
+   "kv": "8-bit"
+  },
+  {
+   "gpu": "RTX 5090",
+   "L": 64000,
+   "ctx_label": "64K",
+   "fork_f16": 116.3,
+   "fork_q8": 127.9,
+   "ours_plain": 173.3,
+   "ours_mtp": 357.3,
+   "plain_gain_pct": 35.55,
+   "fork_f16_mib": 10860,
+   "fork_q8_mib": 8980,
+   "ours_plain_mib": 8148,
+   "ours_mtp_mib": 8734,
+   "kv": "8-bit"
+  }
+ ],
+ "vram": [
+  {
+   "gpu": "T4",
+   "ctx": 4096,
+   "ctx_label": "4K",
+   "fork_plain": 6170,
+   "ours_plain": 5994,
+   "fork_mtp": 6996,
+   "ours_mtp": 6474,
+   "mtp_saving_mib": 522,
+   "plain_saving_mib": 176
+  },
+  {
+   "gpu": "T4",
+   "ctx": 8192,
+   "ctx_label": "8K",
+   "fork_plain": 6430,
+   "ours_plain": 5994,
+   "fork_mtp": 7276,
+   "ours_mtp": 6474,
+   "mtp_saving_mib": 802,
+   "plain_saving_mib": 436
+  },
+  {
+   "gpu": "T4",
+   "ctx": 32768,
+   "ctx_label": "32K",
+   "fork_plain": 7990,
+   "ours_plain": 6058,
+   "fork_mtp": 8932,
+   "ours_mtp": 6542,
+   "mtp_saving_mib": 2390,
+   "plain_saving_mib": 1932
+  },
+  {
+   "gpu": "L4",
+   "ctx": 4096,
+   "ctx_label": "4K",
+   "fork_plain": 6279,
+   "ours_plain": 6047,
+   "fork_mtp": 7095,
+   "ours_mtp": 6605,
+   "mtp_saving_mib": 490,
+   "plain_saving_mib": 232
+  },
+  {
+   "gpu": "L4",
+   "ctx": 8192,
+   "ctx_label": "8K",
+   "fork_plain": 6539,
+   "ours_plain": 6047,
+   "fork_mtp": 7375,
+   "ours_mtp": 6605,
+   "mtp_saving_mib": 770,
+   "plain_saving_mib": 492
+  },
+  {
+   "gpu": "L4",
+   "ctx": 32768,
+   "ctx_label": "32K",
+   "fork_plain": 8099,
+   "ours_plain": 6111,
+   "fork_mtp": 9031,
+   "ours_mtp": 6675,
+   "mtp_saving_mib": 2356,
+   "plain_saving_mib": 1988
+  },
+  {
+   "gpu": "A10",
+   "ctx": 4096,
+   "ctx_label": "4K",
+   "fork_plain": 6355,
+   "ours_plain": 6085,
+   "fork_mtp": 7179,
+   "ours_mtp": 6643,
+   "mtp_saving_mib": 536,
+   "plain_saving_mib": 270
+  },
+  {
+   "gpu": "A10",
+   "ctx": 8192,
+   "ctx_label": "8K",
+   "fork_plain": 6615,
+   "ours_plain": 6085,
+   "fork_mtp": 7451,
+   "ours_mtp": 6643,
+   "mtp_saving_mib": 808,
+   "plain_saving_mib": 530
+  },
+  {
+   "gpu": "A10",
+   "ctx": 32768,
+   "ctx_label": "32K",
+   "fork_plain": 8175,
+   "ours_plain": 6149,
+   "fork_mtp": 9107,
+   "ours_mtp": 6713,
+   "mtp_saving_mib": 2394,
+   "plain_saving_mib": 2026
+  },
+  {
+   "gpu": "RTX 5090",
+   "ctx": 4096,
+   "ctx_label": "4K",
+   "fork_plain": 6708,
+   "ours_plain": 6228,
+   "fork_mtp": 7544,
+   "ours_mtp": 6692,
+   "mtp_saving_mib": 852,
+   "plain_saving_mib": 480
+  },
+  {
+   "gpu": "RTX 5090",
+   "ctx": 8192,
+   "ctx_label": "8K",
+   "fork_plain": 6968,
+   "ours_plain": 6228,
+   "fork_mtp": 7824,
+   "ours_mtp": 6692,
+   "mtp_saving_mib": 1132,
+   "plain_saving_mib": 740
+  },
+  {
+   "gpu": "RTX 5090",
+   "ctx": 32768,
+   "ctx_label": "32K",
+   "fork_plain": 8528,
+   "ours_plain": 6292,
+   "fork_mtp": 9480,
+   "ours_mtp": 6760,
+   "mtp_saving_mib": 2720,
+   "plain_saving_mib": 2236
   }
  ],
  "sources": {
-  "T4": [
-   "paired_graphs.log",
-   "m_paired_t4.log",
-   "m_prefill_t4.log"
-  ],
-  "L4": [
-   "paired_graphs.log",
-   "m_paired_l4.log",
-   "m_prefill_l4.log"
-  ],
-  "A10": [
-   "paired_graphs.log",
-   "m_paired_a10.log",
-   "m_pre_ab_a10.log"
-  ],
-  "RTX 5090": [
-   "rtx5090_graphs.log",
-   "f_paired.log",
-   "f_prefill.log"
-  ]
+  "decode": "release3.log: r_paired_*",
+  "prefill": "release3.log: r_prefill_*",
+  "long": "release3.log: r_long_*",
+  "vram": "integrate3.log: summary, peak VRAM MiB"
  },
  "decode_rows": [
   {
    "gpu": "T4",
    "engine": "tritrun",
-   "plain": 35.6,
-   "mtp": 60.1
+   "plain": 37.8,
+   "mtp": 60.9
   },
   {
    "gpu": "L4",
    "engine": "tritrun",
-   "plain": 38.8,
-   "mtp": 73.7
+   "plain": 39.8,
+   "mtp": 80.4
   },
   {
    "gpu": "A10",
    "engine": "tritrun",
-   "plain": 66.4,
-   "mtp": 112.7
+   "plain": 69.8,
+   "mtp": 128.4
   },
   {
    "gpu": "RTX 5090",
    "engine": "tritrun",
-   "plain": 179.3,
-   "mtp": 323.6
+   "plain": 234.1,
+   "mtp": 431.3
   },
   {
    "gpu": "T4",
    "engine": "PrismML llama.cpp fork",
-   "plain": 33.1,
-   "mtp": 46.8
+   "plain": 33.4,
+   "mtp": 47.4
   },
   {
    "gpu": "L4",
    "engine": "PrismML llama.cpp fork",
-   "plain": 36.0,
-   "mtp": 63.7
+   "plain": 36.1,
+   "mtp": 63.6
   },
   {
    "gpu": "A10",
    "engine": "PrismML llama.cpp fork",
-   "plain": 61.6,
-   "mtp": 99.5
+   "plain": 61.4,
+   "mtp": 99.7
   },
   {
    "gpu": "RTX 5090",
    "engine": "PrismML llama.cpp fork",
-   "plain": 161.8,
-   "mtp": 241.4
+   "plain": 173.3,
+   "mtp": 256.1
   }
  ],
  "prefill_rows": [
   {
    "gpu": "T4",
    "engine": "tritrun",
-   "t512": 412,
-   "t2048": 403
+   "t512": 635,
+   "t2048": 622
   },
   {
    "gpu": "L4",
    "engine": "tritrun",
-   "t512": 827,
-   "t2048": 811
+   "t512": 1343,
+   "t2048": 1328
   },
   {
    "gpu": "A10",
    "engine": "tritrun",
-   "t512": 994,
-   "t2048": 966
+   "t512": 1646,
+   "t2048": 1614
   },
   {
    "gpu": "RTX 5090",
    "engine": "tritrun",
-   "t512": 4043,
-   "t2048": 3531
+   "t512": 6260,
+   "t2048": 6172
   },
   {
    "gpu": "T4",
    "engine": "PrismML llama.cpp fork",
-   "t512": 331,
-   "t2048": 341
+   "t512": 321,
+   "t2048": 329
   },
   {
    "gpu": "L4",
    "engine": "PrismML llama.cpp fork",
-   "t512": 741,
-   "t2048": 788
+   "t512": 769,
+   "t2048": 799
   },
   {
    "gpu": "A10",
    "engine": "PrismML llama.cpp fork",
-   "t512": 913,
-   "t2048": 951
+   "t512": 918,
+   "t2048": 950
   },
   {
    "gpu": "RTX 5090",
    "engine": "PrismML llama.cpp fork",
-   "t512": 2899,
-   "t2048": 3174
+   "t512": 3380,
+   "t2048": 3636
   }
- ]
+ ],
+ "long_rows": [
+  {
+   "ctx": "4K",
+   "engine": "tritrun",
+   "plain": 222.1
+  },
+  {
+   "ctx": "16K",
+   "engine": "tritrun",
+   "plain": 210.7
+  },
+  {
+   "ctx": "32K",
+   "engine": "tritrun",
+   "plain": 196.5
+  },
+  {
+   "ctx": "64K",
+   "engine": "tritrun",
+   "plain": 173.3
+  },
+  {
+   "ctx": "4K",
+   "engine": "PrismML llama.cpp fork",
+   "plain": 165.9
+  },
+  {
+   "ctx": "16K",
+   "engine": "PrismML llama.cpp fork",
+   "plain": 151.4
+  },
+  {
+   "ctx": "32K",
+   "engine": "PrismML llama.cpp fork",
+   "plain": 143.6
+  },
+  {
+   "ctx": "64K",
+   "engine": "PrismML llama.cpp fork",
+   "plain": 127.9
+  }
+ ],
+ "vram_rows": [
+  {
+   "ctx": "4K",
+   "engine": "tritrun",
+   "mtp": 6692
+  },
+  {
+   "ctx": "8K",
+   "engine": "tritrun",
+   "mtp": 6692
+  },
+  {
+   "ctx": "32K",
+   "engine": "tritrun",
+   "mtp": 6760
+  },
+  {
+   "ctx": "4K",
+   "engine": "PrismML llama.cpp fork",
+   "mtp": 7544
+  },
+  {
+   "ctx": "8K",
+   "engine": "PrismML llama.cpp fork",
+   "mtp": 7824
+  },
+  {
+   "ctx": "32K",
+   "engine": "PrismML llama.cpp fork",
+   "mtp": 9480
+  }
+ ],
+ "range": {
+  "plain_gain_min": 10.4,
+  "plain_gain_max": 35.06,
+  "mtp_gain_min": 26.57,
+  "mtp_gain_max": 68.41,
+  "pre512_ratio_min": 1.75,
+  "pre512_ratio_max": 1.98,
+  "pre2048_ratio_min": 1.66,
+  "pre2048_ratio_max": 1.89,
+  "vram_mtp_saving_min": 490,
+  "vram_mtp_saving_max": 2720,
+  "vram_plain_saving_min": 176,
+  "vram_plain_saving_max": 2236,
+  "mtp_ratio_5090": 1.68
+ }
 }
