@@ -35,3 +35,27 @@ class CostTests(unittest.TestCase):
         self.assertEqual(mtp.off, {0, 1})
         self.assertEqual((mtp.drafted, mtp.accepted), (0, 0))
         self.assertRaises(ValueError, mtp.step, [1, 2], [1, 1], [1025, 1025])
+
+    def test_mixed_slots_keep_eligible_rows_and_validate_before_commit(self):
+        from tritrun.batch_mtp import BatchMTP
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        lib = Mock()
+        lib.tr_batch_mtp_validate_plain.return_value = -1
+        e = SimpleNamespace(lib=lib, capacity=3, ctx=2048, h=None,
+                            _batch_array=list, batch_step=Mock(return_value=[9]))
+        mtp = BatchMTP(e, adaptive=True)
+        mtp.off.add(1)
+        mtp.costs[(2, 11)] = cost = _Cost()
+        cost.plain = 1.
+        mtp._draft = Mock(return_value=[[2, 3], [5, 6]])
+        args = ([1, 8, 4], [2, 1, 0], [1024, 1025, 1026])
+        self.assertRaises(ValueError, mtp.step, *args)
+        mtp._draft.assert_not_called()
+        e.batch_step.assert_not_called()
+        lib.tr_batch_mtp_validate_plain.return_value = 0
+        self.assertEqual(mtp.step(*args), [[2, 3], [9], [5, 6]])
+        mtp._draft.assert_called_once_with([1, 4], [2, 0], [1024, 1026])
+        e.batch_step.assert_called_once_with([8], [1], [1025])
+        self.assertEqual(mtp.off, {1})
+        self.assertEqual(cost.tokens, 4)

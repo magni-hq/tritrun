@@ -95,15 +95,20 @@ void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* 
     for (int i = 0; i < B; ++i) draft[i] = argmax_tok(am_host[i]);
 }
 
-int pair_step(int B, const int* ids, const int* slots, const int* pos, int* pairs, int* counts, double* probe = nullptr) {
-    if (!ids || !slots || !pos || !pairs || (!counts && !probe) || B < 1 || B > (int) lengths.size() || !pair_hidden) return -1;
+int pair_validate(int B, const int* ids, const int* slots, const int* pos, bool draft) const {
+    if (!ids || !slots || !pos || B < 1 || B > (int) lengths.size() || !pair_hidden) return -1;
     bool seen[KMAX] = {};
     for (int i = 0; i < B; ++i) {
         int s = slots[i];
         if (s < 0 || s >= (int) lengths.size() || seen[s] || pos[i] < 1 || pos[i] >= ctx - 1 ||
-            lengths[s] != pos[i] || pair_lengths[s] != pos[i] || ids[i] < 0 || ids[i] >= n_vocab) return -1;
+            lengths[s] != pos[i] || (draft && pair_lengths[s] != pos[i]) || ids[i] < 0 || ids[i] >= n_vocab) return -1;
         seen[s] = true;
     }
+    return 0;
+}
+
+int pair_step(int B, const int* ids, const int* slots, const int* pos, int* pairs, int* counts, double* probe = nullptr) {
+    if (!pairs || (!counts && !probe) || pair_validate(B, ids, slots, pos, true)) return -1;
     if (probe) {
         // Time only ordinary decode. Keeping the optional draft cache current
         // is calibration overhead, never part of the plain decode baseline.

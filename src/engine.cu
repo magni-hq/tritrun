@@ -4450,6 +4450,9 @@ void* tr_load(const char* path, int ctx, int with_mtp) {
 int tr_batch_mtp_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
     return p ? ((Engine*) p)->pair_prefill(K, tokens, slot, pos, next) : -1;
 }
+int tr_batch_mtp_validate_plain(void* p, int B, const int* tokens, const int* slots, const int* positions) {
+    return p ? ((Engine*) p)->pair_validate(B, tokens, slots, positions, false) : -1;
+}
 int tr_batch_mtp_probe(void* p, int B, const int* tokens, const int* slots, const int* positions,
                        int* next, double* seconds) {
     return p && seconds ? ((Engine*) p)->pair_step(B, tokens, slots, positions, next, nullptr, seconds) : -1;

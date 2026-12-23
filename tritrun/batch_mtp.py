@@ -64,11 +64,36 @@ class BatchMTP:
             return self._draft(tokens, slots, positions)
         if len(set(slots)) != n or any(not 1 <= p < e.ctx-1 for p in positions):
             raise ValueError("invalid draft positions or duplicate slot")
+        # A retired draft slot has stale draft KV. Keep it plain without
+        # disabling fresh requests that happen to share its next batch.
+        plain = [i for i, slot in enumerate(slots) if slot in self.off]
+        if len(plain) == n:
+            return [[t] for t in e.batch_step(tokens, slots, positions)]
+        if plain:
+            active = [i for i, slot in enumerate(slots) if slot not in self.off]
+
+            def gather(indices):
+                return tuple([column[i] for i in indices] for column in (tokens, slots, positions))
+
+            # Validate the plain subset before either subset changes state.
+            # The active call validates its own rows before committing them.
+            args = gather(plain)
+            validate = e.lib.tr_batch_mtp_validate_plain
+            ptr = ctypes.POINTER(ctypes.c_int)
+            validate.argtypes = [ctypes.c_void_p, ctypes.c_int, ptr, ptr, ptr]
+            if validate(e.h, len(plain), *(e._batch_array(x) for x in args)):
+                raise ValueError("invalid plain rows")
+            rows = [None] * n
+            for i, row in zip(active, self.step(*gather(active))):
+                rows[i] = row
+            for i, token in zip(plain, e.batch_step(*args)):
+                rows[i] = [token]
+            return rows
         key = (n, max(positions).bit_length())
         cost = self.costs.setdefault(key, _Cost())
         # Plain decode invalidates MTP history. Never re-enable such a slot
         # mid-request, even when other slots retire or the context grows.
-        if cost.disabled or self.off.intersection(slots):
+        if cost.disabled:
             rows = e.batch_step(tokens, slots, positions)
             self.off.update(slots)
             return [[t] for t in rows]
