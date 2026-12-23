@@ -86,7 +86,7 @@ int main(int argc, char** argv) {
     int longest = argc > 5 ? atoi(argv[5]) : K/2;
     if (longest < 0 || longest >= K) return 2;
     for (int r = 0; r < K; ++r) pos[r] = r == longest ? ctx-1 : (17*r) % (ctx/8);
-    if (!narrow || e.as_nb != 2 || e.as_ver != 2) return 2;
+    if (!narrow || e.as_ver != 2) return 2;
     const auto compact = attention_tail(pos.data(), K, e.asp);
     if (!compact.extra || compact.row != longest) return 2;
 #endif
@@ -112,6 +112,12 @@ int main(int argc, char** argv) {
     float *scratch = buffer<float>(size), *ref = buffer<float>(size);
     auto run = [&] { e.batch_attention(0,K,ds,dp,k,v,scratch,ctx); };
     const int stock = e.as_nb;
+#ifdef TR_ATTN_TAIL
+    // Compare two grid shapes even on hardware with a single staging buffer.
+    constexpr int arms = 2;
+#else
+    const int arms = stock;
+#endif
     run();
     CK(cudaDeviceSynchronize());
     auto *actual = e.A; auto *scale = e.d8; auto *sum = e.sa;
@@ -143,7 +149,7 @@ int main(int argc, char** argv) {
     CK(cudaDeviceSynchronize());
     cudaEvent_t a,b;
     CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
-    for (int arm = 0; arm < stock; ++arm) {
+    for (int arm = 0; arm < arms; ++arm) {
 #ifdef TR_ATTN_TAIL
         if (arm) e.tail = compact;
 #else
@@ -169,7 +175,7 @@ int main(int argc, char** argv) {
     // Verify both settings before timing. Reuse the same projection and
     // histories, reversing the order for the second pair of measurements.
     e.A = actual; e.d8 = scale; e.sa = sum;
-    for (int block = 0; block < (stock == 2 ? 4 : 1); ++block) {
+    for (int block = 0; block < (arms == 2 ? 4 : 1); ++block) {
 #ifdef TR_ATTN_TAIL
         const bool baseline = block == 0 || block == 3;
         e.tail = baseline ? AttentionTail{} : compact;
