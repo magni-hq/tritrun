@@ -1,4 +1,4 @@
-"""Opt-in one-token speculation on independent Engine.batch_init slots."""
+"""Opt-in speculation on independent Engine.batch_init slots."""
 import ctypes
 
 
@@ -32,15 +32,36 @@ class BatchMTP:
         For the last token or after disabling speculation use engine.batch_step.
         Such slots need a fresh prefill before another speculative step.
         """
+        return self.step_chain(tokens, slots, positions, 1)
+
+    def step_chain(self, tokens, slots, positions, depth):
+        """Propose depth tokens per slot and emit the accepted prefix plus one.
+
+        Group slots by remaining budget before calling. Each needs room for
+        depth + 1 outputs. Submitted proposals include rejected suffixes.
+        """
+        if type(depth) is not int or not 1 <= depth <= 3:
+            raise ValueError("invalid draft depth")
+        width = depth + 1
         e = self.engine
         n = len(tokens)
         if not 1 <= n <= self.capacity or len(slots) != n or len(positions) != n:
             raise ValueError("invalid row count")
-        pairs = (ctypes.c_int * (2*n))()
+        rows = (ctypes.c_int * (width*n))()
         counts = (ctypes.c_int * n)()
-        if e.lib.tr_batch_mtp_step(e.h, n, e._batch_array(tokens), e._batch_array(slots),
-                                   e._batch_array(positions), pairs, counts):
+        args = (e.h, n, e._batch_array(tokens), e._batch_array(slots), e._batch_array(positions))
+        if depth == 1:
+            rc = e.lib.tr_batch_mtp_step(*args, rows, counts)
+        else:
+            chain = e.lib.tr_batch_mtp_chain
+            i = ctypes.c_int
+            p = ctypes.POINTER(i)
+            chain.argtypes = [ctypes.c_void_p, i, p, p, p, i, p, p]
+            rc = chain(*args, depth, rows, counts)
+        if rc:
             raise ValueError("invalid or stale draft rows")
-        self.drafted += n
+        if any(k < 1 or k > width for k in counts):
+            raise RuntimeError("invalid verified count")
+        self.drafted += depth*n
         self.accepted += sum(counts) - n
-        return [pairs[2*i:2*i+k] for i, k in enumerate(counts)]
+        return [rows[width*i:width*i+k] for i, k in enumerate(counts)]

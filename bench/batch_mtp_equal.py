@@ -7,7 +7,7 @@ from tritrun.batch_mtp import BatchMTP
 import tritrun.engine as runtime
 
 
-def check(e, prompts, n):
+def check(e, prompts, n, depth=1):
     users = len(prompts)
     refs = [e.generate(p, n, 0, [-2])[0] for p in prompts]
     batch = BatchMTP(e)
@@ -20,21 +20,23 @@ def check(e, prompts, n):
     start = perf_counter()
     first_step = True
     while slots:
-        for draft in (True, False):
-            group = [i for i in slots if (len(actual[i])+1 < n) == draft]
+        pending = slots.copy()
+        for draft in range(depth, -1, -1):
+            group = [i for i in pending if min(depth, n-len(actual[i])-1) == draft]
             if not group:
                 continue
+            pending = [i for i in pending if i not in group]
             ids = [actual[i][-1] for i in group]
             pos = [len(prompts[i])+len(actual[i])-1 for i in group]
             if first_step:
                 try:
-                    batch.step(ids, group, pos[:-1]+[pos[-1]+1])
+                    batch.step_chain(ids, group, pos[:-1]+[pos[-1]+1], draft)
                 except ValueError:
                     pass
                 else:
                     raise AssertionError("stale row accepted")
                 first_step = False
-            rows = batch.step(ids, group, pos) if draft else [[x] for x in e.batch_step(ids, group, pos)]
+            rows = batch.step_chain(ids, group, pos, draft) if draft else [[x] for x in e.batch_step(ids, group, pos)]
             for i, row in zip(group, rows):
                 actual[i].extend(row)
                 if actual[i] != refs[i][:len(actual[i])]:
@@ -44,7 +46,7 @@ def check(e, prompts, n):
         slots.reverse()
     if any(len(x) != n for x in actual) or actual != refs:
         raise AssertionError("incomplete streams")
-    print(json.dumps(dict(users=users, equal=True, reference=refs, actual=actual,
+    print(json.dumps(dict(users=users, max_draft=depth, equal=True, reference=refs, actual=actual,
                           draft_n=batch.drafted, draft_n_accepted=batch.accepted,
                           decode_seconds=perf_counter()-start, device_bytes=e.device_bytes())), flush=True)
 
@@ -55,6 +57,7 @@ if __name__ == "__main__":
     parser.add_argument("traffic")
     parser.add_argument("users", type=int, nargs="+")
     parser.add_argument("--tokens", type=int, default=256)
+    parser.add_argument("--depth", type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
     with open(args.traffic) as f:
         prompts = [json.loads(next(f))["ids"] for _ in range(max(args.users))]
@@ -64,4 +67,4 @@ if __name__ == "__main__":
     e = runtime.Engine(args.model, ctx=max(map(len, prompts))+args.tokens)
     e.batch_init(max(args.users))
     for users in args.users:
-        check(e, prompts[:users], args.tokens)
+        check(e, prompts[:users], args.tokens, args.depth)
