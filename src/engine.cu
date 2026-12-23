@@ -3954,17 +3954,21 @@ struct Engine {
     size_t batch_attention_floats(int K, int length) const {
         return (size_t) K * 24 * ((length + asp - 1) / asp) * 258;
     }
-    int batch_attn_buffers = 0;
+    unsigned batch_attn_configured = 0;
+    int batch_buffers(int K) const {
+        return attention_buffers(cc_major, as_ver, kv8, K, asp, as_nb);
+    }
     void batch_attention(int il, int K, const int* slots, const int* positions,
-                         half* kc, half* vc, float* scratch, int max_len) {
+                         half* kc, half* vc, float* scratch, int max_len, int buffers = 0) {
         Layer& y = L[il];
         const AttentionRows rows{slots, positions};
         const int splits = (max_len + asp - 1) / asp;
         float2* ml = (float2*) (scratch + (size_t) K * D_INNER * splits);
-        auto run = as_nb == 2 ? &Engine::batch_splits<2> : &Engine::batch_splits<1>;
-        if (batch_attn_buffers != as_nb) {
+        if (!buffers) buffers = batch_buffers(K);
+        auto run = buffers == 2 ? &Engine::batch_splits<2> : &Engine::batch_splits<1>;
+        if (!(batch_attn_configured & (1u << buffers))) {
             (this->*run)(rows, kc, vc, scratch, ml, K, splits, true);
-            batch_attn_buffers = as_nb;
+            batch_attn_configured |= 1u << buffers;
         }
         // Complete every KV write before any row reads a same-slot prefix.
 #define BATCH_AP(G) attn_prep_kernel<G, true><<<dim3(32, K), 256, 0, st>>>(ybuf, out_parts(y.A, K), y.A.yrows, y.qnorm, y.knorm, Q, gate, kc, vc, ctx, 0, rope_base, 0, rows, 1 << 30, kv8)

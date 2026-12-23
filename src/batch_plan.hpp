@@ -31,3 +31,9 @@ inline int stream_tile(const int* slots, int n, int decode_width = 8) {
     while (k < n && k < decode_width && (k + 1 == n || slots[k] != slots[k + 1])) ++k;
     return k;
 }
+
+// Short FP16 splits on Hopper benefit from a smaller shared-memory
+// footprint at high row counts. Keep Q8 asynchronous staging intact.
+inline int attention_buffers(int major, int version, bool q8, int rows, int split, int fallback) {
+    return major == 9 && version == 2 && !q8 && rows >= 16 && split <= 128 ? 1 : fallback;
+}

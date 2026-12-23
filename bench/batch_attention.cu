@@ -71,8 +71,9 @@ int main(int argc, char** argv) {
     e.Q = buffer<float>(n); e.gate = buffer<float>(n);
     e.A = buffer<signed char>(packed); e.d8 = buffer<float>(n/32); e.sa = buffer<int>(n/32);
     float *scratch = buffer<float>(size), *ref = buffer<float>(size);
-    auto run = [&] { e.batch_attention(0,K,ds,dp,k,v,scratch,ctx); };
-    const int stock = e.as_nb;
+    int forced = 0;
+    auto run = [&] { e.batch_attention(0,K,ds,dp,k,v,scratch,ctx,forced); };
+    const int stock = e.batch_buffers(K);
     run();
     CK(cudaDeviceSynchronize());
     auto *actual = e.A; auto *scale = e.d8; auto *sum = e.sa;
@@ -92,8 +93,9 @@ int main(int argc, char** argv) {
     CK(cudaDeviceSynchronize());
     cudaEvent_t a,b;
     CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
-    for (int buffers = stock; buffers >= 1; --buffers) {
-        e.as_nb = buffers;
+    for (int arm = 0; arm < e.as_nb; ++arm) {
+        const int buffers = arm ? 3-stock : stock;
+        forced = arm ? buffers : 0;
         if (buffers != stock) {
             CK(cudaMemset(actual,0,packed));
             CK(cudaMemset(scale,0,n/32*sizeof(float)));

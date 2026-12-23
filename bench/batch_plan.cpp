@@ -3,6 +3,18 @@
 #include <numeric>
 
 int main() {
+    for (int rows : {16, 32, 64, 128}) {
+        for (int split : {32, 64, 128}) {
+            assert(attention_buffers(9, 2, false, rows, split, 2) == 1);
+            assert(attention_buffers(9, 2, true, rows, split, 2) == 2);
+            assert(attention_buffers(9, 1, false, rows, split, 2) == 2);
+            assert(attention_buffers(8, 2, false, rows, split, 2) == 2);
+            assert(attention_buffers(10, 2, false, rows, split, 2) == 2);
+        }
+    }
+    assert(attention_buffers(9, 2, false, 15, 32, 2) == 2);
+    assert(attention_buffers(9, 2, false, 128, 129, 2) == 2);
+    assert(attention_buffers(7, 2, false, 128, 32, 1) == 1);
     std::vector<int> lengths(128);
     int tokens[128] = {}, slots[128], positions[128] = {};
     std::iota(slots, slots+128, 0);
