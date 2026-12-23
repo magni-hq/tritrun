@@ -1,6 +1,6 @@
-// Verify at most eight target rows per tile. With two four-row chains
-// each layer needs six intermediate states. Last rows write the live state.
-static constexpr int prefix_capacity = 6;
+// Four checkpoints cover four pairs, two triples or one four-row chain.
+// Two four-row chains require six. Last rows write the live state.
+int prefix_capacity = 4;
 int verify_width = 2;
 static constexpr int pair_width = 4;
 static constexpr size_t conv_words = 3 * QKV, state_words = 48 * 128 * 128;
@@ -35,6 +35,21 @@ int pair_init() {
     pair_work = base;
     return 0;
 }
+
+// The slab allocator aborts on a failed large allocation. Growth can
+// happen after admission, so let the caller retry with a smaller tile.
+bool allocate_chain_storage(float** ptr, size_t bytes) {
+    if ((cudaMalloc)((void**)ptr, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    g_pool.total += bytes;
+    g_memby[std::string("raw:") + g_memtag] += bytes;
+    g_memby[g_memtag] += bytes;
+    return true;
+}
+
+#include "chain_storage.hpp"
 
 void pair_fill(int s, const float* h, const int* ids, int n, int pos) {
     const size_t off = s * kv_bytes() / sizeof(half);

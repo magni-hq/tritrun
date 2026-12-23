@@ -10,6 +10,8 @@ int pair_step(int B, const int* ids, const int* slots, const int* pos, int* rows
             lengths[s] != pos[i] || pair_lengths[s] != pos[i] || ids[i] < 0 || ids[i] >= n_vocab) return -1;
         seen[s] = true;
     }
+    const int needed = depth * std::min(B, 8 / width);
+    if (needed > prefix_capacity && !grow_chain_storage()) return -2;
     while (B) {
         const int n = std::min(B, 8 / width);
         int t[8], ss[8], pp[8], end = 0;
