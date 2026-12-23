@@ -41,7 +41,11 @@ static const int CH = 1024;            // rows per chunk
 #define MVM_TRIG 1                     // where a narrow matmul lets its successor launch: 0 at the start, 1 after its main loop
 #endif
 static const int KREC = 8;             // tokens per step that can be rolled back
-static const int KMAX = 128;         // tokens per step (prefill width)
+#ifdef TR_PAIR_PREFILL
+static const int KMAX = 256;
+#else
+static const int KMAX = 128;
+#endif         // tokens per step (prefill width)
 static const int KLOG = 8;           // tokens per step whose logits are evaluated (wider steps: the last token only)
 static const int KHOST = 4;          // tokens per step whose logits can be copied to the host by tr_eval (wider steps: the last token only)
 static const int D_MODEL = 5120, D_INNER = 6144, D_FF = 17408;
@@ -1579,9 +1583,18 @@ __global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int p
 #ifndef GDN_CPT
 #define GDN_CPT 4                                               // columns per thread (sharing its keys and queries)
 #endif
-template <int TT, int NTH>
+template <int TT, int NTH, bool Pair = false>
 __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
-                                                       const float* S_in, float* S_out, float* out, int K) {
+                                                       const float* S_in, float* S_out, float* out, int K, int a = 0, int b = 0) {
+    if constexpr (Pair) {
+        int row = blockIdx.z * K;
+        size_t off = (size_t) (blockIdx.z ? b : a) * 48 * 128 * 128;
+        qkv += row * QKV;
+        g_raw += row * GATE96;
+        out += row * D_INNER;
+        S_in += off;
+        S_out += off;
+    }
     // block: NC columns of one head.  L lanes per column group; lane j holds rows 4 j + 4 L i + (0..3), i < NR / 4, of CPT columns
     // (cl + NTH / L * cc), which share the lane's keys and queries (loaded from shared memory once for all of them)
     constexpr int L = GDN_L, CPT = GDN_CPT, NR = 128 / L, NG = NTH / L, NC = NG * CPT;
@@ -4058,6 +4071,7 @@ struct Engine {
         else attn_wide_kernel<<<dim3(24, (K + AW_T - 1) / AW_T), 128, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K);
     }
 #include "batch.hpp"
+#include "pair.hpp"
     void layer(int il, int K, int pos) {
         Layer& y = L[il];
         ssq_t* sA = slot(2 * il); ssq_t* sP = slot(2 * il + 1);
@@ -4071,7 +4085,8 @@ struct Engine {
         if (y.recr) {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
                 P("gate", (gate_mma_kernel<GATE_NWG, GATE_MT><<<dim3((K + 7) / 8, 6 / GATE_MT), GATE_NWG * 32, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
-                if (batch_max_len) P("batch_recurrent", batch_recurrent(batch_layers[il], K, batch_slots, batch_pos))
+                if (pair_slots[0] >= 0) pair_recurrent(batch_layers[il], pos);
+                else if (batch_max_len) P("batch_recurrent", batch_recurrent(batch_layers[il], K, batch_slots, batch_pos))
                 else {
                     P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
                     P("gdn", (gdn_wide_kernel<GDN_TT, GDN_NTH><<<dim3(48, 128 / (GDN_NTH / GDN_L * GDN_CPT)), GDN_NTH, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
@@ -4083,6 +4098,9 @@ struct Engine {
             }
             if (K <= 8) P("prep_ssm", prep(2, gout, D_INNER, D_INNER, 1, QKV + D_INNER, signs[1], y.ssm_norm, 0, zsum, K))   // z summed by conv
             else P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
+        } else if (pair_slots[0] >= 0) {
+            pair_attention(batch_layers[il], pos);
+            prep(3, attn_out, D_INNER, D_INNER, 0, 0, signs[1], nullptr, 0, nullptr, K);
         } else if (batch_max_len) {
             auto& b = batch_layers[il];
             P("batch_attention", batch_attention(il, K, batch_slots, batch_pos, b.kc, b.vc, batch_scratch, batch_max_len));
@@ -4425,6 +4443,9 @@ int tr_batch_init(void* p, int capacity) {
 int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next, float* logits) {
     return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;
 }
+int tr_batch_prefill_pair(void* p, const int* tokens, int a, int b, int pos, int* next) {
+    return p ? ((Engine*) p)->prefill_pair(tokens, a, b, pos, next) : -1;
+}
 int tr_batch_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
     if (!p || K < 1 || K > KMAX || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;
     int slots[KMAX], positions[KMAX];
@@ -4566,7 +4587,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     // ---- prefill
     int pos = 0; int last_logit_k = 0; int last_K = 1;
     while (pos < n) {
-        int K = std::min(e->kmax, n - pos);
+        int K = std::min(std::min(128, e->kmax), n - pos);
         int toks[KMAX]; for (int k = 0; k < K; ++k) toks[k] = prompt[pos + k];
         bool last = pos + K == n; last_K = K;
         e->step(toks, K, pos, last ? 2 : 0);
