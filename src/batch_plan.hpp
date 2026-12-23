@@ -31,3 +31,13 @@ inline int stream_tile(const int* slots, int n, int decode_width = 8) {
     while (k < n && k < decode_width && (k + 1 == n || slots[k] != slots[k + 1])) ++k;
     return k;
 }
+
+// A prompt reads copy cur and writes cur^1. Only the input can be shared.
+// Return true when the caller must clear the destination before reading it.
+inline bool prompt_state(float* (&copies)[2], int cur, int slot, std::size_t stride,
+                         bool fresh, float* zero) {
+    float* dst = copies[0] + slot * stride;
+    copies[cur ^ 1] = dst;
+    copies[cur] = fresh && zero ? zero : dst;
+    return fresh && !zero;
+}

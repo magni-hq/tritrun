@@ -3,6 +3,25 @@
 #include <numeric>
 
 int main() {
+    // Exercise both active copies, reuse after a mixed batch, and the
+    // in-place fallback when attention scratch is too small.
+    for (int cur : {0, 1}) for (bool fresh : {false, true}) for (bool share : {false, true}) {
+        float zero[8] = {};
+        for (int stride : {3, 8}) for (int slot : {0, 7, 127}) {
+            std::vector<float> pool(128 * stride, 17.f);
+            float* copies[] = {pool.data(), nullptr};
+            bool clear = prompt_state(copies, cur, slot, stride, fresh, share ? zero : nullptr);
+            assert(clear == (fresh && !share));
+            if (clear) std::fill_n(copies[cur], stride, 0.f);
+            for (int j = 0; j < stride; ++j) {
+                assert(copies[cur][j] == (fresh ? 0.f : 17.f));
+                copies[cur ^ 1][j] = 9.f;
+            }
+            for (int i = 0; i < 128 * stride; ++i)
+                assert(pool[i] == (i / stride == slot ? 9.f : 17.f));
+            for (float v : zero) assert(v == 0.f);
+        }
+    }
     std::vector<int> lengths(128);
     int tokens[128] = {}, slots[128], positions[128] = {};
     std::iota(slots, slots+128, 0);

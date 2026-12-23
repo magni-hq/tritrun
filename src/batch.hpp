@@ -67,16 +67,26 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         // A single prompt can reuse the original wide kernels, including their
         // reduction order. Never capture a graph with temporary slot pointers.
         const int s = slots[0];
+        // Single prompts use ordinary attention, leaving batch scratch idle.
+        // Clear it on this stream after any preceding mixed batch. All layers
+        // read the same zero input, but each writes its own slot.
+        constexpr size_t conv = 3 * QKV, state = 48 * 128 * 128;
+        constexpr size_t words = std::max(conv, state);
+        static const bool share = getenv("TR_BATCH_ZERO_INPUT") && atoi(getenv("TR_BATCH_ZERO_INPUT")) == 1;
+        const bool fresh = positions[0] == 0;
+        float* zero = nullptr;
+        if (fresh && share && batch_attention_floats(kmax, ctx) >= words) {
+            zero = batch_scratch;
+            CK(cudaMemsetAsync(zero, 0, words * sizeof(float), st));
+        }
         auto prompt = batch_layers;
         for (auto& y : prompt) {
             if (y.recr) {
-                y.conv[0] += (size_t) s * 3 * QKV;
-                y.gdn[0] += (size_t) s * 48 * 128 * 128;
-                y.conv[1] = y.conv[0];
-                y.gdn[1] = y.gdn[0];
-                if (!positions[0]) {
-                    CK(cudaMemsetAsync(y.conv[0], 0, 3 * QKV * sizeof(float), st));
-                    CK(cudaMemsetAsync(y.gdn[0], 0, 48 * 128 * 128 * sizeof(float), st));
+                if (prompt_state(y.conv, cur, s, conv, fresh, zero)) {
+                    CK(cudaMemsetAsync(y.conv[cur], 0, conv * sizeof(float), st));
+                }
+                if (prompt_state(y.gdn, cur, s, state, fresh, zero)) {
+                    CK(cudaMemsetAsync(y.gdn[cur], 0, state * sizeof(float), st));
                 }
             } else {
                 y.kc += s * kv_bytes() / sizeof(half);
