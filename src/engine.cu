@@ -4002,8 +4002,8 @@ struct Engine {
                     if (K == 8) PACKED_GO(false, 1, false, 6, 4);
                     else PACKED_GO(false, 2, false, 6, 4);
                 } else if (ga.gy) PACKED_GO(true, 1, false, wg, 0);
-                else if (fixed && cc == 103 && K == 8) PACKED_GO(false, 1, true, 10, 5);
-                else if (fixed && cc == 103 && (K == 16 || K == 32 || K == 64 || K == 128))
+                else if (fixed && (cc == 103 || small_test()) && K == 8) PACKED_GO(false, 1, true, 10, 5);
+                else if (fixed && (cc == 103 || small_test()) && (K == 16 || K == 32 || K == 64 || K == 128))
                     PACKED_GO(false, 2, true, 10, 5);
                 else if (fixed && K == 8) PACKED_GO(false, 1, true, 10, 0);
                 else if (fixed) PACKED_GO(false, 2, true, 10, 0);

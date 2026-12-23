@@ -272,6 +272,8 @@ eight-row tiles at multiples of 16 and widths 9–15 and 25–63. At width
 8 and multiples of 16 through 128 the engine packs activations into
 MMA windows. At widths 8, 32, 64 and 128, selected projections use a
 fixed shape when the full partition fits in the activation window.
+The fixed feed-forward projection also transposes fragments at widths
+8, 16, 32, 64 and 128 when ten groups fit per tile.
 These paths preserve 32-element scales and partition
 reduction order. Single-stream prompt chunks use the original prefill path.
 Set `TR_MMA_TILES=1` to disable pairing and packing or `TR_MMA_TILES=2`
