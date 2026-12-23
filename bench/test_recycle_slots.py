@@ -9,11 +9,15 @@ class Fixture:
         self.state = {}
         self.positions = {}
         self.fault = fault
+        self.calls = []
+        self.resets = []
 
     def generate(self, prompt, count, drafts, eos):
         return [sum(prompt) + i for i in range(count)], {}
 
     def batch_prefill(self, chunk, slot, pos):
+        if not pos:
+            self.resets.append(slot)
         if not pos and slot in self.state and self.fault == "neighbor":
             self.state[64] += 1
         if not pos and (self.fault != "stale" or slot not in self.state):
@@ -22,6 +26,10 @@ class Fixture:
             raise ValueError("noncontiguous prompt")
         self.positions[slot] = pos + len(chunk)
         self.state[slot] += sum(chunk)
+        if self.fault == "guard" and slot == 64:
+            return -1
+        if self.fault == "chunk" and pos and slot == 127:
+            return -1
         return self.state[slot]
 
     def batch_step(self, tokens, slots, positions):
@@ -32,7 +40,14 @@ class Fixture:
                 raise AssertionError("input differs from previous prediction")
             self.positions[slot] += 1
             self.state[slot] += 1
-        return [self.state[s] for s in slots]
+        self.calls.append((slots, positions))
+        # Damage the return only. The next input and the stored state agree.
+        result = [self.state[s] for s in slots]
+        if self.fault == "terminal" and len(self.calls) == 24:
+            result[0] = -1
+        if self.fault == "recycled" and len(self.calls) == 23:
+            result[slots.index(127)] = -1
+        return result
 
 
 class RecycleTest(unittest.TestCase):
@@ -44,7 +59,27 @@ class RecycleTest(unittest.TestCase):
     def test_reuse(self):
         for width in (1, 2, 4, 7, 31, 63, 127):
             with self.subTest(width=width):
-                self.assertEqual(check(Fixture(), width), 25 + 24 * width)
+                engine = Fixture()
+                self.assertEqual(check(engine, width), 25 + 24 * width)
+                self.assertEqual(len(engine.calls), 24)
+                self.assertEqual(engine.resets[0], 64)
+                cycle = engine.resets[1:1 + width]
+                self.assertEqual(len(set(cycle)), width)
+                self.assertIn(127, cycle)
+                self.assertNotIn(64, cycle)
+                self.assertEqual(engine.resets[1:], cycle + cycle[::-1] + cycle)
+                for i, (slots, positions) in enumerate(engine.calls):
+                    expected = [(64, 128 + i)]
+                    if i % 8 != 7:
+                        expected.extend((s, 256 + i % 8) for s in cycle)
+                    self.assertCountEqual(zip(slots, positions), expected)
                 for fault in ("stale", "neighbor"):
                     with self.assertRaises(AssertionError):
                         check(Fixture(fault), width)
+
+
+    def test_return_only(self):
+        for fault, message in (("terminal", "decode"), ("recycled", "decode"),
+                               ("guard", "guard prefill"), ("chunk", "continuation")):
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, message):
+                check(Fixture(fault), 7)
