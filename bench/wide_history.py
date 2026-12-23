@@ -4,10 +4,19 @@ Use one value channel (no block reduction). Compare in-place history and
 every output to disjoint history in forward order, without requiring a GPU.
 """
 import pathlib
+import re
 import subprocess
 import tempfile
 
-source = (pathlib.Path(__file__).resolve().parents[1] / "src/engine.cu").read_text()
+src = pathlib.Path(__file__).resolve().parents[1] / "src"
+source = (src / "engine.cu").read_text()
+
+# The grouped history store specializes the final three rows of a full chunk.
+# Flag a changed launch contract before a shorter chunk can read past its end.
+launches = re.findall(r"convqk_wide_kernel<16, true><<<.*?>>>\((.*?)\);",
+                      (src / "pair.hpp").read_text(), re.S)
+if not launches or any(args.split(",")[-3].strip() != "128" for args in launches):
+    raise ValueError("grouped convolution requires 128 input rows")
 
 
 def function(start):
@@ -97,6 +106,15 @@ int main() {
             blockIdx.z = i;
             convqk_wide_kernel<16, true>(y.data(), parts, rows, weights.data(),
                 state.data(), state.data(), out.data(), 128, slots, reset);
+        }
+        // Verify each slot's last three raw inputs independently of
+        // the single-stream kernel and its variable-width tail path.
+        for (int i = 0; i < width; ++i) for (int j = 0; j < 3; ++j) {
+            const int row = 128*i + 125 + j;
+            float sum = 0.f;
+            for (int part = 0; part < parts; ++part)
+                sum += y[(row*parts + part)*rows + ch];
+            if (state[ids[i]*stride + 3*ch + j] != sum) return 5;
         }
         if (state != expected) return 3;
         for (int t = 0; t < 512; ++t)

@@ -1592,7 +1592,9 @@ __global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int p
     if (k0 == 0) {
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
-            const int k = K - 3 + j;
+            // Grouped launches always process full 128-token chunks.
+            // Keep the history index constant so x can stay in registers.
+            const int k = (Group ? 128 : K) - 3 + j;
             st_out[3 * ch + j] = k < TT ? x[k + 3] :
                 part_sum(yA + (size_t) k * parts * yrows + ch, parts, yrows);
         }
