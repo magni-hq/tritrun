@@ -3920,11 +3920,16 @@ struct Engine {
             && (K == 8 || (K >= 16 && K <= 128 && K % 16 == 0));
     }
     bool partial_grid(int K) const {
+        bool supported = cc == 103 && mma_wg >= 20;
+#ifdef TR_PACK_ALL_PARTIAL
+        supported = supported || small_test();
+#else
         if (small_test())
             return grid_decode() && g_mma_rt == 1 && !tile_override()
                 && (K == 9 || K == 15 || K == 25 || K == 31 || K == 33 || K == 40 ||
                 K == 41 || K == 47 || K == 49 || K == 56 || K == 57 || K == 63);
-        return grid_decode() && cc == 103 && mma_wg >= 20 && g_mma_rt == 1 && !tile_override()
+#endif
+        return grid_decode() && supported && g_mma_rt == 1 && !tile_override()
             && K % 16 != 0 && ((K >= 9 && K <= 15) || (K >= 25 && K <= 127));
     }
     // --- launches ---

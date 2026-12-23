@@ -32,9 +32,13 @@ int main() {
 #endif
             for (int rt : {1,2}) for (bool active : {false,true}) {
                 Engine e{cc,budget,rt,active};
-                for (int k = 1; k <= 128; ++k) {
+                for (int k = 0; k <= 129; ++k) {
                     bool listed = std::find(widths,widths+12,k) != widths+12;
-                    if (cc == 103)
+                    bool full = cc == 103;
+#if defined(TR_PACK_TEST) && defined(TR_PACK_ALL_PARTIAL)
+                    full = true;
+#endif
+                    if (full)
                         listed = k % 16 && ((k >= 9 && k <= 15) || (k >= 25 && k <= 127));
                     bool expected = supported && active && rt == 1 && listed
                                     && !std::getenv("TR_MMA_TILES");
@@ -48,7 +52,8 @@ int main() {
 """
         with tempfile.TemporaryDirectory() as tmp:
             exe = str(Path(tmp) / "dispatch")
-            for flags in ([], ["-DTR_PACK_TEST"]):
+            for flags in ([], ["-DTR_PACK_TEST"], ["-DTR_PACK_ALL_PARTIAL"],
+                          ["-DTR_PACK_TEST", "-DTR_PACK_ALL_PARTIAL"]):
                 subprocess.run(["g++", "-std=c++17", *flags, "-x", "c++", "-o", exe, "-"],
                                input=source, text=True, check=True)
                 for override in (None, "1", "2"):

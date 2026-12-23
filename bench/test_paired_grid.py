@@ -89,6 +89,13 @@ class GridTest(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "paired launches"):
                 check(Fixture("fallback", 65, small_test=True), small_test=True)
 
+    def test_all_partial_counters(self):
+        with patch.dict(os.environ, {}, clear=True):
+            check(Fixture(None), 64)
+            for width in (12, 28, 36, 44, 52, 60):
+                with self.assertRaisesRegex(AssertionError, f"width {width}: expected 256 packed launches"):
+                    check(Fixture("packed", width), 64)
+
     def test_complete(self):
         engine = Fixture(None)
         check(engine)

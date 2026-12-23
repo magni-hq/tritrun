@@ -282,7 +282,12 @@ pack multiples of 16 and widths 8, 9, 15, 25, 31, 33, 40, 41, 47, 49, 56, 57
 and 63. Other paired widths use unpacked activations.
 Add `-DTR_PARTIAL_SHAPE_TEST` alongside `-DTR_PACK_TEST` to specialize
 width 31 on these targets when both windows fit in shared memory.
-Keep the same `--small-test` check for both builds.
+The shape flag alone does not change the counter check.
+
+To test the full SM 10.3 packing range on those four targets, compile with
+both `-DTR_PACK_TEST` and `-DTR_PACK_ALL_PARTIAL` and omit `--small-test`.
+This packs widths 8–16 and 25–128. Widths 17–24 remain unpacked.
+The shape flag is optional in either configuration.
 
 Run `PYTHONPATH=. TR_BATCH_EXACT=1 python3 bench/paired_grid.py MODEL`
 with `TR_MMA_TILES` unset to check both launch counters, native greedy IDs
