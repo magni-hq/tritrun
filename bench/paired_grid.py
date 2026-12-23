@@ -17,16 +17,24 @@ def check(engine):
     launches.argtypes = [ctypes.c_void_p]
     launches.restype = ctypes.c_uint
 
+    packed = engine.lib.tr_packed_launches
+    packed.argtypes = [ctypes.c_void_p]
+    packed.restype = ctypes.c_uint
+
     def step(tokens, slots, positions):
-        before = launches(engine.h)
+        before, prior = launches(engine.h), packed(engine.h)
         scores = engine.batch_step_logits(tokens, slots, positions)
         count = ctypes.c_uint(launches(engine.h) - before).value
         # Four projections per layer. A fallback can also match every logit.
         width = len(tokens)
-        paired = width % 16 == 0 or (default_tiles and width in (15, 31))
+        paired = width % 16 == 0 or (default_tiles and (9 <= width <= 15 or 25 <= width <= 63))
         expected = 4 * 64 if paired else 0
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} paired launches, got {count}")
+        count = ctypes.c_uint(packed(engine.h) - prior).value
+        expected = 256 if default_tiles and width in (8, 16, 32, 64, 128) else 0
+        if count != expected:
+            raise AssertionError(f"width {width}: expected {expected} packed launches, got {count}")
         return scores
 
     # Position zero resets a slot. Build isolated references once and

@@ -170,7 +170,7 @@ __device__ __forceinline__ int plane_slot(int e) {
     return 30 * 4 + (e - 120);                      // last 8 elements in natural order (words 30, 31)
 }
 
-template <int GRP>                                              // GRP: see part_sum
+template <int GRP, bool Packed = false>                                              // GRP: see part_sum
 __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int mode) {
     __shared__ float s[1024];
     const int k = blockIdx.y, seg = blockIdx.x, tid = threadIdx.x;
@@ -277,7 +277,9 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
         if (sh) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) s[b + (i << sh)] = v[i];
-            __syncthreads();
+            // From shift four onward each warp owns the same 128 elements.
+            if (Packed && sh <= 4) __syncwarp();
+            else __syncthreads();
         }
     }
     // elements 4 tid .. 4 tid + 3; 8 threads share one 32-element quantisation block
@@ -299,6 +301,21 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
     const int q1 = el < 120 ? q[2] : q[1], q2 = el < 120 ? q[1] : q[2];
     int wd = plane_slot(el) >> 2;
     const u32 word = (q[0] & 255) | ((q1 & 255) << 8) | ((q2 & 255) << 16) | ((u32) q[3] << 24);
+    if constexpr (Packed) {
+        // Write the MMA shared-memory layout directly. Each group holds one
+        // or two tiles of 256 activation words followed by 64 metadata words.
+        const int tiles = gridDim.y == 8 ? 1 : 2;
+        const int t = k & 7, c = wd >> 2;
+        u32* buf = (u32*) a.A + (((size_t) (k / (8 * tiles)) * a.G + gg) * tiles + (k / 8) % tiles) * 320;
+        buf[((c >> 2) * 32 + t * 4 + (wd & 3)) * 4 + (c & 3)] = word;
+        if ((tid & 7) == 0) {
+            const int sub = el >> 5;
+            const int i = 256 + (sub >> 1) * 32 + (t >> 1) * 4 + (t & 1) * 2 + (sub & 1);
+            buf[i] = __float_as_uint(m / 127.0f);
+            buf[i + 16] = F_MAGIC_I - sum;
+        }
+        return;
+    }
     if (a.wide == 1) {                                          // the group's block of mvm_wide_kernel: copied verbatim into shared memory
         u32* gb = (u32*) a.A + (size_t) gg * KMAX * 35;
         if (el < 80) {                                          // records [sub-block][token][k & 3][k >> 2]
@@ -2893,7 +2910,7 @@ __device__ __forceinline__ void mma_s8c(int (&D)[4], const u32 (&Af)[4], const u
     asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(D[2]), "+r"(D[3]) : "r"(Af[3]), "r"(b1));
 #endif
 }
-template <int RT, bool GT, int Tiles = 1, bool Fixed = false, bool Pad = false>
+template <int RT, bool GT, int Tiles = 1, bool Fixed = false, bool Pad = false, bool Packed = false>
 __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
                                                          const int in_G, const int in_parts, const int in_yrows, const int total, const ssq_t* ssq, const GateArgs ga, const int in_WG, const int GR) {
     // A full feed-forward window covers ten groups per partition.
@@ -2906,7 +2923,7 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
     static_assert(Tiles == 1 || (Tiles == 2 && !GT && RT == 1));
     const int start = 8 * Tiles * blockIdx.z;
     const int K = Fixed ? 8 * Tiles : min(8 * Tiles, total - start);
-    A += start * G * 128;
+    A += start * G * (Packed ? 160 : 128);
     d8 += start * G * 4;
     sa += start * G * 4;
     Y += (size_t) start * parts * yrows;
@@ -2980,22 +2997,29 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
     for (int x0 = g0; x0 < g1; x0 += WG) {
         const int nw = min(WG, g1 - x0);
         if (x0 != g0) __syncthreads();                          // the previous window has been read
-        // Keep the one-tile address arithmetic identical to the narrow kernel.
-        for (int i = tid; i < K * nw * 8; i += 256) {           // 16-byte piece c of a record = sub-block c >> 1, slots 4 (c & 1) + t
-            const int tok = i / (nw * 8), r = i - tok * nw * 8, gi = r >> 3, c = r & 7;
-            const uint4 v = ((const uint4*) A)[((size_t) tok * G + x0 + gi) * 8 + c];
-            u32* dst = (u32*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + (c >> 2) * 32 + (Tiles == 1 ? tok : tok % 8) * 4) + (c & 3);
-            dst[0] = v.x; dst[4] = v.y; dst[8] = v.z; dst[12] = v.w;
-        }
-        // Fill the final scale pair even when only the first row is live.
-        for (int i = tid; i < (Pad ? 8 * Tiles : K) * nw; i += 256) {
-            const int tok = i / nw, gi = i - tok * nw, t = tok >> 1, v = tok & 1;
-            const size_t o = ((size_t) (Pad ? min(tok, K - 1) : tok) * G + x0 + gi) * 4;
-            const float4 d = *(const float4*) (d8 + o); const int4 s4 = *(const int4*) (sa + o);
-            float* dst = (float*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + 64 + (Tiles == 1 ? t : t % 4));
-            dst[v * 2] = d.x; dst[v * 2 + 1] = d.y; dst[32 + v * 2] = d.z; dst[32 + v * 2 + 1] = d.w;
-            int* dm = (int*) dst + 16;
-            dm[v * 2] = F_MAGIC_I - s4.x; dm[v * 2 + 1] = F_MAGIC_I - s4.y; dm[32 + v * 2] = F_MAGIC_I - s4.z; dm[32 + v * 2 + 1] = F_MAGIC_I - s4.w;
+        if constexpr (Packed) {
+            for (int i = tid; i < Tiles * nw * MMA_GB; i += 256)
+                cp_async16(sX + i, ((const uint4*) A) + (size_t) x0 * Tiles * MMA_GB + i);
+            cp_async_commit();
+            cp_async_wait<0>();
+        } else {
+            // Keep the one-tile address arithmetic identical to the narrow kernel.
+            for (int i = tid; i < K * nw * 8; i += 256) {           // 16-byte piece c of a record = sub-block c >> 1, slots 4 (c & 1) + t
+                const int tok = i / (nw * 8), r = i - tok * nw * 8, gi = r >> 3, c = r & 7;
+                const uint4 v = ((const uint4*) A)[((size_t) tok * G + x0 + gi) * 8 + c];
+                u32* dst = (u32*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + (c >> 2) * 32 + (Tiles == 1 ? tok : tok % 8) * 4) + (c & 3);
+                dst[0] = v.x; dst[4] = v.y; dst[8] = v.z; dst[12] = v.w;
+            }
+            // Fill the final scale pair even when only the first row is live.
+            for (int i = tid; i < (Pad ? 8 * Tiles : K) * nw; i += 256) {
+                const int tok = i / nw, gi = i - tok * nw, t = tok >> 1, v = tok & 1;
+                const size_t o = ((size_t) (Pad ? min(tok, K - 1) : tok) * G + x0 + gi) * 4;
+                const float4 d = *(const float4*) (d8 + o); const int4 s4 = *(const int4*) (sa + o);
+                float* dst = (float*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + 64 + (Tiles == 1 ? t : t % 4));
+                dst[v * 2] = d.x; dst[v * 2 + 1] = d.y; dst[32 + v * 2] = d.z; dst[32 + v * 2 + 1] = d.w;
+                int* dm = (int*) dst + 16;
+                dm[v * 2] = F_MAGIC_I - s4.x; dm[v * 2 + 1] = F_MAGIC_I - s4.y; dm[32 + v * 2] = F_MAGIC_I - s4.z; dm[32 + v * 2 + 1] = F_MAGIC_I - s4.w;
+            }
         }
         __syncthreads();
 #pragma unroll 1
@@ -3450,6 +3474,7 @@ struct Engine {
     // TR_SPEC_RANK=1 (measurement): per draft position, rank of the verified token among the draft logits and its relation to the top-2 margin
     const bool rank_on = getenv("TR_SPEC_RANK") != nullptr; float* rank_buf = nullptr; double rank_st[KREC][48] = {};
 
+    unsigned packed_launches = 0;
     unsigned paired_launches = 0;  // host dispatch count for the parity benchmark
     bool exact_grid = false;
     bool grid_decode() const { return exact_grid && batch_max_len; }
@@ -3651,7 +3676,7 @@ struct Engine {
         n_vocab = out.rows;
         MemTag tw_("work:misc");
         rx = dalloc((size_t) kmax * D_MODEL); irms = dalloc(KMAX); CK(cudaMalloc(&ssq, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t)));
-        { MemTag t_("work:act8"); CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 144)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16)); }
+        { MemTag t_("work:act8"); CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 160)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16)); }
         const char* exact = getenv("TR_BATCH_EXACT");
         const char* wide = getenv("TR_BATCH_WIDE");
         exact_grid = exact && atoi(exact) == 1 && !(wide && atoi(wide) == 1) && mma_ok(8);
@@ -3772,9 +3797,26 @@ struct Engine {
         embed_upload(toks, K, -1);
         embed_kernel<<<dim3(5, K), 256, 0, st>>>(tok_rows, signs[0], dst);
     }
+    static int tile_override() {
+        static const int tiles = [] {
+            const char* value = getenv("TR_MMA_TILES");
+            return value ? (atoi(value) == 2 ? 2 : 1) : 0;
+        }();
+        return tiles;
+    }
+    bool packed_grid(int K) const {
+        return grid_decode() && cc == 103 && g_mma_rt == 1 && mma_wg >= 20 && !tile_override()
+            && (K == 8 || K == 16 || K == 32 || K == 64 || K == 128);
+    }
     // --- launches ---
     void prep(int mode, const float* src, int n, int ncols, int parts, int yrows, const float* sgn, const float* w, int upoff, const float* yp, int K, ssq_t* ss = nullptr, int grp = 1) {
         PrepArgs a{}; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8 && !grid_decode(); a.A = A; a.d8 = d8; a.sa = sa;
+        if (packed_grid(K)) {
+#define PACK_GO(G_) klaunch(K <= 8, prep_kernel<G_, true>, dim3(n / 1024, K), dim3(256), 0, st, a, mode)
+            GRP_SW(grp, PACK_GO)
+#undef PACK_GO
+            return;
+        }
 #define PREP_GO(G_) klaunch(K <= 8, prep_kernel<G_>, dim3(n / 1024, K), dim3(256), 0, st, a, mode)
         GRP_SW(grp, PREP_GO)
 #undef PREP_GO
@@ -3838,10 +3880,23 @@ struct Engine {
             const signed char* A_ = A; const float* d8_ = d8; const int* sa_ = sa;
             // Reuse each decoded fragment for two full tiles. Keep the narrow
             // partitions, 32-element scales and total shared memory budget.
-            static const int tiles = [] {
-                const char* value = getenv("TR_MMA_TILES");
-                return value ? (atoi(value) == 2 ? 2 : 1) : 0;
-            }();
+            const int tiles = tile_override();
+            if (packed_grid(K)) {
+                const bool fixed = G == 40 && parts == 4 && yrows == 34816;
+                const int window = std::min(wg, mma_wg / 2);
+#define PACKED_GO(GT_, T_, FIX_, WG_) klaunch(true, mvm_mma_kernel<1, GT_, T_, FIX_, false, true>, \
+                    dim3(nb, parts + ga.gy, K / (8 * T_)), dim3(256), T_ * WG_ * MMA_GB * 16, \
+                    st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, WG_, gr)
+                if (ga.gy) PACKED_GO(true, 1, false, wg);
+                else if (fixed && K == 8) PACKED_GO(false, 1, true, 10);
+                else if (fixed) PACKED_GO(false, 2, true, 10);
+                else if (K == 8) PACKED_GO(false, 1, false, wg);
+                else PACKED_GO(false, 2, false, window);
+#undef PACKED_GO
+                if (K > 8) ++paired_launches;
+                ++packed_launches;
+                return;
+            }
             const bool paired = tiles ? tiles == 2 : cc == 103;
             if (!tiles && cc == 103 && grid_decode() && !ga.gy && g_mma_rt == 1) {
                 if (G == 40 && parts == 4 && yrows == 34816) {
@@ -3857,10 +3912,19 @@ struct Engine {
                         return;
                     }
                 }
-                if (K == 15 || K == 31) {
+                if ((K >= 9 && K <= 15) || (K >= 25 && K <= 31) || (K >= 33 && K <= 47) || (K >= 49 && K <= 63)) {
+                    // Keep an odd final tile narrow. All offsets are in live rows.
+                    const int prefix = K % 16 <= 8 ? K / 16 * 16 : K;
                     const int window = std::min(wg, mma_wg / 2);
-                    klaunch(true, mvm_mma_kernel<1, false, 2, false, true>, dim3(nb, parts, (K + 15) / 16), dim3(256),
-                            (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, window, gr);
+                    klaunch(true, mvm_mma_kernel<1, false, 2, false, true>, dim3(nb, parts, (prefix + 15) / 16),
+                            dim3(256), (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts,
+                            yrows, prefix, ss, ga, window, gr);
+                    if (prefix < K) {
+                        const size_t offset = (size_t) prefix * G;
+                        klaunch(true, mvm_mma_kernel<1, false>, dim3(nb, parts), dim3(256), sm, st, w,
+                                A_ + offset * 128, d8_ + offset * 4, sa_ + offset * 4, y + (size_t) prefix * parts * yrows,
+                                G, parts, yrows, K - prefix, ss ? ss + prefix : nullptr, ga, wg, gr);
+                    }
                     ++paired_launches;
                     return;
                 }
@@ -4029,7 +4093,8 @@ struct Engine {
         PrepArgs a{};
         a.signs = signs[1]; a.n = D_INNER; a.G = D_INNER / 128; a.A = A; a.d8 = d8; a.sa = sa;
         a.wide = K > 8 && !grid_decode(); a.apart = scratch; a.aml = ml; a.agate = gate; a.aposd = positions; a.asp = asp; a.asmax = splits;
-        prep_kernel<1><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
+        if (packed_grid(K)) prep_kernel<1, true><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
+        else prep_kernel<1><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
     }
     // Fixed for the engine context so all widths split a position alike.
     void attn_setup() {
@@ -4521,6 +4586,7 @@ double tr_tree_ms(void* p, int K, int ns, int pos, int S, int n) {
     }
     return t / n * 1e3;
 }
+unsigned tr_packed_launches(void* p) { return ((Engine*) p)->packed_launches; }
 unsigned tr_paired_launches(void* p) { return ((Engine*) p)->paired_launches; }
 void tr_prof_dump(int steps) {
     double tot = 0; for (auto& kv : g_times) tot += kv.second.first;
