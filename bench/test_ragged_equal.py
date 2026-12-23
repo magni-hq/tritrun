@@ -99,10 +99,30 @@ class Scheduling(unittest.TestCase):
 
     def test_full_pool_cli(self):
         with patch("bench.ragged_equal.Engine") as engine:
-            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
-                main(["model", "--mixed-128"])
-            self.assertEqual(err.exception.code, 2)
-            engine.assert_not_called()
+            for users in (8, 16, 32, 64):
+                with self.subTest(users=users), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as err:
+                        main(["model", "--users", str(users), "--mixed-128"])
+                    self.assertEqual(err.exception.code, 2)
+                    engine.assert_not_called()
+
+    def test_cli_capacity(self):
+        for users in (8, 16, 32, 64):
+            with self.subTest(users=users), patch("bench.ragged_equal.Engine") as engine:
+                recorder = Recorder()
+                engine.return_value = recorder
+                with patch.object(recorder, "batch_init", create=True) as init:
+                    with redirect_stdout(io.StringIO()) as output:
+                        main(["model", "--users", str(users)])
+                    init.assert_called_once_with(users)
+                engine.assert_called_once_with("model", ctx=1280, mtp=False)
+                waves = [json.loads(s) for s in output.getvalue().splitlines()]
+                self.assertEqual([(w["users"], w["mixed"]) for w in waves],
+                                 [(n, m) for n in (8, 16, 32, 64) if n <= users
+                                  for m in (False, True)])
+
+    def test_full_pool_waves(self):
+        with patch("bench.ragged_equal.Engine") as engine:
             for extra in ([], ["--mixed-128"]):
                 with self.subTest(extra=extra), redirect_stdout(io.StringIO()) as output:
                     engine.reset_mock()
