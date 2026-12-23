@@ -1,6 +1,7 @@
 """ctypes wrapper around libtritrun.so plus a tokenizer built from the GGUF vocabulary."""
 import ctypes
 import os
+from operator import index
 from typing import List, Optional
 
 from .gguf_meta import read_meta
@@ -149,7 +150,13 @@ class Engine:
         """Two 128-token chunks at one position. Requires -DTR_PAIR_PREFILL."""
         if len(prompts) != 2 or any(len(p) != 128 for p in prompts):
             raise ValueError("expected two 128-token chunks")
-        if len(slots) != 2 or slots[0] == slots[1] or any(not 0 <= s < self.capacity for s in slots):
+        try:
+            slots = [index(s) for s in slots]
+            position = index(position)
+        except TypeError as exc:
+            raise ValueError("expected integer slots and position") from exc
+        capacity = getattr(self, "capacity", 0)
+        if len(slots) != 2 or slots[0] == slots[1] or any(not 0 <= s < capacity for s in slots):
             raise ValueError("expected two distinct allocated slots")
         if not 0 <= position < 2**31:
             raise ValueError("invalid position")

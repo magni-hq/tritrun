@@ -3,6 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+from bench.pair_equal import prefill
 from tritrun.engine import Engine
 
 
@@ -36,9 +37,27 @@ class PairTest(unittest.TestCase):
         self.assertIsNone(self.e.batch_prefill_pair(self.p, [0, 1], emit=False))
         self.assertIsNone(self.fn.call_args.args[-1])
 
+    def test_before_init(self):
+        del self.e.capacity
+        with self.assertRaises(ValueError):
+            self.e.batch_prefill_pair(self.p, [0, 1])
+        self.fn.assert_not_called()
+
+    def test_benchmark_lengths(self):
+        engine = Mock()
+        p = self.p[0]
+        for prompts in ([], [[], []], [p + [0]] * 2, [p, p * 2]):
+            with self.subTest(lengths=list(map(len, prompts))), self.assertRaises(ValueError):
+                prefill(engine, prompts, True)
+        self.assertEqual(engine.mock_calls, [])
+
     def test_reject(self):
         for prompts, slots, pos in [(self.p, [0, 0], 0), (self.p, [0, 128], 0),
                                     (self.p, [-1, 0], 0), (self.p, [0, 1], 2**31),
+                                    (self.p + self.p[:1], [0, 1], 0),
+                                    (self.p, [0, 1, 2], 0), (self.p, [0], 0),
+                                    (self.p, [0, 1.0], 0), (self.p, [0, 1], 0.5),
+                                    (self.p, [0, 1], -1), (self.p[:1] + [[]], [0, 1], 0),
                                     (self.p[:1], [0, 1], 0), ([[], []], [0, 1], 0)]:
             with self.assertRaises(ValueError):
                 self.e.batch_prefill_pair(prompts, slots, pos)
