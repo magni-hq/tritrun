@@ -12,15 +12,22 @@ class Fixture:
         self.fault = fault
         self.calls = []
         self.resets = []
+        self.prefills = []
         self.references = []
+        self.prompts = []
 
     def generate(self, prompt, count, drafts, eos):
+        self.prompts.append(prompt.copy())
         self.references.append((len(prompt), count, drafts, eos))
         if self.fault == "short":
             count -= 1
         return [sum(prompt) + i for i in range(count)], {}
 
     def batch_prefill(self, chunk, slot, pos):
+        end = 128 if slot == 64 else 256
+        if not 0 < len(chunk) <= 128 or pos < 0 or pos + len(chunk) > end:
+            raise ValueError("invalid prompt chunk")
+        self.prefills.append((slot, pos, len(chunk)))
         if not pos:
             self.resets.append(slot)
         if not pos and slot in self.state and self.fault == "neighbor":
@@ -56,6 +63,13 @@ class Fixture:
 
 
 class RecycleTest(unittest.TestCase):
+    def test_invalid_chunks(self):
+        for slot, pos, size in ((127, 256, 0), (127, 128, 0), (127, 256, 1),
+                                (64, 128, 1), (0, 0, 129), (0, -1, 1)):
+            with self.subTest(slot=slot, pos=pos, size=size), self.assertRaisesRegex(
+                    ValueError, "invalid prompt chunk"):
+                Fixture().batch_prefill([1] * size, slot, pos)
+
     def test_width(self):
         for width in (0, 128):
             with self.assertRaises(ValueError):
@@ -66,6 +80,10 @@ class RecycleTest(unittest.TestCase):
             with self.subTest(width=width):
                 engine = Fixture()
                 self.assertEqual(check(engine, width), 25 + 24 * width)
+                if width == 127:
+                    rng = random.Random(37)
+                    for prompt in engine.prompts:
+                        self.assertEqual(prompt, [rng.randrange(100, 65000) for _ in prompt])
                 self.assertEqual(len(engine.calls), 24)
                 self.assertEqual(engine.resets[0], 64)
                 cycle = engine.resets[1:1 + width]
@@ -73,6 +91,10 @@ class RecycleTest(unittest.TestCase):
                 self.assertIn(127, cycle)
                 self.assertNotIn(64, cycle)
                 self.assertEqual(engine.resets[1:], cycle + cycle[::-1] + cycle)
+                self.assertEqual(len(engine.prefills), 1 + 6 * width)
+                chunks = [(s, pos, 128) for group in (cycle, cycle[::-1], cycle)
+                          for pos in (0, 128) for s in group]
+                self.assertEqual(engine.prefills, [(64, 0, 128), *chunks])
                 for i, (slots, positions) in enumerate(engine.calls):
                     expected = [(64, 128 + i)]
                     if i % 8 != 7:
