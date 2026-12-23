@@ -3428,6 +3428,7 @@ struct Engine {
     // TR_SPEC_RANK=1 (measurement): per draft position, rank of the verified token among the draft logits and its relation to the top-2 margin
     const bool rank_on = getenv("TR_SPEC_RANK") != nullptr; float* rank_buf = nullptr; double rank_st[KREC][48] = {};
 
+    unsigned paired_launches = 0;  // host dispatch count for the parity benchmark
     bool exact_grid = false;
     bool grid_decode() const { return exact_grid && batch_max_len; }
     int kmax = KMAX;                                 // widest step (prefill width); below KMAX in the low-VRAM mode
@@ -3820,6 +3821,7 @@ struct Engine {
                 const int window = std::min(wg, mma_wg / 2);
                 klaunch(true, mvm_mma_kernel<1, false, 2>, dim3(nb, parts, K / 16), dim3(256),
                         (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, window, gr);
+                ++paired_launches;
                 return;
             }
 #define MMA_GO(RT_) { if (ga.gy) klaunch(true, mvm_mma_kernel<RT_, true>, dim3(nb, parts + ga.gy), dim3(256), sm, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, wg, gr); \
@@ -4459,6 +4461,7 @@ double tr_tree_ms(void* p, int K, int ns, int pos, int S, int n) {
     }
     return t / n * 1e3;
 }
+unsigned tr_paired_launches(void* p) { return ((Engine*) p)->paired_launches; }
 void tr_prof_dump(int steps) {
     double tot = 0; for (auto& kv : g_times) tot += kv.second.first;
     fprintf(stderr, "kernel profile over %d steps (synchronised, launch latency included):\n", steps);

@@ -3,6 +3,7 @@
 Compare unique streams bitwise, including the last row of each tile.
 """
 import argparse
+import ctypes
 import os
 
 import numpy as np
@@ -11,6 +12,21 @@ from tritrun.engine import Engine
 
 
 def check(engine):
+    launches = engine.lib.tr_paired_launches
+    launches.argtypes = [ctypes.c_void_p]
+    launches.restype = ctypes.c_uint
+
+    def step(tokens, slots, positions):
+        before = launches(engine.h)
+        scores = engine.batch_step_logits(tokens, slots, positions)
+        count = ctypes.c_uint(launches(engine.h) - before).value
+        # Four projections per layer. A fallback can also match every logit.
+        width = len(tokens)
+        expected = 4 * 64 if width % 16 == 0 else 0
+        if count != expected:
+            raise AssertionError(f"width {width}: expected {expected} paired launches, got {count}")
+        return scores
+
     # Position zero resets a slot. Build isolated references once and
     # reuse them for every width, including partial final tiles.
     refs = []
@@ -18,7 +34,7 @@ def check(engine):
         rows = []
         for pos in range(3):
             token = 3000 + 3 * slot + pos
-            row = engine.batch_step_logits([token], [slot], [pos])[0]
+            row = step([token], [slot], [pos])[0]
             if row.ndim != 1 or not row.size or not np.isfinite(row).all():
                 raise AssertionError("invalid reference")
             rows.append(row.view(np.uint32).copy())
@@ -27,7 +43,7 @@ def check(engine):
         for pos in range(3):
             slots = [(i + pos) % width for i in reversed(range(width))]
             tokens = [3000 + 3 * slot + pos for slot in slots]
-            scores = engine.batch_step_logits(tokens, slots, [pos] * width)
+            scores = step(tokens, slots, [pos] * width)
             if scores.shape != (width, refs[0][0].size):
                 raise AssertionError("incomplete logits")
             for slot, row in zip(slots, scores):

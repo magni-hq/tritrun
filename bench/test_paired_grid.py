@@ -2,7 +2,7 @@ import io
 import os
 import unittest
 from contextlib import redirect_stderr
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -15,8 +15,17 @@ class Fixture:
         self.calls = []
         self.buffer = np.empty((128, 4), dtype=np.float32)
         self.fault = fault
+        self.h = object()
+        self.count = (1 << 32) - 128
+        self.lib = Mock()
+        self.lib.tr_paired_launches.side_effect = lambda h: self.count
 
     def batch_step_logits(self, tokens, slots, positions):
+        n = len(tokens)
+        delta = 256 if n % 16 == 0 else 0
+        if n == self.width:
+            delta = {'fallback': 0, 'partial': 255, 'extra': 257, 'tail': 1}.get(self.fault, delta)
+        self.count = (self.count + delta) % (1 << 32)
         self.calls.append((list(tokens), list(slots), list(positions)))
         result = np.array([[t, s, p, 0] for t, s, p in zip(tokens, slots, positions)], dtype=np.float32)
         if len(tokens) == 1:
@@ -52,6 +61,11 @@ class GridTest(unittest.TestCase):
                 self.assertEqual(next(calls, None), (tokens, order, [pos] * width))
                 order = order[-1:] + order[:-1]
         self.assertIsNone(next(calls, None))
+
+    def test_dispatch(self):
+        for fault, width in [('fallback', 16), ('partial', 32), ('extra', 128), ('tail', 127)]:
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, "paired launches"):
+                check(Fixture(fault, width))
 
     def test_bad_references(self):
         for fault in ('nan', 'empty', 'rank'):
