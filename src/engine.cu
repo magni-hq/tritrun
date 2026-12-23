@@ -2790,8 +2790,8 @@ __global__ __launch_bounds__(256) void attn_wide_combine(const float* part, cons
 }
 // the splits of a one-token attn_dec_kernel call combined in order (as prep mode 4), times the gate, as floats (MTP head)
 __global__ __launch_bounds__(256) void attn_split_combine(const float* part, const float2* ml, const float* gate, float* out, const int* posd, int pos, int SP, int smax) {
-    if (posd) pos = *posd;
-    const int h = blockIdx.x, d = threadIdx.x, S = (pos + 1 + SP - 1) / SP;
+    if (posd) pos = posd[blockIdx.y];
+    const int h = blockIdx.x + 24 * blockIdx.y, d = threadIdx.x, S = (pos + 1 + SP - 1) / SP;
     const size_t r0 = (size_t) h * smax;
     float M = -1e30f;
     for (int q = 0; q < S; ++q) M = fmaxf(M, ml[r0 + q].x);
@@ -3895,7 +3895,7 @@ struct Engine {
 #define P(name, ...) { PROF_BEGIN(st); for (int _i = 0; _i < (g_prof ? g_rep : 1); ++_i) { __VA_ARGS__; } PROF_END(st, name); }
     // Keep the single-token split width and merge order. Configure dynamic
     // shared memory only for the selected specialization.
-    template<int NB, bool Q8>
+    template<int NB, bool Q8, bool Draft = false>
     void batch_decode(AttentionRows rows, const half* kc, const half* vc, float* part,
                       float2* ml, int K, int splits, bool setup) {
         constexpr size_t bytes = Q8 ? AD_SMEM8(1, NB) : AD_SMEM(1, NB);
@@ -3905,7 +3905,7 @@ struct Engine {
             return;
         }
         attn_dec_kernel<1, NB, Q8, false, true><<<dim3(4, splits, K), AD_NT, bytes, st>>>(
-            Q, kc, vc, ctx, 1, asp, splits, part, ml, rows, 0, 0);
+            Q, kc, vc, ctx, 1, asp, splits, part, ml, rows, 0, Draft ? 1 : 0);
     }
     template<int NB, int HB>
     void batch_scalar(AttentionRows rows, const half* kc, const half* vc, float* part,

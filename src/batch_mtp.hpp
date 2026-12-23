@@ -62,6 +62,37 @@ int pair_prefill(int K, const int* ids, int s, int pos, int* next) {
     return 0;
 }
 
+// The draft cache starts at position one. Reuse trunk scratch before
+// verification starts, keeping the draft head output in float.
+void pair_attention(int B, const int* slots, const int* pos, const float* yq, float* a, bool grouped) {
+    auto& m = mtp;
+    if (grouped && B > 1 && as_ver == 2 && mtp_part) {
+        CK(cudaMemcpyAsync(batch_slots, slots, B * sizeof(int), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(batch_pos, pos, B * sizeof(int), cudaMemcpyHostToDevice, st));
+        const AttentionRows rows{batch_slots, batch_pos};
+        const int splits = *std::max_element(pos, pos+B) / asp + 1;
+        auto* ml = reinterpret_cast<float2*>(batch_scratch + (size_t) B * D_INNER * splits);
+        auto run = as_nb == 2 ? (kv8 ? &Engine::batch_decode<2,true,true> : &Engine::batch_decode<2,false,true>)
+                              : (kv8 ? &Engine::batch_decode<1,true,true> : &Engine::batch_decode<1,false,true>);
+        if (batch_attn_buffers != as_nb) {
+            (this->*run)(rows, pair_k, pair_v, batch_scratch, ml, B, splits, true);
+            batch_attn_buffers = as_nb;
+        }
+        attn_prep_kernel<1,true><<<dim3(32,B), 256, 0, st>>>(yq, 1, 14336, m.qnorm, m.knorm,
+            Q, gate, pair_k, pair_v, ctx, 0, rope_base, 0, rows, 1 << 30, kv8);
+        (this->*run)(rows, pair_k, pair_v, batch_scratch, ml, B, splits, false);
+        attn_split_combine<<<dim3(24,B), 256, 0, st>>>(batch_scratch, ml, gate, a, batch_pos, 0, asp, splits);
+        return;
+    }
+    for (int i = 0; i < B; ++i) {
+        const size_t off = slots[i] * kv_bytes() / sizeof(half);
+        half *k = pair_k + off, *v = pair_v + off;
+        attn_prep_kernel<1><<<32, 256, 0, st>>>(yq + i * 14336, 1, 14336, m.qnorm, m.knorm,
+            m.Q, m.gateb, k, v, ctx, pos[i], rope_base, 0, nullptr, 1 << 30, (int) kv8);
+        attn(m.Q, m.gateb, k, v, pos[i], a + i * D_INNER, 1, 1);
+    }
+}
+
 void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* draft) {
     auto& m = mtp;
     float *cat = pair_work, *y0 = cat + 2 * B * D_MODEL, *yn = y0 + B * D_MODEL,
@@ -74,13 +105,8 @@ void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* 
     q4mv(m.eh, cat, y0, D_MODEL, B);
     norm(y0, nullptr, nullptr, m.attn_norm, yn, D_MODEL, B);
     q4mv(m.qkv, yn, yq, 14336, B);
-    for (int i = 0; i < B; ++i) {
-        const size_t off = slots[i] * kv_bytes() / sizeof(half);
-        half *k = pair_k + off, *v = pair_v + off;
-        attn_prep_kernel<1><<<32, 256, 0, st>>>(yq + i * 14336, 1, 14336, m.qnorm, m.knorm,
-            m.Q, m.gateb, k, v, ctx, pos[i], rope_base, 0, nullptr, 1 << 30, (int) kv8);
-        attn(m.Q, m.gateb, k, v, pos[i], a + i * D_INNER, 1, 1);
-    }
+    static const bool grouped = getenv("TR_GROUP_DRAFT_ATTN") && atoi(getenv("TR_GROUP_DRAFT_ATTN")) == 1;
+    pair_attention(B, slots, pos, yq, a, grouped);
     q4mv(m.wo, a, yn, D_MODEL, B);
     norm(y0, yn, y1, m.post_norm, yn, D_MODEL, B);
     q4mv(m.gu, yn, gu, 2 * D_FF, B);
