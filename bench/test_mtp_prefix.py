@@ -51,6 +51,29 @@ class DraftPrefix(unittest.TestCase):
         self.assertEqual(batch.prefill([4], 0, 1), 42)
         self.assertEqual((batch.drafted, batch.accepted), (0, 0))
 
+    def test_defer_keeps_other_prompts_pending(self):
+        e = engine()
+        e.lib.tr_batch_mtp_probe = Mock()
+        batch = BatchMTP(e, adaptive=True)
+        for width in (8, 32, 64, 128):
+            with self.subTest(width=width):
+                for slot in range(width):
+                    batch.prefill_prefix([3], slot)
+                for slot in reversed(range(width)):
+                    batch.defer_join(slot)
+                    batch.defer_join(slot)
+                    self.assertEqual(batch.prefilling, set(range(slot)))
+
+    def test_continuation_does_not_reactivate_retired_history(self):
+        e = engine()
+        e.lib.tr_batch_mtp_probe = Mock()
+        batch = BatchMTP(e, adaptive=True)
+        batch.off.update((0, 127))
+        batch.prefill_prefix([3], 127, 128)
+        self.assertEqual(batch.off, {0, 127})
+        batch.prefill_prefix([4], 127, 0)
+        self.assertEqual(batch.off, {0})
+
     def test_fallback(self):
         e = engine(False)
         batch = BatchMTP(e)
