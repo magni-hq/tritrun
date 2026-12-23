@@ -2999,7 +2999,11 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
         if (x0 != g0) __syncthreads();                          // the previous window has been read
         if constexpr (Packed) {
             for (int i = tid; i < Tiles * nw * MMA_GB; i += 256)
+#if __CUDA_ARCH__ >= 800
                 cp_async16(sX + i, ((const uint4*) A) + (size_t) x0 * Tiles * MMA_GB + i);
+#else
+                sX[i] = ((const uint4*) A)[(size_t) x0 * Tiles * MMA_GB + i];
+#endif
             cp_async_commit();
             cp_async_wait<0>();
         } else {
@@ -3804,8 +3808,15 @@ struct Engine {
         }();
         return tiles;
     }
+    bool small_test() const {
+#ifdef TR_PACK_TEST
+        return cc == 75 || cc == 86 || cc == 89 || cc == 120;
+#else
+        return false;
+#endif
+    }
     bool packed_grid(int K) const {
-        return grid_decode() && cc == 103 && g_mma_rt == 1 && mma_wg >= 20 && !tile_override()
+        return grid_decode() && ((cc == 103 && mma_wg >= 20) || small_test()) && g_mma_rt == 1 && !tile_override()
             && (K == 8 || K == 16 || K == 32 || K == 64 || K == 128);
     }
     // --- launches ---
@@ -3882,7 +3893,7 @@ struct Engine {
             // partitions, 32-element scales and total shared memory budget.
             const int tiles = tile_override();
             if (packed_grid(K)) {
-                const bool fixed = G == 40 && parts == 4 && yrows == 34816;
+                const bool fixed = mma_wg >= (K == 8 ? 10 : 20) && G == 40 && parts == 4 && yrows == 34816;
                 const int window = std::min(wg, mma_wg / 2);
 #define PACKED_GO(GT_, T_, FIX_, WG_) klaunch(true, mvm_mma_kernel<1, GT_, T_, FIX_, false, true>, \
                     dim3(nb, parts + ga.gy, K / (8 * T_)), dim3(256), T_ * WG_ * MMA_GB * 16, \
@@ -3897,8 +3908,8 @@ struct Engine {
                 ++packed_launches;
                 return;
             }
-            const bool paired = tiles ? tiles == 2 : cc == 103;
-            if (!tiles && cc == 103 && grid_decode() && !ga.gy && g_mma_rt == 1) {
+            const bool paired = tiles ? tiles == 2 : cc == 103 || small_test();
+            if (!tiles && (cc == 103 || small_test()) && grid_decode() && !ga.gy && g_mma_rt == 1) {
                 if (G == 40 && parts == 4 && yrows == 34816) {
                     if (K == 8 && mma_wg >= 10) {
                         klaunch(true, mvm_mma_kernel<1, false, 1, true>, dim3(nb, parts), dim3(256),
@@ -3929,7 +3940,7 @@ struct Engine {
                     return;
                 }
             }
-            if (paired && (cc == 90 || cc == 103) && grid_decode() && K % 16 == 0 && !ga.gy && g_mma_rt == 1) {
+            if (paired && (cc == 90 || cc == 103 || small_test()) && grid_decode() && K % 16 == 0 && !ga.gy && g_mma_rt == 1) {
                 const int window = std::min(wg, mma_wg / 2);
                 klaunch(true, mvm_mma_kernel<1, false, 2>, dim3(nb, parts, K / 16), dim3(256),
                         (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, window, gr);
