@@ -1343,9 +1343,9 @@ __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float
 
 // gated delta net: 48 v-heads, 128x128 state per head (stored [head][col][row]); tokens are applied sequentially.
 // KT >= K: the inputs of all tokens are loaded before the recurrence starts
-template <int KT, bool TR, bool PDL>
+template <int KT, bool TR, bool PDL, bool SavePrefixes = false>
 __device__ __forceinline__ void gdn_step(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
-                           const float* S_in, float* S_out, float* out, int K, int ns, bool fresh) {
+                           const float* S_in, float* S_out, float* out, int K, int ns, bool fresh, float* prefixes = nullptr) {
     const int h = blockIdx.x, cgrp = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int col = cgrp * 8 + warp;
@@ -1385,6 +1385,13 @@ __device__ __forceinline__ void gdn_step(const float* qkv, const float* g_raw, c
         }
         acc = warp_sum(acc) * 0.088388347648318447f;        // 1 / sqrt(128)
         if (lane == 0 && out) out[(size_t) row * D_INNER + h * 128 + col] = acc;
+        if constexpr (SavePrefixes) {
+            static_assert(!TR && !PDL);
+            if (k + 1 < K) {
+                float* saved = prefixes + ((size_t(k) * 48 + h) * 128 + col) * 128;
+                for (int r = 0; r < 4; ++r) saved[r * 32 + lane] = s_[r];
+            }
+        }
     }
     for (int r = 0; r < 4; ++r) Sw[r * 32 + lane] = s_[r];
 }
@@ -1415,6 +1422,21 @@ __global__ void batch_conv_kernel(const float* y, int parts, int rows, const flo
             zs ? zs + i * (QKV + D_INNER) : nullptr, 0, positions[i] == 0);
         input = output;
     }
+}
+
+// Verification packs complete, equal-width chains in slot order. Each warp
+// owns one column across the chain. Save intermediate states for rejection
+// but keep the next step's input in registers, including on partial tiles.
+template<int Width>
+__global__ void chain_gdn_kernel(const float* qkv, const float* gates, const float* dt,
+                                 const float* a, float* pool, float* out,
+                                 const int* slots, float* prefix) {
+    constexpr size_t words = 48 * 128 * 128;
+    const int chain = blockIdx.z, first = chain * Width;
+    float* state = pool + slots[first] * words;
+    gdn_step<Width, false, false, true>(qkv + first * QKV, gates + first * GATE96, dt, a,
+        state, state, out + first * D_INNER, Width, 0, false,
+        prefix + chain * (Width - 1) * words);
 }
 
 __global__ void batch_gdn_kernel(const float* qkv, const float* gates, const float* dt,
@@ -3883,6 +3905,16 @@ struct Engine {
 #define BATCH_CQ(G) batch_conv_kernel<G><<<dim3(80, K), 128, 0, st>>>(ybuf, out_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[0], qkv, K <= 8 ? zsum : nullptr, K, slots, positions, prefix, verify_width)
         GRP_SW(out_grp(y.A, K), BATCH_CQ)
 #undef BATCH_CQ
+        static const bool carry = getenv("TR_BATCH_CHAIN_GDN") && atoi(getenv("TR_BATCH_CHAIN_GDN")) == 1;
+        if (prefix && carry) {
+            // pair_step validates positive positions and unique slots before dispatch.
+#define CHAIN_GDN(W) chain_gdn_kernel<W><<<dim3(48, 16, K / W), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[0], gout, slots, prefix + prefix_capacity * 3 * QKV)
+            if (verify_width == 2) CHAIN_GDN(2);
+            else if (verify_width == 3) CHAIN_GDN(3);
+            else CHAIN_GDN(4);
+#undef CHAIN_GDN
+            return;
+        }
         batch_gdn_kernel<<<dim3(48, 16, K), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a,
             y.gdn[0], gout, K, slots, positions, prefix ? prefix + prefix_capacity * 3 * QKV : nullptr, verify_width);
     }
