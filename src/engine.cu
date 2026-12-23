@@ -2878,14 +2878,19 @@ __device__ __forceinline__ void mma_s8c(int (&D)[4], const u32 (&Af)[4], const u
     asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(D[2]), "+r"(D[3]) : "r"(Af[3]), "r"(b1));
 #endif
 }
-template <int RT, bool GT, int Tiles = 1>
+template <int RT, bool GT, int Tiles = 1, bool Fixed = false, bool Pad = false>
 __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
-                                                         const int G, const int parts, const int yrows, const int total, const ssq_t* ssq, const GateArgs ga, const int WG, const int GR) {
+                                                         const int in_G, const int in_parts, const int in_yrows, const int total, const ssq_t* ssq, const GateArgs ga, const int in_WG, const int GR) {
+    // A full feed-forward window covers ten groups per partition.
+    static_assert(!Fixed || (!Pad && RT == 1 && !GT));
+    static_assert(!Pad || Tiles == 2);
+    const int G = Fixed ? 40 : in_G, parts = Fixed ? 4 : in_parts;
+    const int yrows = Fixed ? 34816 : in_yrows, WG = Fixed ? 10 : in_WG;
     // Only unfused projections use multiple tiles. The gate has a separate
     // launch for batches above eight rows. Each tile keeps the narrow scales.
     static_assert(Tiles == 1 || (Tiles == 2 && !GT && RT == 1));
     const int start = 8 * Tiles * blockIdx.z;
-    const int K = min(8 * Tiles, total - start);
+    const int K = Fixed ? 8 * Tiles : min(8 * Tiles, total - start);
     A += start * G * 128;
     d8 += start * G * 4;
     sa += start * G * 4;
@@ -2967,9 +2972,10 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
             u32* dst = (u32*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + (c >> 2) * 32 + (Tiles == 1 ? tok : tok % 8) * 4) + (c & 3);
             dst[0] = v.x; dst[4] = v.y; dst[8] = v.z; dst[12] = v.w;
         }
-        for (int i = tid; i < K * nw; i += 256) {
+        // Fill the final scale pair even when only the first row is live.
+        for (int i = tid; i < (Pad ? 8 * Tiles : K) * nw; i += 256) {
             const int tok = i / nw, gi = i - tok * nw, t = tok >> 1, v = tok & 1;
-            const size_t o = ((size_t) tok * G + x0 + gi) * 4;
+            const size_t o = ((size_t) (Pad ? min(tok, K - 1) : tok) * G + x0 + gi) * 4;
             const float4 d = *(const float4*) (d8 + o); const int4 s4 = *(const int4*) (sa + o);
             float* dst = (float*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + 64 + (Tiles == 1 ? t : t % 4));
             dst[v * 2] = d.x; dst[v * 2 + 1] = d.y; dst[32 + v * 2] = d.z; dst[32 + v * 2 + 1] = d.w;
@@ -2977,6 +2983,7 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
             dm[v * 2] = F_MAGIC_I - s4.x; dm[v * 2 + 1] = F_MAGIC_I - s4.y; dm[32 + v * 2] = F_MAGIC_I - s4.z; dm[32 + v * 2 + 1] = F_MAGIC_I - s4.w;
         }
         __syncthreads();
+#pragma unroll 1
         for (int g = x0; g < x0 + nw; ++g) {
             const uint4* group = sX + (size_t) (g - x0) * Tiles * MMA_GB;
             const u32* Wn = Wc + (size_t) (g + 1) * 7 * CH;
@@ -3821,6 +3828,28 @@ struct Engine {
                 return value ? (atoi(value) == 2 ? 2 : 1) : 0;
             }();
             const bool paired = tiles ? tiles == 2 : cc == 103;
+            if (!tiles && cc == 103 && grid_decode() && !ga.gy && g_mma_rt == 1) {
+                if (G == 40 && parts == 4 && yrows == 34816) {
+                    if (K == 8 && mma_wg >= 10) {
+                        klaunch(true, mvm_mma_kernel<1, false, 1, true>, dim3(nb, parts), dim3(256),
+                                10 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, 10, gr);
+                        return;
+                    }
+                    if (K % 16 == 0 && mma_wg >= 20) {
+                        klaunch(true, mvm_mma_kernel<1, false, 2, true>, dim3(nb, parts, K / 16), dim3(256),
+                                20 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, 10, gr);
+                        ++paired_launches;
+                        return;
+                    }
+                }
+                if (K == 15 || K == 31) {
+                    const int window = std::min(wg, mma_wg / 2);
+                    klaunch(true, mvm_mma_kernel<1, false, 2, false, true>, dim3(nb, parts, (K + 15) / 16), dim3(256),
+                            (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, window, gr);
+                    ++paired_launches;
+                    return;
+                }
+            }
             if (paired && (cc == 90 || cc == 103) && grid_decode() && K % 16 == 0 && !ga.gy && g_mma_rt == 1) {
                 const int window = std::min(wg, mma_wg / 2);
                 klaunch(true, mvm_mma_kernel<1, false, 2>, dim3(nb, parts, K / 16), dim3(256),

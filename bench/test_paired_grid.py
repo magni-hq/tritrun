@@ -22,7 +22,8 @@ class Fixture:
 
     def batch_step_logits(self, tokens, slots, positions):
         n = len(tokens)
-        delta = 256 if n % 16 == 0 else 0
+        paired = n % 16 == 0 or ("TR_MMA_TILES" not in os.environ and n in (15, 31))
+        delta = 256 if paired else 0
         if n == self.width:
             delta = {'fallback': 0, 'partial': 255, 'extra': 257, 'tail': 1}.get(self.fault, delta)
         self.count = (self.count + delta) % (1 << 32)
@@ -62,6 +63,14 @@ class GridTest(unittest.TestCase):
                 order = order[-1:] + order[:-1]
         self.assertIsNone(next(calls, None))
 
+    def test_partial_pairs(self):
+        for settings in ({}, {"TR_MMA_TILES": "2"}):
+            with patch.dict(os.environ, settings, clear=True):
+                check(Fixture(None))
+                for width in (15, 31):
+                    with self.assertRaisesRegex(AssertionError, "paired launches"):
+                        check(Fixture("extra" if settings else "fallback", width))
+
     def test_dispatch(self):
         for fault, width in [('fallback', 16), ('partial', 32), ('extra', 128), ('tail', 127)]:
             with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, "paired launches"):
@@ -97,6 +106,6 @@ class GridTest(unittest.TestCase):
 
     def test_corrupt_last_tile(self):
         for fault in ('alias', 'sign', 'truncated'):
-            for width in (8, 17, 48, 80, 96, 112, 127, 128):
+            for width in (8, 15, 17, 31, 48, 80, 96, 112, 127, 128):
                 with self.subTest(fault=fault, width=width), self.assertRaises(AssertionError):
                     check(Fixture(fault, width))

@@ -12,6 +12,7 @@ from tritrun.engine import Engine
 
 
 def check(engine):
+    default_tiles = "TR_MMA_TILES" not in os.environ
     launches = engine.lib.tr_paired_launches
     launches.argtypes = [ctypes.c_void_p]
     launches.restype = ctypes.c_uint
@@ -22,7 +23,8 @@ def check(engine):
         count = ctypes.c_uint(launches(engine.h) - before).value
         # Four projections per layer. A fallback can also match every logit.
         width = len(tokens)
-        expected = 4 * 64 if width % 16 == 0 else 0
+        paired = width % 16 == 0 or (default_tiles and width in (15, 31))
+        expected = 4 * 64 if paired else 0
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} paired launches, got {count}")
         return scores
