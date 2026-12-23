@@ -7,10 +7,10 @@ from tritrun.batch_mtp import BatchMTP
 import tritrun.engine as runtime
 
 
-def check(e, prompts, n, depth=1):
+def check(e, prompts, n, depth=1, adaptive=False):
     users = len(prompts)
     refs = [e.generate(p, n, 0, [-2])[0] for p in prompts]
-    batch = BatchMTP(e)
+    batch = BatchMTP(e, adaptive=adaptive)
     actual = []
     for i, prompt in enumerate(prompts):
         for j in range(0, len(prompt), 128):
@@ -46,8 +46,9 @@ def check(e, prompts, n, depth=1):
         slots.reverse()
     if any(len(x) != n for x in actual) or actual != refs:
         raise AssertionError("incomplete streams")
-    print(json.dumps(dict(users=users, max_draft=depth, equal=True, reference=refs, actual=actual,
+    print(json.dumps(dict(users=users, max_draft=depth, adaptive=adaptive, equal=True, reference=refs, actual=actual,
                           draft_n=batch.drafted, draft_n_accepted=batch.accepted,
+                          accept_rate=batch.accepted / batch.drafted if batch.drafted else None,
                           decode_seconds=perf_counter()-start, device_bytes=e.device_bytes())), flush=True)
 
 
@@ -58,6 +59,7 @@ if __name__ == "__main__":
     parser.add_argument("users", type=int, nargs="+")
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--depth", type=int, choices=(1, 2, 3), default=1)
+    parser.add_argument("--adaptive", action="store_true", help="exercise probe and draft retirement paths")
     args = parser.parse_args()
     with open(args.traffic) as f:
         prompts = [json.loads(next(f))["ids"] for _ in range(max(args.users))]
@@ -67,4 +69,4 @@ if __name__ == "__main__":
     e = runtime.Engine(args.model, ctx=max(map(len, prompts))+args.tokens)
     e.batch_init(max(args.users))
     for users in args.users:
-        check(e, prompts[:users], args.tokens, args.depth)
+        check(e, prompts[:users], args.tokens, args.depth, args.adaptive)

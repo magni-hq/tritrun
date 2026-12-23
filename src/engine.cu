@@ -1699,6 +1699,16 @@ __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const f
 // KV layout per layer: [kvhead 4][ctx][256] fp16; with TR_KV8=1 (kv8): int8 [kvhead 4][ctx][256], then fp16 scales [4][ctx][8], one per
 // 32 dimensions (q8_0 style: d = max|x| / 127, q = round(x / d), x ~ q d).  Same base pointers (kc / vc), reinterpreted.
 // ---------------------------------------------------------------------------------------------
+#include "probe_history.hpp"
+
+__global__ void probe_exchange_kernel(const int* slots, float4* history,
+                                      const float4* target, float4* previous) {
+    static_assert(D_MODEL % 4 == 0);
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col < D_MODEL / 4)
+        probe_exchange<D_MODEL / 4>(blockIdx.y, col, slots, history, target, previous);
+}
+
 // A slot holds all four heads, including the trailing scale plane for Q8.
 struct AttentionRows {
     const int *slots, *positions;
@@ -4251,11 +4261,17 @@ struct Engine {
         else q4mv_kernel<4><<<dim3((nr + 63) / 64, (K + 3) / 4), 512, 0, st>>>(m.nib, m.sc, x, y, m.rows, r0, m.nblk, ystride, K);
     }
     // MTP K/V rows for K consecutive tokens: (embedding of toks[k], h[k]) at positions pos..pos+K-1.  Uses trunk scratch, no extra VRAM
-    void mtp_catchup(const float* h, const int* toks, int K, int pos, const unsigned char* rows = nullptr) {
+    // With batch metadata, K >= 2 distinct slots use their own positions.
+    void mtp_catchup(const float* h, const int* toks, int K, int pos, const unsigned char* rows = nullptr,
+                     const AttentionRows* batch = nullptr) {
         if (K <= 0) return;
-        kv_ensure(pos + K);
+        if (!batch) kv_ensure(pos + K); // batch caches are fully allocated
         Mtp& m = mtp;
-        float* be = rx; float* cat = qkv; float* y0 = gout; float* yn = gated; float* ykv = Q;
+        float* be = rx; float* cat = qkv; float* y0 = gout; float* yn = gated;
+        // The projection has finished reading cat before KV reuses it.
+        // Leave the query prefix addressable for attn_prep_kernel.
+        static_assert(2 * QKV >= 12288 + 2 * 2048);
+        float* ykv = batch ? cat + 12288 : Q;
         if (rows) embed_kernel<<<dim3(5, K), 256, 0, st>>>(rows, signs[0], be);     // rows already on the device (GPU drafts)
         else embed_gpu(toks, K, be);
         norm(be, nullptr, nullptr, m.enorm, cat, 2 * D_MODEL, K);
@@ -4263,6 +4279,11 @@ struct Engine {
         q4mv(m.eh, cat, y0, D_MODEL, K);
         norm(y0, nullptr, nullptr, m.attn_norm, yn, D_MODEL, K);
         q4mv(m.qkv, yn, ykv, 2048, K, 12288, 2048);
+        if (batch) {
+            attn_prep_kernel<1, true><<<dim3(8, K), 256, 0, st>>>(cat, 1, 2048, m.qnorm, m.knorm,
+                m.Q, m.gateb, pair_k, pair_v, ctx, 0, rope_base, 24, *batch, 1 << 30, (int) kv8);
+            return;
+        }
         attn_prep_kernel<1><<<dim3(8, K), 256, 0, st>>>(ykv - 12288, 1, 2048, m.qnorm, m.knorm, m.Q, m.gateb, m.kc, m.vc, ctx, pos, rope_base, 24, nullptr, 1 << 30, (int) kv8);
     }
     int mtp_row(const float* h, int tok, int pos, bool draft) {

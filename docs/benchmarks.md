@@ -111,3 +111,21 @@ F16). The breakdown by buffer, a 6 GB fit test and the low-VRAM prefill mode are
 `tr_load` at context 4,096, a fresh process each time, median of 4 (`results/integrate3.log`), plain / MTP, previous version
 -> this one: RTX 5090 2.69 / 2.93 -> 2.66 / 3.05 s, A10G 3.40 / 3.47 -> 3.27 / 3.85, L4 3.91 / 4.22 -> 3.89 / 4.46, T4 4.17 /
 4.45 -> 4.17 / 4.52. MTP costs 0.07 to 0.38 s more than before because every decode graph is captured at load.
+
+### Batched draft history during calibration
+
+Run the following in separate processes with the same model and tokenized prompts.
+Each run compares every generated token with isolated greedy generation.
+
+```sh
+for mode in 0 1; do
+    TR_BATCH_PROBE_HISTORY=$mode PYTHONPATH=. python3 bench/batch_mtp_equal.py \
+        "$model" "$traffic" 8 32 64 128 --depth 3 --adaptive --tokens 256
+done
+```
+
+Mode 1 groups the draft cache updates after a plain calibration step. Mode 0
+updates each slot separately and remains the default. The calibration timer
+excludes this work, while total decode time includes it. Acceptance is the
+number of accepted draft tokens divided by proposals, or null without proposals.
+Adaptive decisions depend on timing, so compare proposal counts alongside time.

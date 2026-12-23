@@ -128,13 +128,26 @@ int pair_probe(int B, const int* ids, const int* slots, const int* pos, int* pai
         int rc = batch_step(n, ids, slots, pos, pairs, nullptr);
         if (rc) return rc;
         *probe += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-        for (int i = 0; i < n; ++i) {
-            const int s = slots[i];
-            float* last = pair_hidden + s * D_MODEL;
-            pair_fill(s, last, ids + i, 1, pos[i]);
-            pair_copy(last, hlast + i * D_MODEL);
-            pair_lengths[s] = pos[i] + 1;
+        static const bool grouped = getenv("TR_BATCH_PROBE_HISTORY") && atoi(getenv("TR_BATCH_PROBE_HISTORY")) == 1;
+        // Distinct slots and the tile limit above guarantee one batch_forward.
+        // Its uploaded tokens, slots and positions still describe all n rows.
+        if (grouped && n > 1) {
+            // gated holds the previous hidden until hnorm consumes it, before
+            // the attention normalization writes gated on the same stream.
+            static_assert(D_INNER >= D_MODEL);
+            probe_exchange_kernel<<<dim3((D_MODEL / 4 + 255) / 256, n), 256, 0, st>>>(
+                batch_slots, (float4*) pair_hidden, (const float4*) hlast, (float4*) gated);
+            const AttentionRows rows{batch_slots, batch_pos};
+            mtp_catchup(gated, nullptr, n, 0, tok_rows, &rows);
+        } else {
+            for (int i = 0; i < n; ++i) {
+                const int s = slots[i];
+                float* last = pair_hidden + s * D_MODEL;
+                pair_fill(s, last, ids + i, 1, pos[i]);
+                pair_copy(last, hlast + i * D_MODEL);
+            }
         }
+        for (int i = 0; i < n; ++i) pair_lengths[slots[i]] = pos[i] + 1;
         sync();
         B -= n; ids += n; slots += n; pos += n; pairs += n;
     }
