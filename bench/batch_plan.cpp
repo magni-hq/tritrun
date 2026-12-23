@@ -6,6 +6,20 @@ int main() {
     std::vector<int> lengths(128);
     int tokens[128] = {}, slots[128], positions[128] = {};
     std::iota(slots, slots+128, 0);
+    for (int n = 1; n <= 128; ++n) {
+        assert(stream_tile(slots, n) == std::min(n, 8));
+        for (int start = 0; start + 1 < n; ++start) {
+            int mixed[128];
+            std::iota(mixed, mixed+n, 0);
+            std::fill(mixed+start, mixed+n, start);
+            assert(stream_tile(mixed, n) == (start ? std::min(start, 8) : n));
+            assert(stream_tile(mixed+start, n-start) == n-start);
+        }
+    }
+    int runs[] = {5, 5, 2, 3, 3, 7};
+    assert(stream_tile(runs, 6) == 2);
+    assert(stream_tile(runs+2, 4) == 1);
+    assert(stream_tile(runs+3, 3) == 2);
     auto step = [&](int n) {
         auto copy = lengths;
         int end = plan_rows(n, tokens, slots, positions, 20, 32, copy);

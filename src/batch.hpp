@@ -41,7 +41,29 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
     auto updated = lengths;
     const int end = plan_rows(K, tokens, slots, positions, n_vocab, ctx, updated);
     if (end < 0) return -1;
-    if (last_only) {
+    // Validate the full request before advancing even the first tile. Wide
+    // projections can round differently from isolated greedy generation.
+    // Keep prompt-only prefill on the original path used by generate().
+    static const bool wide = getenv("TR_BATCH_WIDE") && atoi(getenv("TR_BATCH_WIDE")) == 1;
+    if (!wide && !last_only) {
+        for (int i = 0; i < K; ) {
+            const int n = stream_tile(slots + i, K - i);
+            const int limit = 1 + *std::max_element(positions + i, positions + i + n);
+            batch_forward(n, tokens + i, slots + i, positions + i, next + i,
+                          logits ? logits + (size_t) i * n_vocab : nullptr,
+                          limit, n > 1 && slots[i] == slots[i+1], false);
+            i += n;
+        }
+    } else {
+        batch_forward(K, tokens, slots, positions, next, logits, end, last_only, last_only);
+    }
+    lengths.swap(updated);
+    return 0;
+}
+
+void batch_forward(int K, const int* tokens, const int* slots, const int* positions,
+                   int* next, float* logits, int end, bool single_prompt, bool last_only) {
+    if (single_prompt) {
         // A single prompt can reuse the original wide kernels, including their
         // reduction order. Never capture a graph with temporary slot pointers.
         const int s = slots[0];
@@ -63,19 +85,21 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
         }
         embed_upload(tokens, K, positions[0]);
         L.swap(prompt);
-        step_body(K, positions[0], 2);
+        step_body(K, positions[0], last_only ? 2 : 0);
         L.swap(prompt);
-        sync();
-        next[0] = argmax_tok(am_host[logit_rows(K)-1]);
-        lengths.swap(updated);
-        return 0;
+        if (last_only) {
+            sync();
+            next[0] = argmax_tok(am_host[logit_rows(K)-1]);
+            return;
+        }
+    } else {
+        CK(cudaMemcpyAsync(batch_slots, slots, K * sizeof(int), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(batch_pos, positions, K * sizeof(int), cudaMemcpyHostToDevice, st));
+        embed_upload(tokens, K, 0);
+        batch_max_len = end;
+        step_body(K, 0, 0);
+        batch_max_len = 0;
     }
-    CK(cudaMemcpyAsync(batch_slots, slots, K * sizeof(int), cudaMemcpyHostToDevice, st));
-    CK(cudaMemcpyAsync(batch_pos, positions, K * sizeof(int), cudaMemcpyHostToDevice, st));
-    embed_upload(tokens, K, 0);
-    batch_max_len = end;
-    step_body(K, 0, 0);
-    batch_max_len = 0;
 
     // Keep the head's partitioning and workspace identical to narrow verification.
     for (int i = 0; i < K; ) {
@@ -92,6 +116,4 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
     CK(cudaMemcpyAsync(am_host, am, K * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));
     sync();
     for (int i = 0; i < K; ++i) next[i] = argmax_tok(am_host[i]);
-    lengths.swap(updated);
-    return 0;
 }

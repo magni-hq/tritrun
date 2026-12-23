@@ -37,6 +37,27 @@ def check(engine, count, prompt_len, output_len):
         raise SystemExit("greedy mismatch")
 
 
+def check_tiles(engine, count):
+    """An invalid last row must leave all preceding slots untouched."""
+    prompts = [engine.tok.encode("Count from %d to ten." % i) for i in range(count)]
+    refs = [engine.generate(p, 2, 0, [-1])[0] for p in prompts]
+    slots = list(reversed(range(count)))
+    ids = [engine.batch_prefill(prompts[i], i) for i in slots]
+    pos = [len(prompts[i]) for i in slots]
+    try:
+        engine.batch_step(ids, slots, pos[:-1] + [pos[-1] + 1])
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted a gap in the final tile")
+    logits = engine.batch_step_logits(ids, slots, pos)
+    second = logits.argmax(axis=1).tolist()
+    actual = [[a, b] for a, b in zip(ids, second)]
+    if actual != refs[::-1]:
+        raise AssertionError("incorrect tile offset or partial commit")
+    print(json.dumps(dict(tile_rows=count, actual=actual, reference=refs[::-1])), flush=True)
+
+
 def check_mixed(engine):
     # Recycle two occupied slots, then mix one decode with a second prompt.
     a = engine.tok.encode("The capital of France is")
@@ -66,4 +87,6 @@ if __name__ == "__main__":
     check(e, 8, 161, 2)
     for b in (8, 32, 64, 128):
         if b <= args.users:
+            if b > 8:
+                check_tiles(e, b - 1)
             check(e, b, 1024, 256)
