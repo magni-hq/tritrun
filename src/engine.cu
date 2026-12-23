@@ -3007,8 +3007,13 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
 #pragma unroll
                 for (int p = 0; p < 4; ++p) acc[tile][j][f][p] = 0.0f;
     uint4 (*stg)[2][2][16] = sD[wp];
+#if defined(TR_PACK_TEST) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 1200)
+    // Both down projection tile counts stage all five or six groups at once.
+    constexpr bool SingleWindow = Shape == 4;
+#else
     // The single-tile down projection fits all five or six groups at once.
     constexpr bool SingleWindow = Shape == 4 && Tiles == 1;
+#endif
     for (int x0 = g0; SingleWindow || x0 < g1; x0 += WG) {
         const int nw = SingleWindow ? g1 - g0 : min(WG, g1 - x0);
         if (x0 != g0) __syncthreads();                          // the previous window has been read
