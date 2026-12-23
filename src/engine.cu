@@ -2918,13 +2918,15 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
     static_assert(!Pad || Tiles == 2);
     // Packed input, gate, output and down projections retain their original
     // partition boundaries, including uneven down partitions.
-    constexpr bool Shaped = Shape != 0;
+    // Shape 5 uses the fixed feed-forward partition with transposed fragments.
+    constexpr bool Shaped = Shape != 0 && Shape != 5;
+    static_assert(Shape != 5 || (Fixed && Packed));
     static_assert(!Shaped || (Packed && !Fixed && !Pad && RT == 1 && Shape >= 1 && Shape <= 4));
     const int G = Fixed ? 40 : !Shaped ? in_G : Shape == 4 ? 136 : Shape == 3 ? 48 : 40;
     const int parts = Fixed ? 4 : !Shaped ? in_parts : Shape >= 3 ? 24 : 8;
     const int yrows = Fixed ? 34816 : !Shaped ? in_yrows : Shape >= 3 ? 5120 : Shape == 2 ? 16384 : 14336;
     const int WG = Fixed ? 10 : !Shaped ? in_WG : (G + parts - 1) / parts;
-    if constexpr (Shape >= 3) ssq = nullptr;
+    if constexpr (Shape == 3 || Shape == 4) ssq = nullptr;
     // Only unfused projections use multiple tiles. The gate has a separate
     // launch for batches above eight rows. Each tile keeps the narrow scales.
     static_assert(Tiles == 1 || (Tiles == 2 && !GT && RT == 1));
@@ -2981,10 +2983,10 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
     }
     pdl_wait();                                                 // the first weights are requested before the previous kernel is done
     // A nested unrolled loop changes the narrow scale loads on Blackwell.
-    constexpr bool Transpose = Shaped && Tiles == 1;
+    constexpr bool Transpose = (Shaped && Tiles == 1) || Shape == 5;
     // Defer the inverse on specialized packed projections to keep it out of the fragment loop.
     float early[Tiles][2];
-    if constexpr (!Shaped) {
+    if constexpr (Shape == 0) {
         if constexpr (Tiles == 1) {
 #pragma unroll
             for (int v = 0; v < 2; ++v) early[0][v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
@@ -3194,7 +3196,7 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
         if constexpr (SingleWindow) break;
     }
     float late[Tiles][2];
-    if constexpr (Shaped) {
+    if constexpr (Shape != 0) {
         if constexpr (Tiles == 1) {
 #pragma unroll
             for (int v = 0; v < 2; ++v) late[0][v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
@@ -3205,7 +3207,7 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
                 for (int v = 0; v < 2; ++v) late[tile][v] = (ssq && tile * 8 + 2 * tq + v < K) ? ssq_rms_inv(ssq[tile * 8 + 2 * tq + v], D_MODEL) : 1.0f;
         }
     }
-    const auto& inverse = Shaped ? late : early;
+    const auto& inverse = Shape != 0 ? late : early;
     if (MVM_TRIG) pdl_launch();                                    // the successor may launch while the results are stored
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile)
@@ -4000,6 +4002,9 @@ struct Engine {
                     if (K == 8) PACKED_GO(false, 1, false, 6, 4);
                     else PACKED_GO(false, 2, false, 6, 4);
                 } else if (ga.gy) PACKED_GO(true, 1, false, wg, 0);
+                else if (fixed && cc == 103 && K == 8) PACKED_GO(false, 1, true, 10, 5);
+                else if (fixed && cc == 103 && (K == 16 || K == 32 || K == 64 || K == 128))
+                    PACKED_GO(false, 2, true, 10, 5);
                 else if (fixed && K == 8) PACKED_GO(false, 1, true, 10, 0);
                 else if (fixed) PACKED_GO(false, 2, true, 10, 0);
                 else if (K == 8) PACKED_GO(false, 1, false, wg, 0);
