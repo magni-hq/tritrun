@@ -58,6 +58,8 @@ class Engine:
 
     ctx: context in tokens, up to the model's trained context (what fits in VRAM is the practical limit).  Above 8192 the
     K/V cache is stored in 8 bits (TR_KV8=0/1 forces FP16 / 8-bit); multiples of 4096 above 4096 map the cache as it fills.
+    TR_KV_PARTIAL=1 also allows lazy mapping of the single-stream cache for other contexts above 8192
+    on supported systems. TR_KV_FULL disables lazy mapping. Batch slots remain fully allocated.
     """
 
     def __init__(self, gguf_path: str, ctx: int = 4096, mtp: bool = True, lib: Optional[str] = None):

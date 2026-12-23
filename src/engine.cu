@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstdio>
+#include "kv_plan.hpp"
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
@@ -3219,9 +3220,8 @@ static cudaError_t pool_malloc(void** p, size_t n) { *p = g_pool.take(n); return
 // mapped in granules (2 MB) as positions are reached, so the pointers (and the CUDA graphs that hold them) never change.  A buffer is
 // a set of segments, each a run of positions with a fixed number of bytes per position: FP16 = 4 heads x 512 bytes; 8-bit (TR_KV8) =
 // 4 heads x 256 int8 bytes, then 4 heads x 16 scale bytes (layout at attn_prep_kernel).  Growth maps every granule that positions
-// 0 .. n - 1 of any segment touch (steps of 4096 positions).  Needs ctx to be a multiple of 4096 above 4096 (a single granule per
-// FP16 head gains nothing); otherwise, on Windows, or with TR_KV_FULL=1, the buffers are allocated whole.  The driver API is reached
-// through dlopen.
+// 0 .. n - 1 of any segment touch (steps of 4096 positions).  TR_KV_PARTIAL=1 also enables nonaligned contexts above 8192.
+// Windows and TR_KV_FULL retain whole buffers.
 struct KvVm {
 #ifndef _WIN32
     typedef CUresult (*fCreate)(CUmemGenericAllocationHandle*, size_t, const CUmemAllocationProp*, unsigned long long);
@@ -3233,9 +3233,9 @@ struct KvVm {
     fCreate create = nullptr; fReserve reserve = nullptr; fMap map = nullptr; fAccess access = nullptr; fGran gran_q = nullptr; fRelease release = nullptr;
     CUmemAllocationProp prop{};
 #endif
-    static const int STEP = 4096;                    // positions per growth step
+    static const int STEP = kv_plan::step;                    // positions per growth step
     bool on = false; size_t gran = 0, total = 0; int dev = 0, ctx = 0;
-    struct Seg { size_t off, bpp; }; std::vector<Seg> segs;
+    bool packed = false;
     std::vector<char*> bufs; std::vector<char> gmap; // reserved buffers; granules mapped (the same in every buffer)
     size_t mapped_pos = 0;                           // positions usable in every segment
     bool init(int ctx_, size_t bytes, bool kv8) {
@@ -3243,7 +3243,8 @@ struct KvVm {
         (void) ctx_; (void) bytes; (void) kv8; return false;
 #else
         ctx = ctx_;
-        if (getenv("TR_KV_FULL") || ctx % STEP || ctx <= STEP) return false;
+        const char* partial = getenv("TR_KV_PARTIAL");
+        if (!kv_plan::eligible(ctx, getenv("TR_KV_FULL") != nullptr, partial && !strcmp(partial, "1"))) return false;
         void* h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD); if (!h) h = dlopen("libcuda.so.1", RTLD_NOW); if (!h) return false;
         create = (fCreate) dlsym(h, "cuMemCreate"); reserve = (fReserve) dlsym(h, "cuMemAddressReserve"); map = (fMap) dlsym(h, "cuMemMap");
         access = (fAccess) dlsym(h, "cuMemSetAccess"); gran_q = (fGran) dlsym(h, "cuMemGetAllocationGranularity"); release = (fRelease) dlsym(h, "cuMemRelease");
@@ -3252,11 +3253,9 @@ struct KvVm {
         prop.type = CU_MEM_ALLOCATION_TYPE_PINNED; prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE; prop.location.id = dev;
         if (gran_q(&gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !gran) return false;
         if ((size_t) STEP * 512 % gran) return false;  // (a granule above 2 MB: whole buffers)
+        if (!kv_plan::saves_first_step(ctx, kv8, gran, bytes)) return false;
         total = (bytes + gran - 1) / gran * gran;
-        for (int hd = 0; hd < 4; ++hd) {
-            if (kv8) { segs.push_back({ (size_t) hd * ctx * 256, 256 }); segs.push_back({ (size_t) 4 * ctx * 256 + (size_t) hd * ctx * 16, 16 }); }
-            else segs.push_back({ (size_t) hd * ctx * 512, 512 });
-        }
+        packed = kv8;
         gmap.assign(total / gran, 0);
         on = true;
         return on;
@@ -3277,8 +3276,7 @@ struct KvVm {
         if (!on) return;
         const size_t want = std::min((size_t) ctx, (n + STEP - 1) / STEP * STEP);
         if (want <= mapped_pos) return;
-        std::vector<char> need(gmap.size(), 0);
-        for (const Seg& sg : segs) { const size_t g0 = sg.off / gran, g1 = std::min(gmap.size(), (sg.off + want * sg.bpp + gran - 1) / gran); for (size_t g = g0; g < g1; ++g) need[g] = 1; }
+        const auto need = kv_plan::pages(ctx, packed, want, gran, gmap.size());
         CUmemAccessDesc ad{}; ad.location = prop.location; ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         size_t added = 0;
         for (size_t g = 0; g < gmap.size();) {
