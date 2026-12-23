@@ -2,7 +2,73 @@
 #include <cassert>
 #include <numeric>
 
+// Reproduce the two layer sizes, including scratch large enough only for
+// convolution. Record the exact byte spans submitted to the stream.
+static void check_prompt_zero() {
+    constexpr std::size_t conv = 30720, state = 786432;
+    static float scratch[state + 1], history[2 * conv], memory[2 * state];
+    const char* key = "TR_BATCH_ZERO_INPUT";
+    const char* flags[] = {nullptr, "", "0", "1", "2", "1invalid", "01"};
+    const std::size_t sizes[] = {0, conv - 1, conv, conv + 1, state - 1, state, state + 1};
+    for (auto flag : flags) {
+        int rc = flag ? setenv(key, flag, 1) : unsetenv(key);
+        assert(rc == 0);
+        for (auto capacity : sizes) for (int pos : {0, 1, 128}) for (int cur : {0, 1}) {
+            int calls = 0;
+            const bool share = pos == 0 && flag == flags[3] && capacity >= state;
+            auto clear = [&](float* dst, std::size_t bytes) {
+                assert(pos == 0);
+                if (share) {
+                    assert(calls == 0 && dst == scratch && bytes == 3145728);
+                } else if (calls == 0) {
+                    assert(dst == history + conv && bytes == 122880);
+                } else {
+                    assert(calls == 1 && dst == memory + state && bytes == 3145728);
+                }
+                ++calls;
+            };
+            float* zero = prompt_zero(pos, scratch, capacity, conv, state, clear);
+            assert(zero == (share ? scratch : nullptr));
+            float* c[] = {history, nullptr};
+            float* g[] = {memory, nullptr};
+            prepare_prompt_state(c, cur, 1, conv, pos == 0, zero, clear);
+            prepare_prompt_state(g, cur, 1, state, pos == 0, zero, clear);
+            assert(c[cur] == (share ? scratch : history + conv));
+            assert(g[cur] == (share ? scratch : memory + state));
+            assert(c[cur ^ 1] == history + conv && g[cur ^ 1] == memory + state);
+            assert(calls == (pos ? 0 : share ? 1 : 2));
+        }
+    }
+    int rc = setenv(key, "1", 1);
+    assert(rc == 0);
+    auto reject = [](float*, std::size_t) { assert(false); };
+    auto missing = prompt_zero(0, nullptr, state, conv, state, reject);
+    auto short_span = prompt_zero(0, scratch, conv, state, conv, reject);
+    assert(!missing && !short_span);
+    unsetenv(key);
+}
+
 int main() {
+    check_prompt_zero();
+    // Exercise both active copies, reuse after a mixed batch, and the
+    // in-place fallback when attention scratch is too small.
+    for (int cur : {0, 1}) for (bool fresh : {false, true}) for (bool share : {false, true}) {
+        float zero[8] = {};
+        for (int stride : {3, 8}) for (int slot : {0, 7, 127}) {
+            std::vector<float> pool(128 * stride, 17.f);
+            float* copies[] = {pool.data(), nullptr};
+            bool clear = prompt_state(copies, cur, slot, stride, fresh, share ? zero : nullptr);
+            assert(clear == (fresh && !share));
+            if (clear) std::fill_n(copies[cur], stride, 0.f);
+            for (int j = 0; j < stride; ++j) {
+                assert(copies[cur][j] == (fresh ? 0.f : 17.f));
+                copies[cur ^ 1][j] = 9.f;
+            }
+            for (int i = 0; i < 128 * stride; ++i)
+                assert(pool[i] == (i / stride == slot ? 9.f : 17.f));
+            for (float v : zero) assert(v == 0.f);
+        }
+    }
     std::vector<int> lengths(128);
     int tokens[128] = {}, slots[128], positions[128] = {};
     std::iota(slots, slots+128, 0);

@@ -1,6 +1,8 @@
 #pragma once
 #include <algorithm>
 #include <vector>
+#include <cstdlib>
+#include <cstring>
 
 // Validate before touching the device. The caller only commits updated lengths
 // after the step completes. A slot may appear in one contiguous run.
@@ -30,4 +32,35 @@ inline int stream_tile(const int* slots, int n, int decode_width = 8) {
     if (k > 1) return k;
     while (k < n && k < decode_width && (k + 1 == n || slots[k] != slots[k + 1])) ++k;
     return k;
+}
+
+// A prompt reads copy cur and writes cur^1. Only the input can be shared.
+// Return true when the caller must clear the destination before reading it.
+inline bool prompt_state(float* (&copies)[2], int cur, int slot, std::size_t stride,
+                         bool fresh, float* zero) {
+    float* dst = copies[0] + slot * stride;
+    copies[cur ^ 1] = dst;
+    copies[cur] = fresh && zero ? zero : dst;
+    return fresh && !zero;
+}
+
+// The single-prompt path leaves batch attention scratch idle. Clear once
+// on the caller's stream before any layer reads the shared input.
+template<class Clear>
+inline float* prompt_zero(int position, float* scratch, std::size_t capacity,
+                          std::size_t conv, std::size_t state, Clear clear) {
+    if (position != 0) return nullptr;
+    const char* flag = std::getenv("TR_BATCH_ZERO_INPUT");
+    const auto words = std::max(conv, state);
+    if (!flag || std::strcmp(flag, "1") != 0 || !scratch || capacity < words)
+        return nullptr;
+    clear(scratch, words * sizeof(float));
+    return scratch;
+}
+
+template<class Clear>
+inline void prepare_prompt_state(float* (&copies)[2], int cur, int slot,
+                                 std::size_t stride, bool fresh, float* zero, Clear clear) {
+    if (prompt_state(copies, cur, slot, stride, fresh, zero))
+        clear(copies[cur], stride * sizeof(float));
 }
