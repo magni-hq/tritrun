@@ -56,6 +56,27 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(e.calls[0][1][-97:], list(range(1024, 1121)))
         self.assertTrue(row["equal"])
 
+    def test_whole_prompt_interleaved(self):
+        e = Recorder()
+        row = check(e, 32, mixed=True, steps=14, stream_prompt=1024)
+        self.assertEqual(row["step_widths"], [128]*10 + [85] + [32]*2 + [1]*11)
+        prompt_positions = [p for slots, positions in e.calls[:11]
+                            for s, p in zip(slots, positions) if s == 0]
+        self.assertEqual(prompt_positions, list(range(1024)))
+        self.assertEqual(len(row["actual"][0]), 14)
+        self.assertTrue(row["equal"])
+
+    def test_one_row_left_for_prompt(self):
+        e = Recorder()
+        row = check(e, 128, mixed=True, steps=5, stream_prompt=3)
+        self.assertEqual(row["step_widths"], [128]*4 + [1]*3)
+        self.assertTrue(row["equal"])
+
+    def test_reclaim_finished_rows(self):
+        row = check(Recorder(), 128, mixed=True, steps=3, stream_prompt=259)
+        self.assertEqual(row["step_widths"], [128, 128, 128, 128, 1, 1, 1])
+        self.assertTrue(row["equal"])
+
     def test_bad_last_prompt_prediction(self):
         class Broken(Recorder):
             def batch_step(self, *args):
