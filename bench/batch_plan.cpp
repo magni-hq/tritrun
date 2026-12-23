@@ -2,7 +2,29 @@
 #include <cassert>
 #include <numeric>
 
+static void check_attention_rows() {
+    for (int width = 16; width <= 512; ++width) {
+        for (int cap = 1; cap <= 128; ++cap) {
+            for (bool exact : {false, true}) {
+                int tile = exact ? std::min(width, 128) : 8;
+                int decode = batch_attention_rows(cap, width, false, exact, false);
+                int verify = batch_attention_rows(cap, width, false, exact, true);
+                assert(decode == std::min(cap, tile));
+                assert(verify == std::min(4 * cap, tile));
+                for (int depth = 1; depth <= 3; ++depth) {
+                    int group = depth + 1;
+                    for (int rows = 8; rows <= tile; rows *= 2)
+                        assert(group * std::min(cap, (rows / 8) * (8 / group)) <= verify);
+                }
+                for (bool draft : {false, true})
+                    assert(batch_attention_rows(cap, width, true, exact, draft) == std::min(width, 128));
+            }
+        }
+    }
+}
+
 int main() {
+    check_attention_rows();
     for (int width = 16; width <= 512; ++width) {
         for (int rows = 1; rows <= 512; ++rows)
             assert((rows <= batch_row_limit(width)) == (rows <= width && rows <= 128));

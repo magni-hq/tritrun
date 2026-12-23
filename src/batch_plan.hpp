@@ -6,6 +6,15 @@
 // steps use batch attention scratch and exact decode partitions.
 inline int batch_row_limit(int kmax) { return std::min(kmax, 128); }
 
+// Single-slot prompt runs bypass mixed attention. Decode takes one row per
+// slot and verification takes at most four. Wide mode can mix prompt rows.
+inline int batch_attention_rows(int capacity, int kmax, bool wide, bool exact, bool draft) {
+    const int limit = batch_row_limit(kmax);
+    if (wide) return limit;
+    const int tile = exact ? limit : std::min(limit, 8);
+    return std::min(tile, capacity * (draft ? 4 : 1));
+}
+
 // Validate before touching the device. The caller only commits updated lengths
 // after the step completes. A slot may appear in one contiguous run.
 inline int plan_rows(int n, const int* tokens, const int* slots, const int* positions,
