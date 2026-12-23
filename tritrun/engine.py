@@ -82,6 +82,16 @@ class Engine:
             raise RuntimeError("tr_load failed")
         self.tok = Tokenizer(gguf_path, meta)
 
+    @property
+    def batch_prefill_groups(self) -> int:
+        """Maximum prompt group size, or one for unverified older libraries."""
+        query = getattr(self.lib, "tr_batch_prefill_groups", None)
+        if query is None:
+            return 1
+        query.argtypes = [ctypes.c_void_p]
+        query.restype = ctypes.c_int
+        return query(self.h)
+
     def batch_init(self, capacity: int):
         """Allocate independent slots once. Serialize all calls on this engine."""
         if not 1 <= capacity <= 128:
@@ -92,6 +102,9 @@ class Engine:
         lib.tr_batch_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ip, ip, ip,
                                       ctypes.POINTER(ctypes.c_float)]
         lib.tr_batch_prefill.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ip]
+        self._prefix = getattr(lib, "tr_batch_prefill_prefix", None)
+        if self._prefix is not None:
+            self._prefix.argtypes = lib.tr_batch_prefill.argtypes[:-1]
         rc = lib.tr_batch_init(self.h, capacity)
         if rc == -2:
             raise MemoryError("batch allocation failed")
@@ -129,6 +142,64 @@ class Engine:
             raise ValueError("invalid batch token, slot, position, width or run order")
         return scores if logits else list(out)
 
+    @property
+    def supports_prefill_at(self) -> bool:
+        return hasattr(self.lib, "tr_batch_prefill_at")
+
+    def batch_prefill_at(self, prompts, slots, positions, emit=True):
+        """Ingest two or four complete chunks with independent starting positions."""
+        n = len(slots)
+        if n not in (2, 4) or len(prompts) != n or any(len(p) != 128 for p in prompts):
+            raise ValueError("expected two or four 128-token chunks")
+        if len(set(slots)) != n or any(not 0 <= s < self.capacity for s in slots):
+            raise ValueError("expected distinct allocated slots")
+        if len(positions) != n or any(not 0 <= p <= self.ctx - 128 for p in positions):
+            raise ValueError("expected one valid position per chunk")
+        if not self.supports_prefill_at:
+            raise ValueError("library lacks independent prompt positions")
+        ip = ctypes.POINTER(ctypes.c_int)
+        fn = self.lib.tr_batch_prefill_at
+        fn.argtypes = [ctypes.c_void_p, ip, ip, ip, ctypes.c_int, ip]
+        out = (ctypes.c_int * n)() if emit else None
+        tokens = self._batch_array([token for prompt in prompts for token in prompt])
+        if fn(self.h, tokens, self._batch_array(slots), self._batch_array(positions), n, out):
+            raise ValueError("invalid prompt group or unsupported width")
+        return list(out) if emit else None
+
+    def batch_prefill_pair(self, prompts, slots, position=0, emit=True):
+        """Two 128-token chunks at one position. Requires -DTR_PAIR_PREFILL."""
+        if len(prompts) != 2 or any(len(p) != 128 for p in prompts):
+            raise ValueError("expected two 128-token chunks")
+        if len(slots) != 2 or slots[0] == slots[1] or any(not 0 <= s < self.capacity for s in slots):
+            raise ValueError("expected two distinct allocated slots")
+        if not 0 <= position < 2**31:
+            raise ValueError("invalid position")
+        ip = ctypes.POINTER(ctypes.c_int)
+        fn = self.lib.tr_batch_prefill_pair
+        fn.argtypes = [ctypes.c_void_p, ip, ctypes.c_int, ctypes.c_int, ctypes.c_int, ip]
+        out = (ctypes.c_int * 2)() if emit else None
+        tokens = self._batch_array(list(prompts[0]) + list(prompts[1]))
+        if fn(self.h, tokens, *slots, position, out):
+            raise ValueError("invalid prompt pair or pair support disabled")
+        return list(out) if emit else None
+
+    def batch_prefill_quad(self, prompts, slots, position=0, emit=True):
+        """Four independent 128-token chunks at one position. Requires -DTR_QUAD_PREFILL."""
+        if len(prompts) != 4 or any(len(p) != 128 for p in prompts):
+            raise ValueError("expected four 128-token chunks")
+        if len(slots) != 4 or len(set(slots)) != 4 or any(not 0 <= s < self.capacity for s in slots):
+            raise ValueError("expected four distinct allocated slots")
+        if not 0 <= position < 2**31:
+            raise ValueError("invalid position")
+        ip = ctypes.POINTER(ctypes.c_int)
+        fn = self.lib.tr_batch_prefill_quad
+        fn.argtypes = [ctypes.c_void_p, ip, ip, ctypes.c_int, ip]
+        out = (ctypes.c_int * 4)() if emit else None
+        tokens = self._batch_array([token for prompt in prompts for token in prompt])
+        if fn(self.h, tokens, self._batch_array(slots), position, out):
+            raise ValueError("invalid prompt group or quad support disabled")
+        return list(out) if emit else None
+
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""
         if not 0 <= slot < getattr(self, "capacity", 0) or not 1 <= len(tokens) <= 128 or not 0 <= position < self.ctx:
@@ -137,6 +208,16 @@ class Engine:
         if self.lib.tr_batch_prefill(self.h, len(tokens), self._batch_array(tokens), slot, position, ctypes.byref(out)):
             raise ValueError("invalid prompt token, position or width")
         return out.value
+
+    def batch_prefill_prefix(self, tokens, slot: int, position: int = 0) -> None:
+        """Advance a non-final prompt chunk without requesting a prediction."""
+        if getattr(self, "_prefix", None) is None:
+            self.batch_prefill(tokens, slot, position)
+            return
+        if not 0 <= slot < self.capacity or not 1 <= len(tokens) <= 128 or not 0 <= position <= self.ctx - len(tokens):
+            raise ValueError("invalid prompt chunk")
+        if self._prefix(self.h, len(tokens), self._batch_array(tokens), slot, position):
+            raise ValueError("invalid prompt token, position or width")
 
     def device_bytes(self) -> int:
         return int(self.lib.tr_device_bytes(self.h))

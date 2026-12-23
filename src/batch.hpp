@@ -7,10 +7,10 @@ float* batch_scratch = nullptr;
 int batch_max_len = 0;
 
 int batch_init(int capacity) {
-    if (capacity < 1 || capacity > KMAX || !lengths.empty()) return -1;
+    if (capacity < 1 || capacity > 128 || !lengths.empty()) return -1;
     const size_t conv = 3 * QKV, state = 48 * 128 * 128, kv = kv_bytes() / sizeof(float);
     const size_t words = capacity * (48 * (conv + state) + 32 * kv)
-                       + batch_attention_floats(kmax, ctx) + 2 * KMAX;
+                       + batch_attention_floats(mixed_rows(kmax), ctx) + 2 * KMAX;
     float* base;
     if (cudaMalloc(&base, words * sizeof(float)) != cudaSuccess) {
         cudaGetLastError();
@@ -37,7 +37,7 @@ int batch_init(int capacity) {
 
 int batch_step(int K, const int* tokens, const int* slots, const int* positions,
                int* next, float* logits, bool last_only = false) {
-    if (!tokens || !slots || !positions || !next || K < 1 || K > kmax) return -1;
+    if (!tokens || !slots || !positions || (!next && !last_only) || K < 1 || K > kmax) return -1;
     auto updated = lengths;
     const int end = plan_rows(K, tokens, slots, positions, n_vocab, ctx, updated);
     if (end < 0) return -1;
@@ -58,7 +58,7 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
         batch_forward(K, tokens, slots, positions, next, logits, end, last_only, last_only);
     }
     lengths.swap(updated);
-    if (!pair_lengths.empty()) for (int i = 0; i < K; ++i) pair_lengths[slots[i]] = 0;
+    invalidate_draft_rows(pair_lengths, slots, K);
     return 0;
 }
 
@@ -86,11 +86,11 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         }
         embed_upload(tokens, K, positions[0]);
         L.swap(prompt);
-        step_body(K, positions[0], last_only ? 2 : 0);
+        step_body(K, positions[0], last_only && next ? 2 : 0);
         L.swap(prompt);
         if (last_only) {
             sync();
-            next[0] = argmax_tok(am_host[logit_rows(K)-1]);
+            if (next) next[0] = argmax_tok(am_host[logit_rows(K)-1]);
             return;
         }
     } else {
