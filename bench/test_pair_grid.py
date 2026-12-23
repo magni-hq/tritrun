@@ -24,6 +24,31 @@ class GridTest(unittest.TestCase):
                 self.assertEqual(calls, [n] * 255)
                 self.assertEqual(actual, [list(range(i, i+256)) for i in range(n)])
 
+    def test_long_odd_batch(self):
+        for length in (8192, 32768):
+            with self.subTest(length=length):
+                engine = Mock()
+                prompts = [[i] * length for i in range(9)]
+
+                def pair(chunks, slots, pos, emit):
+                    self.assertEqual(chunks, [[i] * 128 for i in slots])
+                    self.assertEqual(emit, pos == length-128)
+                    return slots if emit else None
+
+                engine.batch_prefill_pair.side_effect = pair
+                engine.batch_prefill.return_value = 8
+                ids, times = prefill(engine, prompts, True)
+                self.assertEqual(ids, list(range(9)))
+                self.assertEqual(len(times), 9)
+                self.assertEqual(times, sorted(times))
+                self.assertEqual(times[:8:2], times[1:8:2])
+                self.assertEqual(engine.batch_prefill_pair.call_count, length // 128 * 4)
+                self.assertEqual(engine.batch_prefill.call_count, length // 128)
+                engine.batch_prefill.assert_called_with([8] * 128, 8, length-128)
+                engine.batch_step.return_value = ids
+                decode(engine, ids, steps=1, prompt_len=length)
+                engine.batch_step.assert_called_once_with(ids, list(range(9)), [length] * 9)
+
     def test_missing_token(self):
         engine = Mock()
         engine.batch_step.return_value = [0] * 7
