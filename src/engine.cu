@@ -2807,8 +2807,11 @@ __global__ __launch_bounds__(HPB * 32) void attn_wide2_kernel(const float* Q, co
     }
 }
 // the S splits of attn_wide2_kernel merged in order (those below the positions of the token's block of 16), times the gate
-__global__ __launch_bounds__(256) void attn_wide_combine(const float* part, const float2* pml, const float* gate, float* out, int pos, int K, int SPW, int S, bool pair = false) {
-    if (pair && blockIdx.y >= 128) pos -= 128;
+template <bool Pair>
+__global__ __launch_bounds__(256) void attn_wide_combine(const float* part, const float2* pml, const float* gate, float* out, int pos, int K, int SPW, int S) {
+    if constexpr (Pair) {
+        if (blockIdx.y >= 128) pos -= 128;
+    }
     const int h = blockIdx.x, k = blockIdx.y, d = threadIdx.x;
     const int Lb = pos + min(K, (k / 16 + 1) * 16), Sk = min(S, (Lb + SPW - 1) / SPW);
     const size_t r0 = ((size_t) k * 24 + h) * S;
@@ -4080,7 +4083,7 @@ struct Engine {
             else attn_wide2_kernel<3, true, Pair><<<grid, 3 * 32, aw2_smem(3), st>>>(q_, g_, kc, vc, ctx, pos, o_, K, SPW, part, pml, ids);
         } else if (hpb == 6) attn_wide2_kernel<6, false, Pair><<<grid, 6 * 32, AW2_SMEM(6), st>>>(q_, g_, kc, vc, ctx, pos, o_, K, SPW, part, pml, ids);
         else attn_wide2_kernel<3, false, Pair><<<grid, 3 * 32, AW2_SMEM(3), st>>>(q_, g_, kc, vc, ctx, pos, o_, K, SPW, part, pml, ids);
-        if (S > 1) attn_wide_combine<<<dim3(24, K), 256, 0, st>>>(part, pml, g_, o_, pos, K, SPW, S, Pair);
+        if (S > 1) attn_wide_combine<Pair><<<dim3(24, K), 256, 0, st>>>(part, pml, g_, o_, pos, K, SPW, S);
     }
     size_t aw2_smem(int hpb) const { return kv8 ? AW2_SMEM8(hpb, cc_major >= 8) : AW2_SMEM(hpb); }
     void attn_wide_setup() {
