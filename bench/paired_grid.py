@@ -34,17 +34,18 @@ def check(engine):
         rows = []
         for pos in range(3):
             token = 3000 + 3 * slot + pos
-            row = step([token], [slot], [pos])[0]
-            if row.ndim != 1 or not row.size or not np.isfinite(row).all():
+            scores = step([token], [slot], [pos])
+            if (scores.ndim != 2 or scores.shape[0] != 1 or not scores.size
+                    or scores.dtype != np.float32 or not np.isfinite(scores).all()):
                 raise AssertionError("invalid reference")
-            rows.append(row.view(np.uint32).copy())
+            rows.append(scores[0].view(np.uint32).copy())
         refs.append(rows)
     for width in range(8, 129):
         for pos in range(3):
             slots = [(i + pos) % width for i in reversed(range(width))]
             tokens = [3000 + 3 * slot + pos for slot in slots]
             scores = step(tokens, slots, [pos] * width)
-            if scores.shape != (width, refs[0][0].size):
+            if scores.shape != (width, refs[0][0].size) or scores.dtype != np.float32:
                 raise AssertionError("incomplete logits")
             for slot, row in zip(slots, scores):
                 if not np.array_equal(row.view(np.uint32), refs[slot][pos]):
