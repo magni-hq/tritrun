@@ -82,6 +82,16 @@ class Engine:
             raise RuntimeError("tr_load failed")
         self.tok = Tokenizer(gguf_path, meta)
 
+    @property
+    def batch_prefill_groups(self) -> int:
+        """Maximum prompt group size, or one for unverified older libraries."""
+        query = getattr(self.lib, "tr_batch_prefill_groups", None)
+        if query is None:
+            return 1
+        query.argtypes = [ctypes.c_void_p]
+        query.restype = ctypes.c_int
+        return query(self.h)
+
     def batch_init(self, capacity: int):
         """Allocate independent slots once. Serialize all calls on this engine."""
         if not 1 <= capacity <= 128:

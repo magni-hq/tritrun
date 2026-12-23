@@ -4481,6 +4481,13 @@ void* tr_load(const char* path, int ctx, int with_mtp) {
     e->prewarm(e->mtp.ok, e->mtp.ok ? std::min(3, e->spec_leaves()) : 0);
     return e;
 }
+// Both entry points are exported in every build. Report the effective
+// group width after applying the runtime memory limit.
+int tr_batch_prefill_groups(void* p) {
+    if (!p) return 0;
+    const int rows = ((Engine*) p)->kmax;
+    return rows >= 512 ? 4 : rows >= 256 ? 2 : 1;
+}
 int tr_batch_init(void* p, int capacity) {
     return p ? ((Engine*) p)->batch_init(capacity) : -1;
 }

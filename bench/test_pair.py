@@ -15,6 +15,16 @@ class PairTest(unittest.TestCase):
         self.e.lib = SimpleNamespace(tr_batch_prefill_pair=self.fn)
         self.p = [list(range(128)), list(range(128, 256))]
 
+    def test_group_capacity(self):
+        # Method presence alone cannot distinguish a default build.
+        self.assertEqual(self.e.batch_prefill_groups, 1)
+        self.e.h = 2**40 + 1
+        for width in (1, 2, 4):
+            query = Mock(return_value=width)
+            self.e.lib.tr_batch_prefill_groups = query
+            self.assertEqual(self.e.batch_prefill_groups, width)
+            query.assert_called_once_with(self.e.h)
+
     def test_quad(self):
         prompts = [list(range(i, i+128)) for i in range(0, 512, 128)]
         slots = [127, 9, 0, 64]
