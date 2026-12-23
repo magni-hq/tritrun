@@ -4066,6 +4066,8 @@ struct Engine {
                 P("gate", (gate_mma_kernel<GATE_NWG, GATE_MT><<<dim3((K + 7) / 8, 6 / GATE_MT), GATE_NWG * 32, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
                 if (batch_max_len) P("batch_recurrent", batch_recurrent(batch_layers[il], K, batch_slots, batch_pos))
                 else {
+                    if (prompt_conv && y.conv[cur] == prompt_conv)
+                        CK(cudaMemcpyAsync(prompt_conv, y.conv[cur ^ 1], 3 * QKV * sizeof(float), cudaMemcpyDeviceToDevice, st));
                     P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
                     P("gdn", (gdn_wide_kernel<GDN_TT, GDN_NTH><<<dim3(48, 128 / (GDN_NTH / GDN_L * GDN_CPT)), GDN_NTH, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
                 }

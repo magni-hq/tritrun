@@ -3,6 +3,7 @@ std::vector<Layer> batch_layers;
 std::vector<int> lengths;
 int* batch_slots = nullptr;
 int* batch_pos = nullptr;
+float* prompt_conv = nullptr;
 float* batch_scratch = nullptr;
 int batch_max_len = 0;
 
@@ -10,7 +11,7 @@ int batch_init(int capacity) {
     if (capacity < 1 || capacity > KMAX || !lengths.empty()) return -1;
     const size_t conv = 3 * QKV, state = 48 * 128 * 128, kv = kv_bytes() / sizeof(float);
     const size_t words = capacity * (48 * (conv + state) + 32 * kv)
-                       + batch_attention_floats(kmax, ctx) + 2 * KMAX;
+                       + batch_attention_floats(kmax, ctx) + 2 * KMAX + conv;
     float* base;
     if (cudaMalloc(&base, words * sizeof(float)) != cudaSuccess) {
         cudaGetLastError();
@@ -30,7 +31,8 @@ int batch_init(int capacity) {
             y.vc = reinterpret_cast<half*>(base); base += capacity * kv;
         }
     }
-    batch_scratch = base;
+    prompt_conv = base;
+    batch_scratch = base + conv;
     lengths.resize(capacity);
     return 0;
 }
@@ -51,9 +53,12 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
                 y.conv[0] += (size_t) s * 3 * QKV;
                 y.gdn[0] += (size_t) s * 48 * 128 * 128;
                 y.conv[1] = y.conv[0];
+                // Wide convolution spans blocks. Preserve the old history until
+                // all blocks have read it, even when the last tile runs first.
+                if (K > 8) y.conv[cur] = prompt_conv;
                 y.gdn[1] = y.gdn[0];
                 if (!positions[0]) {
-                    CK(cudaMemsetAsync(y.conv[0], 0, 3 * QKV * sizeof(float), st));
+                    CK(cudaMemsetAsync(y.conv[cur ^ 1], 0, 3 * QKV * sizeof(float), st));
                     CK(cudaMemsetAsync(y.gdn[0], 0, 48 * 128 * 128 * sizeof(float), st));
                 }
             } else {

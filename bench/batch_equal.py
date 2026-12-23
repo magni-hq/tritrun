@@ -62,6 +62,8 @@ if __name__ == "__main__":
     e.batch_init(args.users)
     check(e, 8, 16, 8)
     check_mixed(e)
+    # The second chunk spans multiple convolution tiles and reads prior history.
+    check(e, 8, 161, 2)
     for b in (8, 32, 64, 128):
         if b <= args.users:
             check(e, b, 1024, 256)
