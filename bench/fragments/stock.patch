@@ -1,0 +1,79 @@
+--- frag.cu
++++ stock.cu
+@@ -3169,16 +3169,8 @@
+             u32 lo[RT][4], hi[RT][4], l2[RT][4], c6[RT];
+             float dhv[RT];
+-            __syncwarp();
+ #pragma unroll
+-            for (int j=0;j<RT;++j)
+-                stg[j][0][lane>>4][lane&15]=make_uint4(w[j][0],w[j][1],w[j][2],w[j][3]);
+-            __syncwarp();
++            for (int j = 0; j < RT; ++j)
+ #pragma unroll
+-            for (int j=0;j<RT;++j) {
+-                u32 v[4];
+-                ldsm_x4(v,&stg[j][0][lane>>4][lane&15]);
+-#pragma unroll
+-                for (int r=0;r<4;++r) { lo[j][r]=v[r]&0x00FF00FFu; hi[j][r]=(v[r]>>8)&0x00FF00FFu; }
+-            }
++                for (int q = 0; q < 4; ++q) { lo[j][q] = w[j][q] & 0x00FF00FFu; hi[j][q] = (w[j][q] >> 8) & 0x00FF00FFu; }
+             if (more) {                                         // next group's bytes 0..15 (the ones of this group are in lo / hi now)
+ #pragma unroll
+@@ -3206,12 +3198,15 @@
+                     }
+                 }
+-                if (q==3) __syncwarp();
+-                u32 upper[RT][4];
++                __syncwarp();                                   // the previous sub-block's fragments have been read
+ #pragma unroll
+-                for (int j=0;j<RT;++j) {
+-                    uint4 v0,v1;
+-                    if (q==2) {
++                for (int j = 0; j < RT; ++j) {
++                    uint4 v0, v1;
++                    if (q < 2) {                                // steps 2q, 2q + 1 of bytes 0..15: record words 8q .. 8q + 7
++                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
++                        DIGIT_STEP(lo[j][0], hi[j][0], v1.x) DIGIT_STEP(lo[j][1], hi[j][1], v1.y) DIGIT_STEP(lo[j][2], hi[j][2], v1.z) DIGIT_STEP(lo[j][3], hi[j][3], v1.w)
++                    } else if (q == 2) {                        // step 4 of bytes 0..15 (words 16..19); steps 0, 1 of bytes 16..23 (words 20..23)
++                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
+                         DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y) DIGIT_STEP(l2[j][0], l2[j][1], v1.z) DIGIT_STEP(l2[j][2], l2[j][3], v1.w)
+-                    } else if (q==3) {                         // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
++                    } else {                                    // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
+                         DIGIT_STEP(l2[j][0], l2[j][1], v0.x) DIGIT_STEP(l2[j][2], l2[j][3], v0.y) DIGIT_STEP(l2[j][0], l2[j][1], v0.z) DIGIT_STEP(l2[j][2], l2[j][3], v0.w)
+                         DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y)
+@@ -3220,16 +3215,8 @@
+                         v1.z = __byte_perm(t0, t1, 0x7531); v1.w = __byte_perm(t2, t3, 0x7531);   // elements 120..127 in natural order
+                     }
+-                    if (q==2) stg[j][1][lane>>4][lane&15]=v1;
+-                    if (q==3) {
+-                        stg[j][lane>>4][0][lane&15]=v0;
+-                        stg[j][lane>>4][1][lane&15]=v1;
+-                    }
+-                }
+-                if (q>=2) __syncwarp();
+-                if (q==2) {
+-#pragma unroll
+-                    for (int j=0;j<RT;++j)
+-                        ldsm_x4(upper[j],&stg[j][1][lane>>4][lane&15]);
++                    stg[j][lane >> 4][0][lane & 15] = v0;
++                    stg[j][lane >> 4][1][lane & 15] = v1;
+                 }
++                __syncwarp();
+                 if ((q & 1) == 0) {
+ #pragma unroll
+@@ -3246,14 +3233,5 @@
+                     for (int f = 0; f < 2; ++f) {
+                         u32 Af[4]; int D[4];
+-                        if (q==3) ldsm_x4(Af, &stg[j][f][lane>>4][lane&15]);
+-                        else {
+-#pragma unroll
+-                            for(int r=0;r<2;++r) {
+-                                const int idx=2*f+r;
+-                                DIGIT_STEP(lo[j][idx],hi[j][idx],Af[r])
+-                                if(q<2) { DIGIT_STEP(lo[j][idx],hi[j][idx],Af[r+2]) }
+-                                else Af[r+2]=upper[j][idx];
+-                            }
+-                        }
++                        ldsm_x4(Af, &stg[j][f][lane >> 4][lane & 15]);
+ #pragma unroll
+                         for (int tile = 0; tile < Tiles; ++tile) {

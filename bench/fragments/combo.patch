@@ -1,0 +1,53 @@
+--- frag.cu
++++ combo.cu
+@@ -169 +169 @@
+-template <int GRP>                                              // GRP: see part_sum
++template <int GRP,int T> // GRP: see part_sum
+@@ -297,0 +298,12 @@
++    if constexpr (T > 0) {
++        const int t=k&7, c=wd>>2;
++        u32* buf=(u32*)a.A+(((size_t)(k/(8*T))*a.G+gg)*T+(k/8)%T)*320;
++        buf[((c>>2)*32+t*4+(wd&3))*4+(c&3)]=word;
++        if ((tid&7)==0) {
++            const int sub=el>>5;
++            const int i=256+(sub>>1)*32+(t>>1)*4+(t&1)*2+(sub&1);
++            buf[i]=__float_as_uint(m/127.0f);
++            buf[i+16]=F_MAGIC_I-sum;
++        }
++        return;
++    }
+@@ -2888 +2900 @@
+-    A += start * G * 128;
++    A += start * G * 160;
+@@ -3081 +3093 @@
+-    A += start * G * 128;
++    A += start * G * 160;
+@@ -3149,15 +3161,4 @@
+-        for (int i = tid; i < K * nw * 8; i += 256) {           // 16-byte piece c of a record = sub-block c >> 1, slots 4 (c & 1) + t
+-            const int tok = i / (nw * 8), r = i - tok * nw * 8, gi = r >> 3, c = r & 7;
+-            const uint4 v = ((const uint4*) A)[((size_t) tok * G + x0 + gi) * 8 + c];
+-            u32* dst = (u32*) (sX + (size_t) (gi * Tiles + tok / 8) * MMA_GB + (c >> 2) * 32 + (tok % 8) * 4) + (c & 3);
+-            dst[0] = v.x; dst[4] = v.y; dst[8] = v.z; dst[12] = v.w;
+-        }
+-        for (int i = tid; i < 8 * Tiles * nw; i += 256) {
+-            const int tok = i / nw, gi = i - tok * nw, t = tok >> 1, v = tok & 1;
+-            const size_t o = ((size_t) min(tok, K - 1) * G + x0 + gi) * 4;
+-            const float4 d = *(const float4*) (d8 + o); const int4 s4 = *(const int4*) (sa + o);
+-            float* dst = (float*) (sX + (size_t) (gi * Tiles + tok / 8) * MMA_GB + 64 + (t % 4));
+-            dst[v * 2] = d.x; dst[v * 2 + 1] = d.y; dst[32 + v * 2] = d.z; dst[32 + v * 2 + 1] = d.w;
+-            int* dm = (int*) dst + 16;
+-            dm[v * 2] = F_MAGIC_I - s4.x; dm[v * 2 + 1] = F_MAGIC_I - s4.y; dm[32 + v * 2] = F_MAGIC_I - s4.z; dm[32 + v * 2 + 1] = F_MAGIC_I - s4.w;
+-        }
++        for (int i=tid;i<Tiles*nw*MMA_GB;i+=256)
++            cp_async16(sX+i,((const uint4*)A)+(size_t)x0*Tiles*MMA_GB+i);
++        cp_async_commit();
++        cp_async_wait<0>();
+@@ -3295 +3296 @@
+-cudaFuncSetAttribute(prep_kernel<4>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
++cudaFuncSetAttribute(prep_kernel<4,1>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
+@@ -3297 +3298 @@
+-cudaFuncSetAttribute(prep_kernel<4>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
++cudaFuncSetAttribute(prep_kernel<4,2>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
+@@ -3299 +3300 @@
+-cudaFuncSetAttribute(prep_kernel<4>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
++cudaFuncSetAttribute(prep_kernel<4,4>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
