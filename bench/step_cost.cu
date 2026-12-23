@@ -18,6 +18,7 @@ static bool tracing;
     CK(cudaEventRecord(region.start, st)); __VA_ARGS__; CK(cudaEventRecord(region.end, st)); \
 } else { __VA_ARGS__; } }
 #include "../src/engine.cu"
+#include "replay_state.hpp"
 
 int main(int argc, char** argv) {
     if (argc < 2 || argc > 3 || g_prof || g_rep != 1) return 2;
@@ -31,12 +32,14 @@ int main(int argc, char** argv) {
         e->step(ids, 128, pos, 0); e->sync(); e->commit(128, 128);
     }
     for (int j = 0; j < 128; ++j) ids[j] = 4024 + j;
+    ReplayState prefix(*e);
     puts("rows,trial,mode,operation,ms");
     for (int k : {1, 8, 16, 32, 64, 128}) {
         std::vector<float> ref(k * D_MODEL), got(ref.size());
         size_t bytes = got.size() * sizeof(float);
-        // Don't commit. The same input state and positions are read each time.
+        // Restore outside both the wall timer and the CUDA events.
         for (int i = -3; i < 15; ++i) {
+            prefix.restore();
             auto t = std::chrono::steady_clock::now();
             e->step(ids, k, 1024, 0); e->sync();
             double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now()-t).count();
@@ -50,6 +53,7 @@ int main(int argc, char** argv) {
         }
         tracing = g_prof = true;
         for (int i = -1; i < 9; ++i) {
+            prefix.restore();
             count_regions = 0;
             e->step(ids, k, 1024, 0); e->sync();
             CK(cudaMemcpy(got.data(), e->hlast, bytes, cudaMemcpyDeviceToHost));
