@@ -59,3 +59,32 @@ class CostTests(unittest.TestCase):
         e.batch_step.assert_called_once_with([8], [1], [1025])
         self.assertEqual(mtp.off, {1})
         self.assertEqual(cost.tokens, 4)
+
+    def test_loss_while_another_prompt_is_arriving(self):
+        from tritrun.batch_mtp import BatchMTP
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        def probe(h, n, tokens, slots, pos, out, seconds):
+            for i, token in enumerate(tokens):
+                out[i] = token + 1
+            seconds._obj.value = 0.1
+            return 0
+
+        lib = Mock()
+        lib.tr_batch_mtp_probe.side_effect = probe
+        lib.tr_batch_mtp_prefill.return_value = 0
+        e = SimpleNamespace(lib=lib, capacity=2, ctx=2048, h=None,
+                            _batch_array=list, batch_step=Mock(return_value=[8]))
+        mtp = BatchMTP(e, adaptive=True)
+        mtp.costs[(1, 11)] = cost = _Cost()
+        cost.plain, cost.disabled = 0.01, True
+        mtp.prefill([1], 1)
+        self.assertEqual(mtp.step([3], [0], [1024]), [[4]])
+        self.assertEqual(cost.plain, 0.01)
+        self.assertFalse(mtp.off)
+        self.assertEqual(mtp.step([4, 5], [0, 1], [1025, 1024]), [[5], [6]])
+        self.assertEqual(mtp.costs[(2, 11)].plain, 0.05)
+        self.assertEqual(mtp.step([5], [0], [1026]), [[8]])
+        self.assertEqual(mtp.off, {0})
+        self.assertEqual((mtp.drafted, mtp.accepted), (0, 0))

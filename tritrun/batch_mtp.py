@@ -32,6 +32,7 @@ class BatchMTP:
         self.adaptive = adaptive
         self.costs = {}
         self.off = set()
+        self.prefilling = set()
         if adaptive:
             lib.tr_batch_mtp_probe.argtypes = [h, i, p, p, p, p, ctypes.POINTER(ctypes.c_double)]
 
@@ -46,6 +47,8 @@ class BatchMTP:
             raise MemoryError("MTP batch allocation failed")
         if rc:
             raise ValueError("invalid prompt or missing draft head")
+        if self.adaptive:
+            self.prefilling.add(slot)
         if not position:
             self.off.discard(slot)
         return out.value
@@ -68,7 +71,9 @@ class BatchMTP:
         # disabling fresh requests that happen to share its next batch.
         plain = [i for i, slot in enumerate(slots) if slot in self.off]
         if len(plain) == n:
-            return [[t] for t in e.batch_step(tokens, slots, positions)]
+            rows = e.batch_step(tokens, slots, positions)
+            self.prefilling.clear()
+            return [[t] for t in rows]
         if plain:
             active = [i for i, slot in enumerate(slots) if slot not in self.off]
 
@@ -93,21 +98,29 @@ class BatchMTP:
         cost = self.costs.setdefault(key, _Cost())
         # Plain decode invalidates MTP history. Never re-enable such a slot
         # mid-request, even when other slots retire or the context grows.
-        if cost.disabled:
+        # Another prompt advanced since the last call. Keep its neighbours'
+        # history current without making proposals at a known losing width.
+        # Stop maintaining history immediately when prefill stops.
+        growing = bool(self.prefilling.difference(slots))
+        if cost.disabled and not growing:
             rows = e.batch_step(tokens, slots, positions)
+            self.prefilling.clear()
             self.off.update(slots)
             return [[t] for t in rows]
-        if not cost.plain:
+        if not cost.plain or cost.disabled:
             out = (ctypes.c_int * n)()
             seconds = ctypes.c_double()
             if e.lib.tr_batch_mtp_probe(e.h, n, e._batch_array(tokens), e._batch_array(slots),
                                         e._batch_array(positions), out, ctypes.byref(seconds)):
                 raise ValueError("invalid draft probe")
-            cost.plain = seconds.value / n
+            self.prefilling.clear()
+            if not cost.plain:
+                cost.plain = seconds.value / n
             return [[t] for t in out]
         start = perf_counter()
         rows = self._draft(tokens, slots, positions)
         cost.observe(perf_counter()-start, sum(map(len, rows)))
+        self.prefilling.clear()
         return rows
 
     def _draft(self, tokens, slots, positions):
