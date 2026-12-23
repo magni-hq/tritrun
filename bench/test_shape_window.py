@@ -51,3 +51,47 @@ int main() {
             subprocess.run(["g++", "-std=c++17", "-x", "c++", "-", "-o", exe],
                            input=source, text=True, check=True)
             subprocess.run([exe], check=True)
+
+    def test_partial_windows(self):
+        engine = (Path(__file__).resolve().parents[1] / "src/engine.cu").read_text()
+        start = engine.index("#define PARTIAL_GO")
+        end = engine.index("#undef PARTIAL_GO", start)
+        source = """
+#include <cassert>
+struct dim3 { int x, y, z; dim3(int x,int y=1,int z=1):x(x),y(y),z(z){} };
+template<int RT, bool GT, int Tiles, bool Fixed, bool Pad, bool Packed, int S, bool Partial>
+constexpr int mvm_mma_kernel = S + 8*Partial + 16*Fixed;
+struct Engine {
+    int cc, mma_wg;
+    int choose(int K, int G, int parts, int yrows, bool ss, bool gate) {
+        struct { bool gy; } ga{gate};
+        int prefix=K, window=7, nb=1, MMA_GB=80;
+        int st=0,w=0,A_=0,d8_=0,sa_=0,y=0,gr=0;
+""" + engine[start:end].replace("klaunch(", "return launch(") + """
+#undef PARTIAL_GO
+    }
+    template<class... Args>
+    int launch(bool, int id, dim3 grid, dim3 block, int bytes, Args...) {
+        int windows[] = {7,5,5,2,6,10};
+        assert(bytes == windows[id%8]*2*80*16);
+        if (id) assert(grid.z == 2);
+        return id;
+    }
+};
+int main() {
+    struct Case { int groups, parts, rows, id; bool norm; };
+    Case cases[]={{40,8,14336,9,true}, {40,8,16384,10,true},
+                  {48,24,5120,11,false}, {136,24,5120,12,false}, {40,4,34816,29,false}};
+    for (auto p : cases) for (int k=9; k<=127; ++k) for (int mask=0; mask<64; ++mask) {
+        Engine e{mask&1 ? 75 : 103, mask&2 ? 19 : 20};
+        int id=e.choose(k,p.groups+!!(mask&4),p.parts+!!(mask&8),p.rows+!!(mask&16),p.norm,mask&32);
+        assert(id == (!mask && k==31 ? p.id : 0));
+        if (p.id != 29) assert(!e.choose(k,p.groups,p.parts,p.rows,!p.norm,false));
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = str(Path(tmp) / "partial")
+            subprocess.run(["g++", "-std=c++17", "-x", "c++", "-", "-o", exe],
+                           input=source, text=True, check=True)
+            subprocess.run([exe], check=True)

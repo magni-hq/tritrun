@@ -2921,7 +2921,7 @@ __device__ __forceinline__ void mma_s8c(int (&D)[4], const u32 (&Af)[4], const u
     asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(D[2]), "+r"(D[3]) : "r"(Af[3]), "r"(b1));
 #endif
 }
-template <int RT, bool GT, int Tiles = 1, bool Fixed = false, bool Pad = false, bool Packed = false, int Shape = 0>
+template <int RT, bool GT, int Tiles = 1, bool Fixed = false, bool Pad = false, bool Packed = false, int Shape = 0, bool Partial = false>
 __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
                                                          const int in_G, const int in_parts, const int in_yrows, const int total, const ssq_t* ssq, const GateArgs ga, const int in_WG, const int GR) {
     // A full feed-forward window covers ten groups per partition.
@@ -2942,7 +2942,8 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
     // launch for batches above eight rows. Each tile keeps the narrow scales.
     static_assert(Tiles == 1 || (Tiles == 2 && !GT && RT == 1));
     const int start = 8 * Tiles * blockIdx.z;
-    const int K = Fixed || Shaped ? 8 * Tiles : min(8 * Tiles, total - start);
+    static_assert(!Partial || (Packed && Shape != 0 && Tiles == 2));
+    const int K = !Partial && (Fixed || Shaped) ? 8 * Tiles : min(8 * Tiles, total - start);
     A += start * G * (Packed ? 160 : 128);
     d8 += start * G * 4;
     sa += start * G * 4;
@@ -4004,9 +4005,24 @@ struct Engine {
             if (partial_grid(K)) {
                 const int prefix = K % 16 <= 8 ? K / 16 * 16 : K;
                 const int window = std::min(wg, mma_wg / 2);
-                klaunch(true, mvm_mma_kernel<1, false, 2, false, false, true>, dim3(nb, parts, (prefix + 15) / 16),
-                        dim3(256), (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts,
-                        yrows, prefix, ss, ga, window, gr);
+                // Two packed windows at 31 rows. Bound the second window's
+                // loads and stores to its fifteen live rows.
+#define PARTIAL_GO(FIX_, WG_, S_) klaunch(true, mvm_mma_kernel<1, false, 2, FIX_, false, true, S_, (S_ != 0)>, \
+                    dim3(nb, parts, (prefix + 15) / 16), dim3(256), WG_ * 2 * MMA_GB * 16, \
+                    st, w, A_, d8_, sa_, y, G, parts, yrows, prefix, ss, ga, WG_, gr)
+                const bool specialize = K == 31 && cc == 103 && mma_wg >= 20 && !ga.gy;
+                if (specialize && G == 40 && parts == 8 && ss && yrows == 14336)
+                    PARTIAL_GO(false, 5, 1);
+                else if (specialize && G == 40 && parts == 8 && ss && yrows == 16384)
+                    PARTIAL_GO(false, 5, 2);
+                else if (specialize && G == 48 && parts == 24 && !ss && yrows == 5120)
+                    PARTIAL_GO(false, 2, 3);
+                else if (specialize && G == 136 && parts == 24 && !ss && yrows == 5120)
+                    PARTIAL_GO(false, 6, 4);
+                else if (specialize && G == 40 && parts == 4 && yrows == 34816)
+                    PARTIAL_GO(true, 10, 5);
+                else PARTIAL_GO(false, window, 0);
+#undef PARTIAL_GO
                 if (prefix < K) {
                     const size_t offset = (size_t) prefix * G;
                     klaunch(true, mvm_mma_kernel<1, false, 1, false, false, true>, dim3(nb, parts), dim3(256), sm, st, w,
