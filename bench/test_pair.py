@@ -57,6 +57,10 @@ class PairTest(unittest.TestCase):
         self.assertIsNone(self.e.batch_prefill_pair(self.p, [0, 1], emit=False))
         self.assertIsNone(self.fn.call_args.args[-1])
 
+    def test_max_position(self):
+        self.e.batch_prefill_pair(self.p, [127, 0], 2**31 - 1, False)
+        self.assertEqual(self.fn.call_args.args[-2], 2**31 - 1)
+
     def test_reject(self):
         for prompts, slots, pos in [(self.p, [0, 0], 0), (self.p, [0, 128], 0),
                                     (self.p, [-1, 0], 0), (self.p, [0, 1], 2**31),
