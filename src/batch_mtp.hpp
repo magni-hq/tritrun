@@ -1,8 +1,6 @@
-// Verify at most eight target rows per tile. With two four-row chains
-// each layer needs six intermediate states. Last rows write the live state.
-static constexpr int prefix_capacity = 6;
+#include "chain_grid.hpp"
 int verify_width = 2;
-static constexpr int pair_width = 4;
+static_assert(KLOG >= 8, "proposal logits capacity");
 static constexpr size_t conv_words = 3 * QKV, state_words = 48 * 128 * 128;
 bool verifying_pairs = false;
 std::vector<float*> pair_backup;
@@ -13,9 +11,10 @@ half *pair_k = nullptr, *pair_v = nullptr;
 int pair_init() {
     if (!mtp.ok || lengths.empty()) return -1;
     if (pair_hidden) return 0;
+    if (!configure_chain_grid(getenv("TR_CHAIN_VERIFY_ROWS"), lengths.size(), getenv("TR_CHAIN_PROPOSE_ROWS"))) return -1;
     const size_t cap = lengths.size(), kv = cap * kv_bytes() / sizeof(float);
     size_t words = 2 * kv + cap * D_MODEL +
-        pair_width * (5 * D_MODEL + 14336 + D_INNER + 3 * D_FF);
+        proposal_capacity * (5 * D_MODEL + 14336 + D_INNER + 3 * D_FF);
     for (auto& l : batch_layers) if (l.recr) words += prefix_capacity * (conv_words + state_words);
     float* base;
     if (cudaMalloc(&base, words * sizeof(float)) != cudaSuccess) {
