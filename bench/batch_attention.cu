@@ -1,5 +1,5 @@
 // nvcc -O3 --use_fast_math -std=c++17 -arch=sm_90 bench/batch_attention.cu -o check
-// ./check [rows=8] [context=1024] [prompt_rows=1] [iterations=30] [distinct]
+// ./check [rows=8] [context=1024] [prompt_rows=1] [iterations=30] [distinct [live_tokens=context]]
 // distinct checks exact-grid packing with varying histories and unique positions.
 // Synthetic projections, no weights required. TR_KV8=0/1 selects the cache.
 #include "../src/engine.cu"
@@ -55,8 +55,10 @@ template<class T> void equal_bytes(const char* name, T* x, T* y, size_t n) {
 int main(int argc, char** argv) {
     int K = argc > 1 ? atoi(argv[1]) : 8, ctx = argc > 2 ? atoi(argv[2]) : 1024;
     int prompt = argc > 3 ? atoi(argv[3]) : 1, reps = argc > 4 ? atoi(argv[4]) : 30;
-    if (argc > 6 || (argc == 6 && strcmp(argv[5], "distinct"))) return 2;
-    const bool distinct = argc == 6;
+    if (argc > 7 || (argc >= 6 && strcmp(argv[5], "distinct"))) return 2;
+    const bool distinct = argc >= 6;
+    const int live = argc == 7 ? atoi(argv[6]) : ctx;
+    if (live < K || live > ctx) return 2;
     if (K < 1 || K > KMAX || ctx < 256 || ctx % 32 || prompt < 1 || prompt > K || reps < 1) return 2;
     Engine e;
     cudaDeviceProp prop;
@@ -64,7 +66,7 @@ int main(int argc, char** argv) {
     e.ctx = ctx; e.n_sm = prop.multiProcessorCount; e.cc_major = prop.major;
     e.attn_setup();
     e.exact_grid = distinct;
-    e.batch_max_len = distinct ? ctx : 0;
+    e.batch_max_len = distinct ? live : 0;
     e.L.resize(1);
     auto& y = e.L[0];
     y.A.cols = 128; y.A.yrows = 14336; // one input partition in both paths
@@ -72,7 +74,7 @@ int main(int argc, char** argv) {
     e.signs[1] = upload(std::vector<float>(D_INNER, 1));
     std::vector<int> slots(K), pos(K);
     const int users = K - prompt + 1;
-    attention_inputs(K, ctx, prompt, distinct, slots.data(), pos.data());
+    attention_inputs(K, live, prompt, distinct, slots.data(), pos.data());
     int *ds = upload(slots), *dp = upload(pos);
     std::mt19937 rng(42);
     std::vector<float> input(K*y.A.yrows);
@@ -97,7 +99,14 @@ int main(int argc, char** argv) {
     e.Q = buffer<float>(n); e.gate = buffer<float>(n);
     e.A = buffer<signed char>(packed); e.d8 = buffer<float>(n/32); e.sa = buffer<int>(n/32);
     float *scratch = buffer<float>(size), *ref = buffer<float>(size);
-    auto run = [&] { e.batch_attention(0,K,ds,dp,k,v,scratch,ctx); };
+    const int splits = (live - 1) / e.asp + 1;
+    auto clear_scratch = [&] {
+        const size_t used = e.batch_attention_floats(K, live);
+        CK(cudaMemset(scratch, 0, used*sizeof(float)));
+        if (used < size) CK(cudaMemset(scratch+used, 0xa5, (size-used)*sizeof(float)));
+    };
+    clear_scratch();
+    auto run = [&] { e.batch_attention(0,K,ds,dp,k,v,scratch,live); };
     const int stock = e.as_nb;
     run();
     CK(cudaDeviceSynchronize());
@@ -128,6 +137,18 @@ int main(int argc, char** argv) {
         e.prep(3,out,D_INNER,D_INNER,0,0,e.signs[1],nullptr,0,nullptr,K);
     }
     CK(cudaDeviceSynchronize());
+    if (splits < e.asmax) {
+        float* compact = buffer<float>(size);
+        CK(cudaMemset(compact, 0xa5, size*sizeof(float)));
+        attention_prefix(compact, ref, K, splits, e.asmax,
+            [](float* dst, int dp, const float* src, int sp, int w, int h) {
+                CK(cudaMemcpy2D(dst, dp*sizeof(float), src, sp*sizeof(float),
+                                w*sizeof(float), h, cudaMemcpyDeviceToDevice));
+            });
+        ref = compact;
+    }
+    std::string fields = distinct ? "\"distinct\":true,\"exact_grid\":true," : "";
+    if (argc == 7) fields += "\"live_tokens\":" + std::to_string(live) + ",";
     cudaEvent_t a,b;
     CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
     for (int buffers = stock; buffers >= 1; --buffers) {
@@ -137,7 +158,7 @@ int main(int argc, char** argv) {
             CK(cudaMemset(actual,0,packed));
             CK(cudaMemset(scale,0,n/32*sizeof(float)));
             CK(cudaMemset(sum,0,n/32*sizeof(int)));
-            CK(cudaMemset(scratch,0,size*sizeof(float)));
+            clear_scratch();
             std::swap(e.A,actual); std::swap(e.d8,scale); std::swap(e.sa,sum);
             run();
             std::swap(e.A,actual); std::swap(e.d8,scale); std::swap(e.sa,sum);
@@ -158,7 +179,7 @@ int main(int argc, char** argv) {
             printf("{\"device\":\"%s\",\"rows\":%d,\"prompt_rows\":%d,\"ctx\":%d,\"kv8\":%d,"
                    "\"split\":%d,\"buffers\":%d,\"trial\":%d,%s\"exact\":true,\"us\":%.3f}\n",
                    prop.name,K,prompt,ctx,(int)e.kv8,e.asp,buffers,trial,
-                   distinct ? "\"distinct\":true,\"exact_grid\":true," : "", ms*1000/reps);
+                   fields.c_str(), ms*1000/reps);
         }
         std::swap(e.A,actual); std::swap(e.d8,scale); std::swap(e.sa,sum);
     }
