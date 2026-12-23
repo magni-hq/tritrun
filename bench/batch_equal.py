@@ -6,12 +6,24 @@ from time import perf_counter
 from tritrun.engine import Engine
 
 
-def check(engine, count, prompt_len, output_len):
+def check(engine, count, prompt_len, output_len, references=None):
     prompts = [engine.tok.encode("Write a short story about a lighthouse on island %d. " % i)
                for i in range(count)]
     prompts = [(x * (1 + prompt_len // len(x)))[:prompt_len] for x in prompts]
-    assert len(set(map(tuple, prompts))) == count
-    refs = [engine.generate(p, output_len, 0, [-1])[0] for p in prompts]
+    if len(set(map(tuple, prompts))) != count:
+        raise ValueError("prompts must be distinct")
+    # Reuse only isolated results for this engine in the same sweep.
+    if references is None:
+        references = {}
+    refs = []
+    for prompt in prompts:
+        key = (tuple(prompt), output_len)
+        if key not in references:
+            row = engine.generate(prompt, output_len, 0, [-1])[0]
+            if len(row) != output_len:
+                raise ValueError("short reference")
+            references[key] = row
+        refs.append(references[key])
     slots = list(range(count))
     start = perf_counter()
     streams = []
@@ -24,6 +36,8 @@ def check(engine, count, prompt_len, output_len):
     decode = perf_counter()
     for j in range(1, output_len):
         ids = engine.batch_step([streams[i][-1] for i in slots], slots, [prompt_len+j-1]*count)
+        if len(ids) != count:
+            raise ValueError("wrong decode row count")
         for i, token in zip(slots, ids):
             streams[i].append(token)
         slots.reverse()
@@ -78,15 +92,17 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
     parser.add_argument("--users", type=int, choices=(8, 32, 64, 128), default=8)
+    parser.add_argument("--prompt-len", type=int, choices=(1024, 8192, 32768), default=1024)
     args = parser.parse_args()
-    e = Engine(args.model, ctx=1280, mtp=False)
+    e = Engine(args.model, ctx=args.prompt_len + 256, mtp=False)
     e.batch_init(args.users)
     check(e, 8, 16, 8)
     check_mixed(e)
     # The second chunk spans multiple convolution tiles and reads prior history.
     check(e, 8, 161, 2)
+    references = {}
     for b in (8, 32, 64, 128):
         if b <= args.users:
             if b > 8:
                 check_tiles(e, b - 1)
-            check(e, b, 1024, 256)
+            check(e, b, args.prompt_len, 256, references)

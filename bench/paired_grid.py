@@ -11,17 +11,19 @@ from tritrun.engine import Engine
 
 
 def check(engine):
-    for width in (8, 16, 17, 32, 64, 128):
-        refs = []
-        for slot in range(width):
-            rows = []
-            for pos in range(3):
-                token = 3000 + 3 * slot + pos
-                row = engine.batch_step_logits([token], [slot], [pos])[0]
-                if not np.isfinite(row).all():
-                    raise AssertionError("nonfinite reference")
-                rows.append(row.view(np.uint32).copy())
-            refs.append(rows)
+    # Position zero resets a slot. Build isolated references once and
+    # reuse them for every width, including partial final tiles.
+    refs = []
+    for slot in range(128):
+        rows = []
+        for pos in range(3):
+            token = 3000 + 3 * slot + pos
+            row = engine.batch_step_logits([token], [slot], [pos])[0]
+            if row.ndim != 1 or not row.size or not np.isfinite(row).all():
+                raise AssertionError("invalid reference")
+            rows.append(row.view(np.uint32).copy())
+        refs.append(rows)
+    for width in range(8, 129):
         for pos in range(3):
             slots = [(i + pos) % width for i in reversed(range(width))]
             tokens = [3000 + 3 * slot + pos for slot in slots]
@@ -29,7 +31,8 @@ def check(engine):
             if scores.shape != (width, refs[0][0].size):
                 raise AssertionError("incomplete logits")
             for slot, row in zip(slots, scores):
-                np.testing.assert_array_equal(row.view(np.uint32), refs[slot][pos])
+                if not np.array_equal(row.view(np.uint32), refs[slot][pos]):
+                    raise AssertionError(f"logit mismatch at width {width}, slot {slot}, position {pos}")
 
 
 if __name__ == "__main__":

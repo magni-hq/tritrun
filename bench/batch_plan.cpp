@@ -18,6 +18,25 @@ int main() {
             assert(stream_tile(mixed+start, n-start) == n-start);
         }
     }
+    // The next physical row is outside the request, even if its slot
+    // would make the final decode look like the start of a prompt.
+    int tail[] = {5, 6, 6};
+    assert(stream_tile(tail, 2) == 2);
+    assert(stream_tile(tail, 2, 128) == 2);
+    assert(stream_tile(tail, 3) == 1);
+    // Isolate each bound with otherwise valid inputs and real storage.
+    int many[129] = {}, consecutive[129];
+    std::iota(consecutive, consecutive + 129, 0);
+    std::vector<int> capacity(128);
+    assert(plan_rows(129, many, many, consecutive, 20, 129, capacity) == -1);
+    capacity.resize(129);
+    assert(plan_rows(1, many, many, many, 20, 129, capacity) == -1);
+    capacity.resize(1);
+    int invalid = 1;
+    assert(plan_rows(1, many, &invalid, many, 20, 129, capacity) == -1);
+    assert(plan_rows(1, nullptr, many, many, 20, 129, capacity) == -1);
+    assert(plan_rows(1, many, nullptr, many, 20, 129, capacity) == -1);
+    assert(plan_rows(1, many, many, nullptr, 20, 129, capacity) == -1);
     int runs[] = {5, 5, 2, 3, 3, 7};
     assert(stream_tile(runs, 6) == 2);
     assert(stream_tile(runs+2, 4) == 1);

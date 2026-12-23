@@ -58,6 +58,7 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
         batch_forward(K, tokens, slots, positions, next, logits, end, last_only, last_only);
     }
     lengths.swap(updated);
+    if (!pair_lengths.empty()) for (int i = 0; i < K; ++i) pair_lengths[slots[i]] = 0;
     return 0;
 }
 
