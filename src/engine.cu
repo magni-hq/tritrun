@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <type_traits>
 #include "gguf.hpp"
 #ifndef _WIN32
 #include <cuda.h>
@@ -231,7 +232,8 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
         }
         __syncthreads();
     } else if (mode == 4) {                                     // attention output: the splits of attn_split_kernel combined in order, times the gate
-        const int S = (*a.aposd + a.ak + a.asp - 1) / a.asp;    // splits that hold positions of the step
+        // ak == 0 selects independent rows with inclusive, zero-based positions.
+        const int S = (a.ak ? *a.aposd + a.ak - 1 : a.aposd[k]) / a.asp + 1;    // splits that hold positions of the step
         const size_t r0 = ((size_t) k * 24 + seg * 4) * a.asmax;  // 4 heads of 256 per segment, handled together
         float M[4] = { -1e30f, -1e30f, -1e30f, -1e30f }, l[4] = { 0, 0, 0, 0 }, o[4] = { 0, 0, 0, 0 };
 #pragma unroll 4
@@ -1637,13 +1639,29 @@ __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const f
 // KV layout per layer: [kvhead 4][ctx][256] fp16; with TR_KV8=1 (kv8): int8 [kvhead 4][ctx][256], then fp16 scales [4][ctx][8], one per
 // 32 dimensions (q8_0 style: d = max|x| / 127, q = round(x / d), x ~ q d).  Same base pointers (kc / vc), reinterpreted.
 // ---------------------------------------------------------------------------------------------
-template <int GRP = 1>
+// A slot holds all four heads, including the trailing scale plane for Q8.
+struct AttentionRows {
+    const int *slots, *positions;
+    __device__ size_t offset(int row, int ctx, bool q8) const {
+        return (size_t) slots[row] * 4 * ctx * (q8 ? 136 : 256); // half elements
+    }
+};
+template<bool Batch>
+using AttentionPos = std::conditional_t<Batch, AttentionRows, const int*>;
+
+template <int GRP = 1, bool Batch = false>
 __global__ void attn_prep_kernel(const float* yA, int parts, int yrows, const float* qn, const float* kn,
-                                 float* Q, float* gate, half* kc, half* vc, int ctx, int pos, float theta_base, int hb0, const int* posd = nullptr, int nc = 1 << 30,
+                                 float* Q, float* gate, half* kc, half* vc, int ctx, int pos, float theta_base, int hb0, AttentionPos<Batch> posd = {}, int nc = 1 << 30,
                                  int kv8 = 0) {
     pdl_launch();
     pdl_wait();
-    if (posd) pos = *posd;                                   // graph replay: the position lives in device memory
+    if constexpr (Batch) {
+        const int row = blockIdx.y;
+        const size_t off = posd.offset(row, ctx, kv8);
+        kc += off;
+        vc += off;
+        pos = posd.positions[row] - row; // the address and RoPE below add row
+    } else if (posd) pos = *posd;                                   // graph replay: the position lives in device memory
     __shared__ float sh[256];
     __shared__ float ps[8];
     const int hb = blockIdx.x + hb0, k = blockIdx.y, tid = threadIdx.x;   // 256 threads = 256 dims; hb0 = 24 skips the query heads
@@ -1916,9 +1934,9 @@ __device__ __forceinline__ void kv8_load_direct(half* sK, half* sV, const KV8p k
         }
     }
 }
-template <int NB, int AS_HB>
+template <int NB, int AS_HB, bool Batch = false>
 __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
-                                                           float* part, float2* ml, const int* posd, int pos) {
+                                                           float* part, float2* ml, AttentionPos<Batch> posd, int pos) {
     constexpr int NU = (AS_TT * AS_HB + 7) / 8;                 // pairs per warp
     extern __shared__ __align__(16) float as_smem[];
     float* sQ = as_smem;                                        // [pair][256]: queries, pair = token * 6 + head of this kv head
@@ -1927,7 +1945,17 @@ __global__ __launch_bounds__(AS_NT) void attn_split_kernel(const float* Q, const
     half* sK0 = (half*) (sC + AS_TT * AS_HB);                   // NB x [AS_CP][AS_KS] keys, then NB x [AS_CP][256] values
     half* sV0 = sK0 + NB * AS_CP * AS_KS;
     pdl_launch();
-    if (posd) pos = *posd;                                      // uploaded before the step: no kernel of the step writes it
+    if constexpr (Batch) {
+        const int row = blockIdx.z;
+        const size_t off = posd.offset(row, ctx, false);
+        kc += off;
+        vc += off;
+        Q += (size_t) row * D_INNER;
+        part += (size_t) row * D_INNER * smax;
+        ml += (size_t) row * 24 * smax;
+        pos = posd.positions[row];
+        K = 1;
+    } else if (posd) pos = *posd;                                      // uploaded before the step: no kernel of the step writes it
     constexpr int AS_NH = 6 / AS_HB;
     const int g = blockIdx.x / AS_NH, hb = g * 6 + (blockIdx.x % AS_NH) * AS_HB, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int Lmax = pos + K, p0 = s * SP;                      // positions 0..Lmax-1 hold keys and values
@@ -2134,9 +2162,9 @@ __device__ __forceinline__ void ad_load(half* sK, half* sV, const half* Kp, cons
     }
 #endif
 }
-template <int NTP, int NB, bool KV8 = false, bool TREE = false>   // KV8: 8-bit cache; TREE: draft-tree steps (leaves from row nc on)
+template <int NTP, int NB, bool KV8 = false, bool TREE = false, bool Batch = false>   // KV8: 8-bit cache; TREE: draft-tree steps (leaves from row nc on)
 __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const half* kc, const half* vc, int ctx, int K, int SP, int smax,
-                                                         float* part, float2* ml, const int* posd, int pos, int pstart, int nc = 1 << 30) {
+                                                         float* part, float2* ml, AttentionPos<Batch> posd, int pos, int pstart, int nc = 1 << 30) {
     constexpr int TT = NTP == 3 ? 4 : NTP, NPP = 8 * NTP;      // tokens per pass, padded pairs
     constexpr bool STG = KV8 && NB == 2;                        // 8-bit cache from sm_80: raw chunks staged, dequantised into one tile
     constexpr int NBT = KV8 ? 1 : NB;                           // FP16 tile buffers
@@ -2149,7 +2177,17 @@ __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const h
     half* sP = (half*) (sX + 2 * NTP * 32 * 4);                 // [team][hi, lo][NPP][24]: probabilities
     float* sR = (float*) (sP + 2 * 2 * NPP * 24);               // [team][NPP]: rescale of the running output; then [team][NPP][2] (max, sum)
     pdl_launch();
-    if (posd) pos = *posd;                                      // uploaded before the step: no kernel of the step writes it
+    if constexpr (Batch) {
+        const int row = blockIdx.z;
+        const size_t off = posd.offset(row, ctx, KV8);
+        kc += off;
+        vc += off;
+        Q += (size_t) row * D_INNER;
+        part += (size_t) row * D_INNER * smax;
+        ml += (size_t) row * 24 * smax;
+        pos = posd.positions[row];
+        K = 1;
+    } else if (posd) pos = *posd;                                      // uploaded before the step: no kernel of the step writes it
     const int g = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t4 = lane & 3;
     const int hh = warp & 1, dh = warp >> 1;
     const int Lmax = pos + K, p0 = s * SP;
@@ -3774,7 +3812,65 @@ struct Engine {
     }
 
 #define P(name, ...) { PROF_BEGIN(st); for (int _i = 0; _i < (g_prof ? g_rep : 1); ++_i) { __VA_ARGS__; } PROF_END(st, name); }
-    // narrow-step attention: splits of the context (fixed for the engine's ctx, so that every step width splits a position alike)
+    // Keep the single-token split width and merge order. Configure dynamic
+    // shared memory only for the selected specialization.
+    template<int NB, bool Q8>
+    void batch_decode(AttentionRows rows, const half* kc, const half* vc, float* part,
+                      float2* ml, int K, int splits, bool setup) {
+        constexpr size_t bytes = Q8 ? AD_SMEM8(1, NB) : AD_SMEM(1, NB);
+        if (setup) {
+            CK(cudaFuncSetAttribute(attn_dec_kernel<1, NB, Q8, false, true>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            return;
+        }
+        attn_dec_kernel<1, NB, Q8, false, true><<<dim3(4, splits, K), AD_NT, bytes, st>>>(
+            Q, kc, vc, ctx, 1, asp, splits, part, ml, rows, 0, 0);
+    }
+    template<int NB, int HB>
+    void batch_scalar(AttentionRows rows, const half* kc, const half* vc, float* part,
+                      float2* ml, int K, int splits, bool setup) {
+        constexpr size_t bytes = AS_SMEM(NB, HB);
+        if (setup) {
+            CK(cudaFuncSetAttribute(attn_split_kernel<NB, HB, true>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            return;
+        }
+        attn_split_kernel<NB, HB, true><<<dim3(24 / HB, splits, K), AS_NT, bytes, st>>>(
+            Q, kc, vc, ctx, 1, asp, splits, part, ml, rows, 0);
+    }
+    template<int NB>
+    void batch_splits(AttentionRows rows, const half* kc, const half* vc, float* part,
+                      float2* ml, int K, int splits, bool setup) {
+        auto run = as_ver == 2 ? (kv8 ? &Engine::batch_decode<NB,true> : &Engine::batch_decode<NB,false>)
+                               : (as_hb == 3 ? &Engine::batch_scalar<NB,3> : &Engine::batch_scalar<NB,6>);
+        (this->*run)(rows, kc, vc, part, ml, K, splits, setup);
+    }
+    size_t batch_attention_floats(int K, int length) const {
+        return (size_t) K * 24 * ((length + asp - 1) / asp) * 258;
+    }
+    int batch_attn_buffers = 0;
+    void batch_attention(int il, int K, const int* slots, const int* positions,
+                         half* kc, half* vc, float* scratch, int max_len) {
+        Layer& y = L[il];
+        const AttentionRows rows{slots, positions};
+        const int splits = (max_len + asp - 1) / asp;
+        float2* ml = (float2*) (scratch + (size_t) K * D_INNER * splits);
+        auto run = as_nb == 2 ? &Engine::batch_splits<2> : &Engine::batch_splits<1>;
+        if (batch_attn_buffers != as_nb) {
+            (this->*run)(rows, kc, vc, scratch, ml, K, splits, true);
+            batch_attn_buffers = as_nb;
+        }
+        // Complete every KV write before any row reads a same-slot prefix.
+#define BATCH_AP(G) attn_prep_kernel<G, true><<<dim3(32, K), 256, 0, st>>>(ybuf, out_parts(y.A, K), y.A.yrows, y.qnorm, y.knorm, Q, gate, kc, vc, ctx, 0, rope_base, 0, rows, 1 << 30, kv8)
+        GRP_SW(out_grp(y.A, K), BATCH_AP)
+#undef BATCH_AP
+        (this->*run)(rows, kc, vc, scratch, ml, K, splits, false);
+        PrepArgs a{};
+        a.signs = signs[1]; a.n = D_INNER; a.G = D_INNER / 128; a.A = A; a.d8 = d8; a.sa = sa;
+        a.wide = K > 8; a.apart = scratch; a.aml = ml; a.agate = gate; a.aposd = positions; a.asp = asp; a.asmax = splits;
+        prep_kernel<1><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
+    }
+    // Fixed for the engine context so all widths split a position alike.
     void attn_setup() {
         attn_wide_setup();
         as_nb = cc_major >= 8 ? 2 : 1;                     // cp.async double buffering from sm_80
@@ -3846,7 +3942,7 @@ struct Engine {
 #undef AD_GO
             return;
         }
-#define AS_GO(NB, HB) klaunch(pdl, attn_split_kernel<NB, HB>, dim3(4 * 6 / (HB), asmax), dim3(AS_NT), (size_t) AS_SMEM(NB, HB), st, (const float*) Q, kc, vc, ctx, K, asp, asmax, ybuf, aml, posd, pos)
+#define AS_GO(NB, HB) klaunch(pdl, attn_split_kernel<NB, HB>, dim3(4 * 6 / (HB), asmax), dim3(AS_NT), (size_t) AS_SMEM(NB, HB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos)
         if (as_nb == 2) { if (as_hb == 3) AS_GO(2, 3); else AS_GO(2, 6); }
         else { if (as_hb == 3) AS_GO(1, 3); else AS_GO(1, 6); }
 #undef AS_GO
