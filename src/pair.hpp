@@ -1,11 +1,16 @@
 // Included in Engine. Preserve the single-stream chunk size and reduction order.
 int pair_slots[4] = {-1, -1, -1, -1};
 int pair_count = 0;
+const bool group_conv = getenv("TR_GROUP_CONV") && atoi(getenv("TR_GROUP_CONV")) == 1;
 #include "pair_attention.hpp"
 
 void pair_recurrent(Layer& b, int pos) {
     const int parts = eff_parts(b.A, 128 * pair_count);
-    for (int i = 0; i < pair_count; ++i) {
+    const int4 slots = make_int4(pair_slots[0], pair_slots[1], pair_slots[2], pair_slots[3]);
+    if (group_conv) {
+        convqk_wide_kernel<16, true><<<dim3(80, 8, pair_count), 128, 0, st>>>(
+            ybuf, parts, b.A.yrows, b.conv_k, b.conv[0], b.conv[0], qkv, 128, slots, !pos);
+    } else for (int i = 0; i < pair_count; ++i) {
         float* history = b.conv[0] + (size_t) pair_slots[i] * 3 * QKV;
         if (!pos) {
             CK(cudaMemsetAsync(history, 0, 3 * QKV * sizeof(float), st));
@@ -18,7 +23,7 @@ void pair_recurrent(Layer& b, int pos) {
     }
     gdn_wide_kernel<GDN_TT, GDN_NTH, true><<<dim3(48, 128 / (GDN_NTH / GDN_L * GDN_CPT), pair_count),
         GDN_NTH, 0, st>>>(qkv, b.g_raw, b.dt_bias, b.ssm_a, b.gdn[0], b.gdn[0], gout,
-                          128, make_int4(pair_slots[0], pair_slots[1], pair_slots[2], pair_slots[3]));
+                          128, slots, group_conv && !pos);
 }
 
 int prefill_group(const int* tokens, const int* slots, int count, int pos, int* next) {

@@ -1534,15 +1534,28 @@ __global__ __launch_bounds__(NWG * 32) void gate_mma_kernel(const float* x, cons
 
 // depthwise conv: no recurrence, so every (channel, token) is independent; the inputs before the step come from the state.  A block
 // takes 128 channels and TT tokens, so each token's inputs (column partials) are read once instead of once per tap
-template <int TT>
-__global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv, int K) {
+__device__ __forceinline__ int prompt_slot(int4 slots, int z) {
+    return z < 2 ? (z ? slots.y : slots.x) : (z == 2 ? slots.z : slots.w);
+}
+
+template <int TT, bool Group = false>
+__global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv, int K,
+                                                      int4 slots = {}, bool reset = false) {
+    if constexpr (Group) {
+        const size_t row = (size_t) blockIdx.z * K;
+        const size_t offset = (size_t) prompt_slot(slots, blockIdx.z) * 3 * QKV;
+        yA += row * parts * yrows;
+        qkv += row * QKV;
+        st_in += offset;
+        st_out += offset;
+    }
     __shared__ float ps[TT][4];
     const int b = blockIdx.x, k0 = blockIdx.y * TT, tid = threadIdx.x, ch = b * 128 + tid;
     float x[TT + 3];                                            // inputs of tokens k0 - 3 .. k0 + TT - 1
 #pragma unroll
     for (int j = 0; j < TT + 3; ++j) {
         const int kk = k0 - 3 + j;
-        x[j] = kk < 0 ? st_in[3 * ch + 3 + kk] : (kk < K ? part_sum(yA + (size_t) kk * parts * yrows + ch, parts, yrows) : 0.0f);
+        x[j] = kk < 0 ? (Group && reset ? 0.f : st_in[3 * ch + 3 + kk]) : (kk < K ? part_sum(yA + (size_t) kk * parts * yrows + ch, parts, yrows) : 0.0f);
     }
     const float c0 = ck[4 * ch], c1 = ck[4 * ch + 1], c2 = ck[4 * ch + 2], c3 = ck[4 * ch + 3];
     float o[TT];
@@ -1589,10 +1602,10 @@ __global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int p
 #endif
 template <int TT, int NTH, bool Pair = false>
 __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
-                                                       const float* S_in, float* S_out, float* out, int K, int4 slots = {}) {
+                                                       const float* S_in, float* S_out, float* out, int K, int4 slots = {}, bool reset = false) {
     if constexpr (Pair) {
         int row = blockIdx.z * K;
-        int slot = blockIdx.z < 2 ? (blockIdx.z ? slots.y : slots.x) : (blockIdx.z == 2 ? slots.z : slots.w);
+        int slot = prompt_slot(slots, blockIdx.z);
         size_t off = (size_t) slot * 48 * 128 * 128;
         qkv += row * QKV;
         g_raw += row * GATE96;
@@ -1613,7 +1626,7 @@ __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const f
     for (int cc = 0; cc < CPT; ++cc) {
         const float* Sr = S_in + ((size_t) h * 128 + cgrp * NC + cc * NG + cl) * 128;
 #pragma unroll
-        for (int i = 0; i < NR / 4; ++i) { const float4 v = *(const float4*) (Sr + 4 * L * i + 4 * sub); s_[cc][4 * i] = v.x; s_[cc][4 * i + 1] = v.y; s_[cc][4 * i + 2] = v.z; s_[cc][4 * i + 3] = v.w; }
+        for (int i = 0; i < NR / 4; ++i) { const float4 v = Pair && reset ? float4{} : *(const float4*) (Sr + 4 * L * i + 4 * sub); s_[cc][4 * i] = v.x; s_[cc][4 * i + 1] = v.y; s_[cc][4 * i + 2] = v.z; s_[cc][4 * i + 3] = v.w; }
     }
     // the next chunk's keys, queries, values and gate inputs are loaded into registers while the current chunk is processed
     constexpr int NK4 = TT * 32 / NTH, NV = TT * NC / NTH;      // float4 of keys (and of queries), values per thread
