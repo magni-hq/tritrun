@@ -1,10 +1,29 @@
 // nvcc -O3 --use_fast_math -std=c++17 -arch=sm_90 bench/batch_attention.cu -o check
 // ./check [rows=8] [context=1024] [prompt_rows=1] [iterations=30]
-// -DTR_ATTN_TAIL selects one long history (optional fifth argument = row).
-// Set TR_TAIL_BASE=1 for the same positions with a rectangular grid.
+// Add -DTR_ATTN_TAIL for rectangular vs compact grids with one long row.
+// Pass prompt_rows=1 and optionally the long row index after iterations.
 // Synthetic projections, no weights required. TR_KV8=0/1 selects the cache.
 #include "../src/engine.cu"
 #include <random>
+
+// Distinct, reproducible histories reveal wrong-slot and off-by-one reads.
+// Q8 stores its half scales after all four heads in each slot.
+__global__ void seed_history(half* data, size_t count, size_t stride, int ctx, bool q8, unsigned salt) {
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += gridDim.x * blockDim.x) {
+        unsigned x = unsigned(i) ^ salt;
+        x ^= x >> 16;
+        x *= 0x7feb352du;
+        x ^= x >> 15;
+        x *= 0x846ca68bu;
+        x ^= x >> 16;
+        if (!q8) data[i] = __float2half((int(x & 65535) - 32768) / 32768.f);
+        else if (i % stride < size_t(4) * ctx * 128) {
+            auto* bytes = reinterpret_cast<signed char*>(data);
+            bytes[2*i] = int(x % 255) - 127;
+            bytes[2*i+1] = int((x >> 16) % 255) - 127;
+        } else data[i] = __float2half((128 + (x & 127)) / 32768.f);
+    }
+}
 
 template<class T> T* buffer(size_t n) {
     T* p;
@@ -41,6 +60,14 @@ int main(int argc, char** argv) {
     CK(cudaGetDeviceProperties(&prop, 0));
     e.ctx = ctx; e.n_sm = prop.multiProcessorCount; e.cc_major = prop.major;
     e.attn_setup();
+#ifdef TR_ATTN_TAIL
+    e.exact_grid = true;
+#else
+    const char* exact = getenv("TR_BATCH_EXACT");
+    e.exact_grid = exact && atoi(exact) == 1;
+#endif
+    e.batch_max_len = ctx;
+    const bool narrow = K <= 8 || e.grid_decode();
     e.L.resize(1);
     auto& y = e.L[0];
     y.A.cols = 128; y.A.yrows = 14336; // one input partition in both paths
@@ -59,10 +86,9 @@ int main(int argc, char** argv) {
     int longest = argc > 5 ? atoi(argv[5]) : K/2;
     if (longest < 0 || longest >= K) return 2;
     for (int r = 0; r < K; ++r) pos[r] = r == longest ? ctx-1 : (17*r) % (ctx/8);
-    const bool base = getenv("TR_TAIL_BASE") && atoi(getenv("TR_TAIL_BASE"));
-    if (!base)
-        e.tail = attention_tail(pos.data(), K, e.asp);
-    fprintf(stderr, "longest=%d height=%d extra=%d\n", longest, e.tail.height, e.tail.extra);
+    if (!narrow || e.as_nb != 2 || e.as_ver != 2) return 2;
+    const auto compact = attention_tail(pos.data(), K, e.asp);
+    if (!compact.extra || compact.row != longest) return 2;
 #endif
     int *ds = upload(slots), *dp = upload(pos);
     std::mt19937 rng(42);
@@ -72,11 +98,11 @@ int main(int argc, char** argv) {
     const size_t stride = (size_t)4*ctx*(e.kv8 ? 136 : 256), count = users*stride;
     half *k = buffer<half>(count), *v = buffer<half>(count);
     half *kr = buffer<half>(count), *vr = buffer<half>(count);
-    // Different finite histories per slot. Keep inactive rows unchanged.
-    for (int i = 0; i < users; ++i) {
-        CK(cudaMemset(k+i*stride, 32+i%17, stride*2));
-        CK(cudaMemset(v+i*stride, 37+i%19, stride*2));
-    }
+    auto reset_history = [&] {
+        seed_history<<<512,256>>>(k,count,stride,ctx,e.kv8,42);
+        seed_history<<<512,256>>>(v,count,stride,ctx,e.kv8,73);
+    };
+    reset_history();
     CK(cudaMemcpy(kr,k,count*2,cudaMemcpyDeviceToDevice));
     CK(cudaMemcpy(vr,v,count*2,cudaMemcpyDeviceToDevice));
     const size_t n = K*D_INNER, size = e.batch_attention_floats(K,ctx);
@@ -101,13 +127,31 @@ int main(int argc, char** argv) {
         e.attn_split(ki,vi,1,nullptr,pos[r],false,e.Q,part,stats);
         attn_split_combine<<<24,256>>>(part,stats,e.gate,out+r*D_INNER,nullptr,pos[r],e.asp,e.asmax);
     }
-    e.prep(3,out,D_INNER,D_INNER,0,0,e.signs[1],nullptr,0,nullptr,K);
+    if (narrow) {
+        // Pack each reference as a single decode, independent of batched row indexing.
+        auto* base = e.A; auto* scales = e.d8; auto* sums = e.sa;
+        for (int r = 0; r < K; ++r) {
+            e.A = base + r*D_INNER;
+            e.d8 = scales + r*(D_INNER/32);
+            e.sa = sums + r*(D_INNER/32);
+            e.prep(3,out+r*D_INNER,D_INNER,D_INNER,0,0,e.signs[1],nullptr,0,nullptr,1);
+        }
+        e.A = base; e.d8 = scales; e.sa = sums;
+    } else {
+        e.prep(3,out,D_INNER,D_INNER,0,0,e.signs[1],nullptr,0,nullptr,K);
+    }
     CK(cudaDeviceSynchronize());
     cudaEvent_t a,b;
     CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));
-    for (int buffers = stock; buffers >= 1; --buffers) {
+    for (int arm = 0; arm < stock; ++arm) {
+#ifdef TR_ATTN_TAIL
+        if (arm) e.tail = compact;
+#else
+        const int buffers = arm ? 3-stock : stock;
         e.as_nb = buffers;
-        if (buffers != stock) {
+#endif
+        if (arm) {
+            reset_history();
             CK(cudaMemset(actual,0,packed));
             CK(cudaMemset(scale,0,n/32*sizeof(float)));
             CK(cudaMemset(sum,0,n/32*sizeof(int)));
@@ -121,7 +165,19 @@ int main(int argc, char** argv) {
         equal_bytes("split values and statistics",scratch,ref,size);
         equal_bytes("activation",actual,e.A,packed);
         equal_bytes("scales",scale,e.d8,n/32); equal_bytes("sums",sum,e.sa,n/32);
-        std::swap(e.A,actual); std::swap(e.d8,scale); std::swap(e.sa,sum);
+    }
+    // Verify both settings before timing. Reuse the same projection and
+    // histories, reversing the order for the second pair of measurements.
+    e.A = actual; e.d8 = scale; e.sa = sum;
+    for (int block = 0; block < (stock == 2 ? 4 : 1); ++block) {
+#ifdef TR_ATTN_TAIL
+        const bool baseline = block == 0 || block == 3;
+        e.tail = baseline ? AttentionTail{} : compact;
+        const int buffers = stock;
+#else
+        const int buffers = block == 1 || block == 2 ? 1 : stock;
+#endif
+        e.as_nb = buffers;
         for (int i=0;i<5;++i) run();
         for (int trial=0;trial<5;++trial) {
             CK(cudaEventRecord(a));
@@ -130,14 +186,13 @@ int main(int argc, char** argv) {
             float ms;
             CK(cudaEventElapsedTime(&ms,a,b));
 #ifdef TR_ATTN_TAIL
-            printf("{\"longest\":%d,\"baseline\":%s,\"extra_planes\":%d,", longest, base ? "true" : "false", e.tail.extra);
+            printf("{\"longest\":%d,\"baseline\":%s,\"extra_planes\":%d,", longest, baseline ? "true" : "false", e.tail.extra);
 #else
             printf("{");
 #endif
             printf("\"device\":\"%s\",\"rows\":%d,\"prompt_rows\":%d,\"ctx\":%d,\"kv8\":%d,"
-                   "\"split\":%d,\"buffers\":%d,\"trial\":%d,\"exact\":true,\"us\":%.3f}\n",
-                   prop.name,K,prompt,ctx,(int)e.kv8,e.asp,buffers,trial,ms*1000/reps);
+                   "\"narrow\":%d,\"split\":%d,\"buffers\":%d,\"block\":%d,\"trial\":%d,\"exact\":true,\"us\":%.3f}\n",
+                   prop.name,K,prompt,ctx,(int)e.kv8,(int)narrow,e.asp,buffers,block,trial,ms*1000/reps);
         }
-        std::swap(e.A,actual); std::swap(e.d8,scale); std::swap(e.sa,sum);
     }
 }
