@@ -30,9 +30,15 @@ class Fixture:
         if n == 1 and self.fault == "rank":
             return ids, scores[0]
         if self.fault == "negative":
-            ids[0] = -1
+            ids[:] = [-1] * n
         if self.fault == "boundary":
-            ids[0] = 8
+            ids[:] = [scores.shape[1]] * n
+        if self.fault == "double":
+            return ids, scores.astype(np.float64)
+        if self.fault == "extra_id":
+            ids.append(0)
+        if self.fault == "extra_row":
+            return ids, np.vstack((scores, scores[-1]))
         if n == 1 and self.fault == "nan":
             scores[0, 0] = np.nan
         if n == 1 and self.fault == "empty":
@@ -72,8 +78,17 @@ class MixedGridTest(unittest.TestCase):
                 order = order[-1:] + order[:-1]
         self.assertIsNone(next(calls, None))
 
+    def test_consistently_invalid_outputs(self):
+        # The reference and every batch agree. Reject on the first call.
+        for fault in ("negative", "boundary", "double", "extra_id", "extra_row"):
+            engine = Fixture(fault)
+            reason = "invalid logits" if fault in ("double", "extra_row") else "invalid greedy IDs"
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, reason):
+                check(engine)
+            self.assertEqual(len(engine.calls), 1)
+
     def test_faults(self):
-        for fault in ("nan", "rank", "negative", "boundary", "empty", "id", "short", "bits", "truncated", "dtype"):
+        for fault in ("nan", "rank", "empty", "id", "short", "bits", "truncated", "dtype"):
             with self.subTest(fault=fault), self.assertRaises(AssertionError):
                 check(Fixture(fault))
 
