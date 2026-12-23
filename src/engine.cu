@@ -4566,6 +4566,8 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
                 sib_pick = ps >= 0 ? ps : best_s[dr];
             }
         }
+        // Reserve the verifier token, as in a bounded chain request.
+        dr = DraftStats::bounded(dr, max_new - out_n);
         const bool timed = sprof;
         auto t0 = tnow();
         if (timed) e->sync();
@@ -4656,22 +4658,23 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
             if (is_eos(cur_tok)) break;
             continue;
         }
+        const int width = DraftStats::bounded(D, max_new - out_n);
         // drafts: rows at kv positions pos (embed cur_tok, h_last), pos+1, ...
         int drafted[KREC]; int dn = 0; const float* hp = h_last;
-        for (int d = 0; d < D; ++d) {
+        for (int d = 0; d < width; ++d) {
             const int t = d == 0 ? cur_tok : drafted[d - 1];
             drafted[d] = e->mtp_row(hp, t, pos + d, true);
             hp = e->mtp.h_next; dn++;
             // note: the h_next pointer is overwritten by the next row; it is consumed by the next row before being overwritten (hnorm reads it first)
         }
-        int batch[KREC]; batch[0] = cur_tok; for (int d = 0; d < D; ++d) batch[1 + d] = drafted[d];
-        const int K = 1 + D;
+        int batch[KREC]; batch[0] = cur_tok; for (int d = 0; d < width; ++d) batch[1 + d] = drafted[d];
+        const int K = 1 + width;
         e->step(batch, K, pos, 2); e->sync();
         // verify
         int a = 0; int next = 0;
         for (int k = 0; k < K; ++k) {
             next = Engine::argmax_tok(e->am_host[k]);
-            if (k < D) { if (next == drafted[k]) a++; else break; }
+            if (k < width) { if (next == drafted[k]) a++; else break; }
         }
         // emitted tokens: drafted[0..a-1] then `next` (the argmax after the last kept token)
         const int kept = 1 + a;
@@ -4684,7 +4687,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) a * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
         pos += kept;
         // output: accepted drafts then `next`
-        done = counts.emit(D, 0, drafted, a, out, out_n, max_new, is_eos);
+        done = counts.emit(width, 0, drafted, a, out, out_n, max_new, is_eos);
         if (!done) { cur_tok = next; if (out_n < max_new) out[out_n++] = cur_tok; done = is_eos(cur_tok); }
         }
     e->sync();

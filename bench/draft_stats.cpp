@@ -10,6 +10,8 @@ int main() {
     for (int limit = 1; limit <= 4; ++limit)
     for (int eos = 4; eos <= 7; ++eos) {
         DraftStats counts;
+        int width = DraftStats::bounded(chain, limit);
+        assert(width <= chain && width < limit && (width == chain || width == limit - 1));
         int output[] = {3, -1, -1, -1, -1}, size = 1;
         bool done = counts.emit(chain, leaves, tokens, matches, output, size, limit,
                                 [=](int token) { return token == eos; });
