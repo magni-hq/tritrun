@@ -14,19 +14,30 @@ COMMON = (*PROJECTIONS, "prep_norm", "prep_ssm", "prep_wo", "prep_swiglu", "attn
 
 def summarize(file):
     samples = defaultdict(dict)
-    for row in csv.DictReader(file):
+    reader = csv.DictReader(file)
+    if reader.fieldnames != ["rows", "trial", "mode", "operation", "ms"]:
+        raise ValueError("unexpected sample header")
+    for row in reader:
+        if None in row or None in row.values():
+            raise ValueError(row)
         k, trial, ms = int(row["rows"]), int(row["trial"]), float(row["ms"])
         op = row["operation"]
         if k not in WIDTHS or row["mode"] != ("stock" if op == "step" else "event"):
             raise ValueError(row)
         series = samples[k, op]
-        if not math.isfinite(ms) or ms < 0 or trial in series:
+        if not math.isfinite(ms) or ms < 0 or (op == "step" and ms == 0) or trial in series:
             raise ValueError(row)
         series[trial] = ms
 
     for k in WIDTHS:
         required = ("step", *COMMON, *(("conv+gdn",) if k <= 8 else ("gate", "conv", "gdn")))
         ops = {op for width, op in samples if width == k}
+        # With tensor cores disabled the eight-row gate is a separate launch.
+        allowed = set(required)
+        if k == 8:
+            allowed.add("gate")
+        if ops - allowed:
+            raise ValueError(f"unexpected operations for {k} rows: {sorted(ops - allowed)}")
         result = {"rows": k}
         for op in sorted(ops.union(required)):
             series = samples[k, op]

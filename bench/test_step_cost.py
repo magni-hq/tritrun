@@ -29,6 +29,15 @@ class StepCostTest(unittest.TestCase):
             self.assertEqual(r["projections"], 14)
             self.assertEqual(r["mvmA"], 1)
 
+    def test_unexpected_series(self):
+        data = samples()
+        for op in ("rows", "projections", "conv+gdn", "batch_attention", "unknown"):
+            extra = "".join(f"128,{i},event,{op},99\n" for i in range(9))
+            with self.subTest(op=op), self.assertRaises(ValueError):
+                list(summarize(io.StringIO(data + extra)))
+        separate = "".join(f"8,{i},event,gate,1\n" for i in range(9))
+        self.assertEqual(list(summarize(io.StringIO(data + separate)))[1]["gate"], 1)
+
     def test_reject(self):
         data = samples()
         invalid = [data + "1,0,stock,step,1\n", data + "8,9,event,attn,1\n",
@@ -39,7 +48,10 @@ class StepCostTest(unittest.TestCase):
             k = 8 if op == "conv+gdn" else 16
             invalid.append("".join(line for line in data.splitlines(True)
                                    if not (line.startswith(f"{k},") and f",{op}," in line)))
-        for bad in ("-1", "nan", "inf"):
+        invalid.extend([data.replace("operation,ms", "operation,ms,ms"),
+                        data.replace("1,0,stock,step,1\n", "1,0,stock,step,1,2\n"),
+                        data.replace("1,0,stock,step,1\n", "1,0,stock,step\n")])
+        for bad in ("0", "-1", "nan", "inf"):
             invalid.append(data.replace("1,0,stock,step,1\n", f"1,0,stock,step,{bad}\n"))
         for i, text in enumerate(invalid):
             with self.subTest(case=i), self.assertRaises(ValueError):
