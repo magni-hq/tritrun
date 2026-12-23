@@ -3887,7 +3887,11 @@ struct Engine {
         conv_gdn(y, K, raw_in, (raw_in || K > KREC) ? nullptr : y.rec_conv, false);
     }
 
+#ifdef TR_STEP_REGION
+#define P TR_STEP_REGION
+#else
 #define P(name, ...) { PROF_BEGIN(st); for (int _i = 0; _i < (g_prof ? g_rep : 1); ++_i) { __VA_ARGS__; } PROF_END(st, name); }
+#endif
     // Keep the single-token split width and merge order. Configure dynamic
     // shared memory only for the selected specialization.
     template<int NB, bool Q8>
