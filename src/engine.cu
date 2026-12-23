@@ -1285,15 +1285,15 @@ __device__ __forceinline__ int tree_row(int i, int K, int ns, bool& leaf) {
     if (i & 1) { leaf = true; return K - ns + (i >> 1); }
     return i >> 1;
 }
-template <int KT, int GRP, bool TR = false>
-__global__ void convqk_kernel(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv,
-                              const float* raw_in, float* rec_out, int K, float* zs, int ns) {
+template <int KT, int GRP, bool TR, bool PDL>
+__device__ __forceinline__ void convqk_step(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv,
+                              const float* raw_in, float* rec_out, int K, float* zs, int ns, bool fresh) {
     __shared__ float ps[4];
     const int b = blockIdx.x, tid = threadIdx.x, ch = b * 128 + tid;
-    pdl_launch();
-    float w0 = st_in[3 * ch], w1 = st_in[3 * ch + 1], w2 = st_in[3 * ch + 2];      // state of the previous step
+    if constexpr (PDL) pdl_launch();
+    float w0 = fresh ? 0.f : st_in[3 * ch], w1 = fresh ? 0.f : st_in[3 * ch + 1], w2 = fresh ? 0.f : st_in[3 * ch + 2];      // state of the previous step
     const float c0 = ck[4 * ch], c1 = ck[4 * ch + 1], c2 = ck[4 * ch + 2], c3 = ck[4 * ch + 3];
-    pdl_wait();
+    if constexpr (PDL) pdl_wait();
     float vin[KT];
     if (raw_in) {
 #pragma unroll
@@ -1332,12 +1332,17 @@ __global__ void convqk_kernel(const float* yA, int parts, int yrows, const float
     }
     st_out[3 * ch] = w0; st_out[3 * ch + 1] = w1; st_out[3 * ch + 2] = w2;
 }
+template <int KT, int GRP, bool TR = false>
+__global__ void convqk_kernel(const float* yA, int parts, int yrows, const float* ck, const float* st_in, float* st_out, float* qkv,
+                              const float* raw_in, float* rec_out, int K, float* zs, int ns) {
+    convqk_step<KT, GRP, TR, true>(yA, parts, yrows, ck, st_in, st_out, qkv, raw_in, rec_out, K, zs, ns, false);
+}
 
 // gated delta net: 48 v-heads, 128x128 state per head (stored [head][col][row]); tokens are applied sequentially.
 // KT >= K: the inputs of all tokens are loaded before the recurrence starts
-template <int KT, bool TR = false>
-__global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
-                           const float* S_in, float* S_out, float* out, int K, int ns) {
+template <int KT, bool TR, bool PDL>
+__device__ __forceinline__ void gdn_step(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
+                           const float* S_in, float* S_out, float* out, int K, int ns, bool fresh) {
     const int h = blockIdx.x, cgrp = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int col = cgrp * 8 + warp;
@@ -1345,10 +1350,10 @@ __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt
     const float* Sr = S_in + ((size_t) h * 128 + col) * 128;
     float* Sw = S_out + ((size_t) h * 128 + col) * 128;
     float s_[4];
-    pdl_launch();
-    for (int r = 0; r < 4; ++r) s_[r] = Sr[r * 32 + lane];         // state of the previous step: no kernel of this step writes it before
+    if constexpr (PDL) pdl_launch();
+    for (int r = 0; r < 4; ++r) s_[r] = fresh ? 0.f : Sr[r * 32 + lane];         // state of the previous step: no kernel of this step writes it before
     const float sa_h = ssm_a[h], dtb = dt_bias[h];
-    pdl_wait();
+    if constexpr (PDL) pdl_wait();
     float kr[KT][4], qr[KT][4], vv[KT], gb[KT], ga[KT];
 #pragma unroll
     for (int k = 0; k < KT; ++k) if (k < K) {
@@ -1379,6 +1384,39 @@ __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt
         if (lane == 0 && out) out[(size_t) row * D_INNER + h * 128 + col] = acc;
     }
     for (int r = 0; r < 4; ++r) Sw[r * 32 + lane] = s_[r];
+}
+template <int KT, bool TR = false>
+__global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
+                           const float* S_in, float* S_out, float* out, int K, int ns) {
+    gdn_step<KT, TR, true>(qkv, g_raw, dt_bias, ssm_a, S_in, S_out, out, K, ns, false);
+}
+
+// One contiguous run per slot, validated by the caller. Only its first block
+// group runs. Each thread owns the same state elements throughout the run.
+template<int GRP>
+__global__ void batch_conv_kernel(const float* y, int parts, int rows, const float* ck,
+                                  float* pool, float* qkv, float* zs, int K,
+                                  const int* slots, const int* positions) {
+    int i = blockIdx.y;
+    const int slot = slots[i];
+    if (i && slots[i-1] == slot) return;
+    float* state = pool + (size_t)slot * 3 * QKV;
+    for (; i < K && slots[i] == slot; ++i)
+        convqk_step<1, GRP, false, false>(y + (size_t)i * parts * rows, parts, rows, ck,
+            state, state, qkv + i * QKV, nullptr, nullptr, 1,
+            zs ? zs + i * (QKV + D_INNER) : nullptr, 0, positions[i] == 0);
+}
+
+__global__ void batch_gdn_kernel(const float* qkv, const float* gates, const float* dt,
+                                 const float* a, float* pool, float* out, int K,
+                                 const int* slots, const int* positions) {
+    int i = blockIdx.z;
+    const int slot = slots[i];
+    if (i && slots[i-1] == slot) return;
+    float* state = pool + (size_t)slot * 48 * 128 * 128;
+    for (; i < K && slots[i] == slot; ++i)
+        gdn_step<1, false, false>(qkv + i * QKV, gates + i * GATE96, dt, a,
+            state, state, out + i * D_INNER, 1, 0, positions[i] == 0);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3758,6 +3796,15 @@ struct Engine {
         GRP_SW(out_grp(m, K), AR_GO)
 #undef AR_GO
     }
+    // Plain batches use one in-place state per slot. Wide prep reads z directly from ybuf.
+    void batch_recurrent(Layer& y, int K, const int* slots, const int* positions) {
+#define BATCH_CQ(G) batch_conv_kernel<G><<<dim3(80, K), 128, 0, st>>>(ybuf, out_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[0], qkv, K <= 8 ? zsum : nullptr, K, slots, positions)
+        GRP_SW(out_grp(y.A, K), BATCH_CQ)
+#undef BATCH_CQ
+        batch_gdn_kernel<<<dim3(48, 16, K), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a,
+            y.gdn[0], gout, K, slots, positions);
+    }
+
     // narrow steps: conv + gated delta net of layer y, reading conv/gdn from copy `cur`, writing copy cur^1
     void conv_gdn(Layer& y, int K, const float* raw_in, float* rec_out, bool pdl) {
         const int ns = raw_in ? 0 : tns;                        // draft-tree leaves of this step (none in a replay)
