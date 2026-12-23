@@ -31,3 +31,28 @@ inline int stream_tile(const int* slots, int n, int decode_width = 8) {
     while (k < n && k < decode_width && (k + 1 == n || slots[k] != slots[k + 1])) ++k;
     return k;
 }
+
+// Absolute batch indices in ascending order. Each copy stays within the
+// current head tile, even if a run spans multiple projection or stream tiles.
+struct SelectedRows {
+    const int* rows;
+    int count;
+    int copied = 0;
+
+    bool valid(int total) const {
+        if (!rows || count < 1 || count > total || total > 128) return false;
+        for (int i = 0; i < count; ++i)
+            if (rows[i] < 0 || rows[i] >= total || (i && rows[i] <= rows[i-1])) return false;
+        return true;
+    }
+
+    template<class Copy>
+    void tile(int base, int size, Copy copy) {
+        while (copied < count && rows[copied] < base + size) {
+            const int first = copied++;
+            while (copied < count && rows[copied] < base + size &&
+                   rows[copied] == rows[copied-1] + 1) ++copied;
+            copy(rows[first] - base, first, copied - first);
+        }
+    }
+};
