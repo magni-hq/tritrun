@@ -1407,30 +1407,40 @@ __global__ void gdn_kernel(const float* qkv, const float* g_raw, const float* dt
 template<int GRP>
 __global__ void batch_conv_kernel(const float* y, int parts, int rows, const float* ck,
                                   float* pool, float* qkv, float* zs, int K,
-                                  const int* slots, const int* positions, float* prefix) {
+                                  const int* slots, const int* positions, float* prefix, int width) {
     int i = blockIdx.y;
     const int slot = slots[i];
     if (i && slots[i-1] == slot) return;
     float* state = pool + (size_t)slot * 3 * QKV;
+    const int first = i;
+    float* input = state;
     for (; i < K && slots[i] == slot; ++i) {
-        float* saved = prefix ? prefix + (i / 2) * 3 * QKV : state;
+        float* output = state;
+        if (prefix && i+1 < K && slots[i+1] == slot)
+            output = prefix + (i - first / width) * 3 * QKV;
         convqk_step<1, GRP, false, false>(y + (size_t)i * parts * rows, parts, rows, ck,
-            i & 1 ? saved : state, i & 1 ? state : saved, qkv + i * QKV, nullptr, nullptr, 1,
+            input, output, qkv + i * QKV, nullptr, nullptr, 1,
             zs ? zs + i * (QKV + D_INNER) : nullptr, 0, positions[i] == 0);
+        input = output;
     }
 }
 
 __global__ void batch_gdn_kernel(const float* qkv, const float* gates, const float* dt,
                                  const float* a, float* pool, float* out, int K,
-                                 const int* slots, const int* positions, float* prefix) {
+                                 const int* slots, const int* positions, float* prefix, int width) {
     int i = blockIdx.z;
     const int slot = slots[i];
     if (i && slots[i-1] == slot) return;
     float* state = pool + (size_t)slot * 48 * 128 * 128;
+    const int first = i;
+    float* input = state;
     for (; i < K && slots[i] == slot; ++i) {
-        float* saved = prefix ? prefix + (i / 2) * 48 * 128 * 128 : state;
+        float* output = state;
+        if (prefix && i+1 < K && slots[i+1] == slot)
+            output = prefix + (i - first / width) * 48 * 128 * 128;
         gdn_step<1, false, false>(qkv + i * QKV, gates + i * GATE96, dt, a,
-            i & 1 ? saved : state, i & 1 ? state : saved, out + i * D_INNER, 1, 0, positions[i] == 0);
+            input, output, out + i * D_INNER, 1, 0, positions[i] == 0);
+        input = output;
     }
 }
 
@@ -3903,11 +3913,11 @@ struct Engine {
     // Plain batches use one in-place state per slot. Wide prep reads z directly from ybuf.
     void batch_recurrent(Layer& y, int K, const int* slots, const int* positions) {
         float* prefix = verifying_pairs ? pair_backup[&y - batch_layers.data()] : nullptr;
-#define BATCH_CQ(G) batch_conv_kernel<G><<<dim3(80, K), 128, 0, st>>>(ybuf, out_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[0], qkv, K <= 8 ? zsum : nullptr, K, slots, positions, prefix)
+#define BATCH_CQ(G) batch_conv_kernel<G><<<dim3(80, K), 128, 0, st>>>(ybuf, out_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[0], qkv, K <= 8 ? zsum : nullptr, K, slots, positions, prefix, verify_width)
         GRP_SW(out_grp(y.A, K), BATCH_CQ)
 #undef BATCH_CQ
         batch_gdn_kernel<<<dim3(48, 16, K), 256, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a,
-            y.gdn[0], gout, K, slots, positions, prefix ? prefix + pair_width * 3 * QKV : nullptr);
+            y.gdn[0], gout, K, slots, positions, prefix ? prefix + prefix_capacity * 3 * QKV : nullptr, verify_width);
     }
 
     // narrow steps: conv + gated delta net of layer y, reading conv/gdn from copy `cur`, writing copy cur^1
@@ -4503,6 +4513,10 @@ int tr_batch_prefill_groups(void* p) {
     if (!p) return 0;
     const int rows = ((Engine*) p)->kmax;
     return rows >= 512 ? 4 : rows >= 256 ? 2 : 1;
+}
+int tr_batch_mtp_chain(void* p, int B, const int* tokens, const int* slots, const int* positions,
+                       int depth, int* rows, int* counts) {
+    return p ? ((Engine*) p)->pair_step(B, tokens, slots, positions, rows, counts, depth) : -1;
 }
 int tr_batch_init(void* p, int capacity) {
     return p ? ((Engine*) p)->batch_init(capacity) : -1;

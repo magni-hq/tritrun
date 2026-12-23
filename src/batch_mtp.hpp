@@ -1,5 +1,7 @@
-// Included inside Engine. One speculative token per active stream. Keep both
-// target rows on the narrow path and allocate rollback space once per tile.
+// Verify at most eight target rows per tile. With two four-row chains
+// each layer needs six intermediate states. Last rows write the live state.
+static constexpr int prefix_capacity = 6;
+int verify_width = 2;
 static constexpr int pair_width = 4;
 static constexpr size_t conv_words = 3 * QKV, state_words = 48 * 128 * 128;
 bool verifying_pairs = false;
@@ -14,7 +16,7 @@ int pair_init() {
     const size_t cap = lengths.size(), kv = cap * kv_bytes() / sizeof(float);
     size_t words = 2 * kv + cap * D_MODEL +
         pair_width * (5 * D_MODEL + 14336 + D_INNER + 3 * D_FF);
-    for (auto& l : batch_layers) if (l.recr) words += pair_width * (conv_words + state_words);
+    for (auto& l : batch_layers) if (l.recr) words += prefix_capacity * (conv_words + state_words);
     float* base;
     if (cudaMalloc(&base, words * sizeof(float)) != cudaSuccess) {
         cudaGetLastError();
@@ -28,7 +30,7 @@ int pair_init() {
     pair_lengths.resize(cap);
     for (auto& l : batch_layers) {
         pair_backup.push_back(l.recr ? base : nullptr);
-        if (l.recr) base += pair_width * (conv_words + state_words);
+        if (l.recr) base += prefix_capacity * (conv_words + state_words);
     }
     pair_work = base;
     return 0;
@@ -62,7 +64,7 @@ int pair_prefill(int K, const int* ids, int s, int pos, int* next) {
     return 0;
 }
 
-void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* draft) {
+void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* draft, bool again) {
     auto& m = mtp;
     float *cat = pair_work, *y0 = cat + 2 * B * D_MODEL, *yn = y0 + B * D_MODEL,
           *y1 = yn + B * D_MODEL, *yq = y1 + B * D_MODEL, *a = yq + B * 14336,
@@ -88,6 +90,10 @@ void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* 
         swiglu_kernel<<<(D_FF + 255) / 256, 256, 0, st>>>(gu + 2*i*D_FF, gu + (2*i+1)*D_FF, fs + i*D_FF, D_FF);
     q4mv(m.down, fs, y0, D_MODEL, B);
     norm(y1, y0, y0, m.head_norm, yn, D_MODEL, B, slot(128));
+    // The next proposal consumes the normalized hidden, just like mtp_row.
+    // Verification replaces it with a true target hidden even on rejection.
+    if (again) for (int i = 0; i < B; ++i)
+        pair_copy(pair_hidden + slots[i] * D_MODEL, yn + i * D_MODEL);
     prep(0, y0, D_MODEL, D_MODEL, 0, 0, signs[0], m.head_norm, 0, nullptr, B);
     lm_head(B, slot(128), y_logits);
     argmax_gpu(y_logits, B, out.yrows);
@@ -95,47 +101,4 @@ void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* 
     for (int i = 0; i < B; ++i) draft[i] = argmax_tok(am_host[i]);
 }
 
-int pair_step(int B, const int* ids, const int* slots, const int* pos, int* pairs, int* counts) {
-    if (!ids || !slots || !pos || !pairs || !counts || B < 1 || B > (int) lengths.size() || !pair_hidden) return -1;
-    bool seen[KMAX] = {};
-    for (int i = 0; i < B; ++i) {
-        int s = slots[i];
-        if (s < 0 || s >= (int) lengths.size() || seen[s] || pos[i] < 1 || pos[i] >= ctx - 1 ||
-            lengths[s] != pos[i] || pair_lengths[s] != pos[i] || ids[i] < 0 || ids[i] >= n_vocab) return -1;
-        seen[s] = true;
-    }
-    while (B) {
-        const int n = std::min(B, pair_width);
-        int draft[pair_width], t[2*pair_width], ss[2*pair_width], pp[2*pair_width], end = 0;
-        pair_propose(n, ids, slots, pos, draft);
-        for (int i = 0; i < n; ++i) {
-            t[2*i] = ids[i]; t[2*i+1] = draft[i];
-            ss[2*i] = ss[2*i+1] = slots[i];
-            pp[2*i] = pos[i]; pp[2*i+1] = pos[i]+1;
-            end = std::max(end, pos[i]+2);
-        }
-        verifying_pairs = true;
-        batch_forward(2*n, t, ss, pp, pairs, nullptr, end, false, false);
-        verifying_pairs = false;
-        for (int i = 0; i < n; ++i) {
-            const int s = slots[i], accepted = draft[i] == pairs[2*i];
-            counts[i] = 1 + accepted;
-            if (accepted) pair_fill(s, hlast + 2*i*D_MODEL, draft+i, 1, pos[i]+1);
-            else {
-                pairs[2*i+1] = -1;
-                // Attention reads only the committed prefix. Recurrent state
-                // needs the intermediate result from before the rejected row.
-                for (size_t j = 0; j < batch_layers.size(); ++j) if (float* p = pair_backup[j]) {
-                    auto& l = batch_layers[j];
-                    pair_copy(l.conv[0] + s*conv_words, p + i*conv_words, conv_words);
-                    pair_copy(l.gdn[0] + s*state_words, p + pair_width*conv_words + i*state_words, state_words);
-                }
-            }
-            pair_copy(pair_hidden + s*D_MODEL, hlast + (2*i+accepted)*D_MODEL);
-            lengths[s] = pair_lengths[s] = pos[i] + counts[i];
-        }
-        B -= n; ids += n; slots += n; pos += n; pairs += 2*n; counts += n;
-    }
-    sync();
-    return 0;
-}
+#include "chain_step.hpp"
