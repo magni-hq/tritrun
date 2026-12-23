@@ -19,6 +19,7 @@
 #include <chrono>
 #include <map>
 #include "gguf.hpp"
+#include "draft_stats.hpp"
 #ifndef _WIN32
 #include <cuda.h>
 #include <dlfcn.h>
@@ -4390,7 +4391,8 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     if (D > KREC - 1) D = KREC - 1;
     while (D > 0 && Engine::logit_rows(1 + D) != 1 + D) --D;   // the verification step needs every token's logits
     if (D > 0 && !e->mtp.ok) D = 0;
-    double rounds = 0, accepted = 0, drafts = 0, kept_total = 0;
+    double rounds = 0, kept_total = 0;
+    DraftStats counts;
     for (double& h : e->spec_hist) h = 0;
     // ---- prefill
     int pos = 0; int last_logit_k = 0; int last_K = 1;
@@ -4590,7 +4592,6 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
             if (trace) fprintf(stderr, "spec pos %d b %d dr %d t %.3f ms T %.3f ms capture %.3f ms", pos, b, dr, t * 1e3, T * 1e3, (e->cap_sec - cap_prev) * 1e3);
         }
         t_prev = t_end; cap_prev = e->cap_sec;
-        drafts += dr;
         int drafted[KREC]; for (int d = 0; d < dr; ++d) drafted[d] = e->h_tok[d];
         int a = 0, next = 0;
         for (int k = 0; k < K; ++k) {
@@ -4636,14 +4637,14 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         }
         if (a_chain < ns) { e->lf_c[a_chain] += 1; e->lf_s[a_chain] += leaf >= 0; }
         e->commit(K, kept, leaf, pos);
-        rounds++; accepted += a; kept_total += kept;
+        rounds++; kept_total += kept;
         e->spec_hist[a] += 1;
         for (int k = 1; k <= std::min(a_chain + 1, dr); ++k) { e->sp_s[k - 1] += k <= a_chain ? 1.0 : 0.0; e->sp_c[k - 1] += 1; }
         e->mtp_catchup(e->hlast, nullptr, a, pos + 1, e->tok_rows + 1120);
         CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) a * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
         if (timed) { e->sync(); t_prev = tnow(); e->spec_hist[10] += tsec(t0, t_prev); e->spec_hist[12] += 1; }
         pos += kept;
-        for (int i = 0; i < a && out_n < max_new; ++i) { out[out_n++] = drafted[i]; if (is_eos(drafted[i])) { done = true; break; } }
+        done = counts.emit(dr, ns, drafted, a, out, out_n, max_new, is_eos);
         if (!done) { cur_tok = next; if (out_n < max_new) out[out_n++] = cur_tok; done = is_eos(cur_tok); }
     }
     while (!done && out_n < max_new) {
@@ -4659,7 +4660,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         int drafted[KREC]; int dn = 0; const float* hp = h_last;
         for (int d = 0; d < D; ++d) {
             const int t = d == 0 ? cur_tok : drafted[d - 1];
-            drafted[d] = e->mtp_row(hp, t, pos + d, true); drafts++;
+            drafted[d] = e->mtp_row(hp, t, pos + d, true);
             hp = e->mtp.h_next; dn++;
             // note: the h_next pointer is overwritten by the next row; it is consumed by the next row before being overwritten (hnorm reads it first)
         }
@@ -4675,7 +4676,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         // emitted tokens: drafted[0..a-1] then `next` (the argmax after the last kept token)
         const int kept = 1 + a;
         e->commit(K, kept);
-        rounds++; accepted += a; kept_total += kept;
+        rounds++; kept_total += kept;
         e->spec_hist[a] += 1;
         // MTP catch-up for the accepted drafts using the trunk's hiddens (rows at kv pos pos+1..pos+a)
         // hidden of batch index k is hlast[k] (trunk hidden for pos+k); row for drafted[i] (position pos+1+i) uses hlast[i]
@@ -4683,12 +4684,12 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
         CK(cudaMemcpyAsync(h_last, e->hlast + (size_t) a * D_MODEL, D_MODEL * 4, cudaMemcpyDeviceToDevice, e->st));
         pos += kept;
         // output: accepted drafts then `next`
-        for (int i = 0; i < a && out_n < max_new; ++i) { out[out_n++] = drafted[i]; if (is_eos(drafted[i])) { done = true; break; } }
+        done = counts.emit(D, 0, drafted, a, out, out_n, max_new, is_eos);
         if (!done) { cur_tok = next; if (out_n < max_new) out[out_n++] = cur_tok; done = is_eos(cur_tok); }
         }
     e->sync();
     if (h_last != e->h_last) CK(cudaFree(h_last));
-    if (stats) { stats[0] = rounds; stats[1] = accepted; stats[2] = drafts; stats[3] = kept_total; stats[4] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count(); }
+    if (stats) { stats[0] = rounds; stats[1] = counts.accepted; stats[2] = counts.proposed; stats[3] = kept_total; stats[4] = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_dec0).count(); }
     return out_n;
 }
 }
