@@ -35,13 +35,18 @@ def check(engine):
                     raise AssertionError(f"logit mismatch at width {width}, slot {slot}, position {pos}")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
-    args = parser.parse_args()
-    if (os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE") == "1"
+    args = parser.parse_args(argv)
+    if (os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE", "0") != "0"
+            or os.getenv("TR_MMA", "-1") != "-1"
             or os.getenv("TR_MMA_TILES") != "2" or os.getenv("TR_MMA_RT", "1") != "1"):
         parser.error("use TR_BATCH_EXACT=1 TR_MMA_TILES=2 with default row tiling")
     engine = Engine(args.model, ctx=1536, mtp=False)
     engine.batch_init(128)
     check(engine)
+
+
+if __name__ == "__main__":
+    main()

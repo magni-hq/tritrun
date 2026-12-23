@@ -1,19 +1,31 @@
+import io
+import os
 import unittest
+from contextlib import redirect_stderr
+from unittest.mock import patch
 
 import numpy as np
 
-from bench.paired_grid import check
+from bench.paired_grid import check, main
 
 
 class Fixture:
     def __init__(self, fault, width=128):
         self.width = width
         self.calls = []
+        self.buffer = np.empty((128, 4), dtype=np.float32)
         self.fault = fault
 
     def batch_step_logits(self, tokens, slots, positions):
-        self.calls.append((len(tokens), positions[0]))
+        self.calls.append((list(tokens), list(slots), list(positions)))
         result = np.array([[t, s, p, 0] for t, s, p in zip(tokens, slots, positions)], dtype=np.float32)
+        if len(tokens) == 1:
+            if self.fault == 'nan':
+                result[0, 0] = np.nan
+            if self.fault == 'empty':
+                return result[:, :0]
+            if self.fault == 'rank':
+                return result[:, None, :]
         if len(tokens) == self.width and positions[0] == 2:
             if self.fault == 'alias':
                 result[-1] = result[0]
@@ -21,16 +33,49 @@ class Fixture:
                 result[-1, -1] = -0.0
             if self.fault == 'truncated':
                 return result[:-1]
-        return result
+        self.buffer[:len(tokens)] = result
+        return self.buffer[:len(tokens)]
 
 
 class GridTest(unittest.TestCase):
     def test_complete(self):
         engine = Fixture(None)
         check(engine)
-        positions = [(1, pos) for pos in range(3)] * 128
-        positions.extend((w, pos) for w in range(8, 129) for pos in range(3))
-        self.assertEqual(engine.calls, positions)
+        calls = iter(engine.calls)
+        for slot in range(128):
+            for pos in range(3):
+                self.assertEqual(next(calls, None), ([3000 + 3 * slot + pos], [slot], [pos]))
+        for width in range(8, 129):
+            order = list(range(width - 1, -1, -1))
+            for pos in range(3):
+                tokens = [3000 + 3 * slot + pos for slot in order]
+                self.assertEqual(next(calls, None), (tokens, order, [pos] * width))
+                order = order[-1:] + order[:-1]
+        self.assertIsNone(next(calls, None))
+
+    def test_bad_references(self):
+        for fault in ('nan', 'empty', 'rank'):
+            engine = Fixture(fault)
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, "invalid reference"):
+                check(engine)
+            self.assertEqual(len(engine.calls), 1)
+
+    def test_environment(self):
+        valid = dict(TR_BATCH_EXACT="1", TR_MMA_TILES="2")
+        with patch("bench.paired_grid.Engine") as engine, patch("bench.paired_grid.check") as run:
+            for name, value in (("TR_BATCH_EXACT", "0"), ("TR_BATCH_WIDE", "1"),
+                                ("TR_BATCH_WIDE", "01"), ("TR_MMA_TILES", "1"),
+                                ("TR_MMA_RT", "2"), ("TR_MMA", "0")):
+                with self.subTest(name=name, value=value), patch.dict(os.environ, {**valid, name: value}, clear=True):
+                    with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                        main(["model"])
+                    self.assertEqual(err.exception.code, 2)
+                    engine.assert_not_called()
+            with patch.dict(os.environ, valid, clear=True):
+                main(["model"])
+            engine.assert_called_once_with("model", ctx=1536, mtp=False)
+            engine.return_value.batch_init.assert_called_once_with(128)
+            run.assert_called_once_with(engine.return_value)
 
     def test_corrupt_last_tile(self):
         for fault in ('alias', 'sign', 'truncated'):
