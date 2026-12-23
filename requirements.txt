@@ -1,2 +1,2 @@
 numpy
-tokenizers
+tokenizers>=0.22.2,<1
