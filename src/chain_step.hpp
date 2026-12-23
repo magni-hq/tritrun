@@ -11,23 +11,26 @@ int pair_step(int B, const int* ids, const int* slots, const int* pos, int* rows
         seen[s] = true;
     }
     while (B) {
-        const int n = std::min(B, 8 / width);
-        int t[8], ss[8], pp[8], end = 0;
-        int cur[pair_width], at[pair_width], draft[pair_width];
-        for (int i = 0; i < n; ++i) {
-            t[i*width] = cur[i] = ids[i];
-            at[i] = pos[i];
-            end = std::max(end, pos[i]+width);
-            for (int j = 0; j < width; ++j) {
-                ss[i*width+j] = slots[i];
-                pp[i*width+j] = pos[i]+j;
+        const int n = std::min(B, chain_streams(width));
+        int t[KMAX], ss[KMAX], pp[KMAX], end = 0;
+        for (int offset = 0; offset < n; offset += 8 / width) {
+            const int group = std::min(n-offset, 8 / width);
+            int cur[pair_width], at[pair_width], draft[pair_width];
+            for (int i = 0; i < group; ++i) {
+                t[(offset+i)*width] = cur[i] = ids[offset+i];
+                at[i] = pos[offset+i];
+                end = std::max(end, pos[offset+i]+width);
+                for (int j = 0; j < width; ++j) {
+                    ss[(offset+i)*width+j] = slots[offset+i];
+                    pp[(offset+i)*width+j] = pos[offset+i]+j;
+                }
             }
-        }
-        for (int d = 1; d <= depth; ++d) {
-            pair_propose(n, cur, slots, at, draft, d < depth);
-            for (int i = 0; i < n; ++i) {
-                t[i*width+d] = cur[i] = draft[i];
-                ++at[i];
+            for (int d = 1; d <= depth; ++d) {
+                pair_propose(group, cur, slots+offset, at, draft, d < depth);
+                for (int i = 0; i < group; ++i) {
+                    t[(offset+i)*width+d] = cur[i] = draft[i];
+                    ++at[i];
+                }
             }
         }
         verify_width = width;

@@ -4,12 +4,17 @@
 #include <cassert>
 #include <cstdio>
 #include <vector>
+#include <cstring>
+#include <string>
 struct Engine {
-    static constexpr int KMAX=128, D_MODEL=1, pair_width=4, prefix_capacity=6;
+    static constexpr int KMAX=128, D_MODEL=1, pair_width=4, kmax=KMAX;
+    bool exact_grid=true;
+    int targets=0;
+#include "../src/chain_grid.hpp"
     static constexpr int conv_words=1, state_words=1, ctx=400, n_vocab=10000;
     int verify_width=0, calls=0;
     bool verifying_pairs=false;
-    float hidden[128], *pair_hidden=hidden, hlast[8], saved[12];
+    float hidden[128], *pair_hidden=hidden, hlast[KMAX], saved[192];
     struct Layer { float conv[1][128], gdn[1][128]; };
     std::vector<Layer> batch_layers{Layer{}};
     std::vector<float*> pair_backup{saved};
@@ -18,6 +23,7 @@ struct Engine {
     void sync() {}
     void pair_copy(float* dst,const float* src,size_t n=1) { std::copy_n(src,n,dst); }
     void pair_propose(int n,const int* ids,const int* slots,const int* pos,int* out,bool again) {
+        assert(n<=pair_width);
         ++calls;
         for(int i=0;i<n;++i) {
             int s=slots[i], d=pos[i]-lengths[s];
@@ -29,7 +35,8 @@ struct Engine {
     }
     void batch_forward(int k,const int* ids,const int* slots,const int* pos,int* out,
                        float*,int end,bool,bool) {
-        assert(verifying_pairs && k<=8 && k%verify_width==0);
+        ++targets;
+        assert(verifying_pairs && k<=verify_rows && k%verify_width==0);
         assert(end==1+*std::max_element(pos,pos+k));
         int prefix=0;
         for(int i=0;i<k;++i) {
@@ -41,9 +48,9 @@ struct Engine {
                 batch_layers[0].conv[0][s]=pos[i];
                 batch_layers[0].gdn[0][s]=-pos[i];
             } else {
-                assert(prefix<6);
+                assert(prefix<prefix_capacity);
                 saved[prefix]=pos[i];
-                saved[6+prefix++]=-pos[i];
+                saved[prefix_capacity+prefix++]=-pos[i];
             }
         }
     }
@@ -56,36 +63,54 @@ struct Engine {
 };
 
 int main() {
+    Engine check;
+    assert(check.configure_chain_grid(nullptr,128) && check.prefix_capacity==6);
+    for(auto bad:{"","0","16x","-32","24","256"})
+        assert(!check.configure_chain_grid(bad,128));
+    check.exact_grid=false;
+    assert(!check.configure_chain_grid("16",128));
+    check.exact_grid=true;
     int tested=0;
-    for(int depth=1;depth<=3;++depth)
-    for(int n=1;n<=128;++n)
-    for(int mask=0;mask<16;++mask) {
-        Engine e;
-        int slots[128],ids[128],p[128],rows[512],counts[128];
-        for(int i=0;i<n;++i) {
-            int s=slots[i]=(i*53)%128;
-            ids[i]=100+s;
-            p[i]=50+s;
-            e.hidden[s]=s;
-            e.filled[s]=0;
-            e.match[s]=(mask >> ((i%(8/(depth+1)))*(depth==1?1:2)))%(depth+1);
+    for(int tile=8;tile<=128;tile*=2) {
+        for(int capacity=1;capacity<=128;++capacity) {
+            assert(check.configure_chain_grid(std::to_string(tile).c_str(),capacity));
+            for(int w=2;w<=4;++w)
+                assert((w-1)*std::min(capacity,check.chain_streams(w))<=check.prefix_capacity);
         }
-        e.lengths.resize(128);
-        for(int i=0;i<n;++i) e.lengths[slots[i]]=p[i];
-        e.pair_lengths=e.lengths;
-        ++p[n-1];
-        assert(e.pair_step(n,ids,slots,p,rows,counts,depth)==-1 && !e.calls);
-        --p[n-1];
-        assert(!e.pair_step(n,ids,slots,p,rows,counts,depth));
-        for(int i=0;i<n;++i) {
-            int s=slots[i], a=e.match[s], last=p[i]+a;
-            assert(counts[i]==a+1 && e.filled[s]==a);
-            assert(e.lengths[s]==last+1 && e.pair_lengths[s]==last+1);
-            assert(e.hidden[s]==last+1000);
-            assert(e.batch_layers[0].conv[0][s]==last && e.batch_layers[0].gdn[0][s]==-last);
-            for(int j=0;j<=depth;++j)
-                assert(rows[i*(depth+1)+j]==(j>a?-1:ids[i]+j+1+(j==a?500:0)));
-            ++tested;
+        for(int depth=1;depth<=3;++depth)
+        for(int n=1;n<=128;++n)
+        for(int mask=0;mask<16;++mask) {
+            Engine e;
+            assert(e.configure_chain_grid(std::to_string(tile).c_str(),128));
+            int slots[128],ids[128],p[128],rows[512],counts[128];
+            for(int i=0;i<n;++i) {
+                int s=slots[i]=(i*53)%128;
+                ids[i]=100+s;
+                p[i]=50+s;
+                e.hidden[s]=s;
+                e.filled[s]=0;
+                e.match[s]=(mask >> ((i%(8/(depth+1)))*(depth==1?1:2)))%(depth+1);
+            }
+            e.lengths.resize(128);
+            for(int i=0;i<n;++i) e.lengths[slots[i]]=p[i];
+            e.pair_lengths=e.lengths;
+            ++p[n-1];
+            assert(e.pair_step(n,ids,slots,p,rows,counts,depth)==-1 && !e.calls);
+            --p[n-1];
+            assert(!e.pair_step(n,ids,slots,p,rows,counts,depth));
+            const int group=8/(depth+1), streams=group*(tile/8);
+            assert(e.calls==depth*((n+group-1)/group));
+            assert(e.targets==(n+streams-1)/streams);
+            for(int i=0;i<n;++i) {
+                int s=slots[i], a=e.match[s], last=p[i]+a;
+                assert(counts[i]==a+1 && e.filled[s]==a);
+                assert(e.lengths[s]==last+1 && e.pair_lengths[s]==last+1);
+                assert(e.hidden[s]==last+1000);
+                assert(e.batch_layers[0].conv[0][s]==last && e.batch_layers[0].gdn[0][s]==-last);
+                for(int j=0;j<=depth;++j)
+                    assert(rows[i*(depth+1)+j]==(j>a?-1:ids[i]+j+1+(j==a?500:0)));
+                ++tested;
+            }
         }
     }
     printf("%d verified slot transitions\n",tested);

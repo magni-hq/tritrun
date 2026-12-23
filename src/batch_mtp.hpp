@@ -1,6 +1,4 @@
-// Verify at most eight target rows per tile. With two four-row chains
-// each layer needs six intermediate states. Last rows write the live state.
-static constexpr int prefix_capacity = 6;
+#include "chain_grid.hpp"
 int verify_width = 2;
 static constexpr int pair_width = 4;
 static constexpr size_t conv_words = 3 * QKV, state_words = 48 * 128 * 128;
@@ -13,6 +11,7 @@ half *pair_k = nullptr, *pair_v = nullptr;
 int pair_init() {
     if (!mtp.ok || lengths.empty()) return -1;
     if (pair_hidden) return 0;
+    if (!configure_chain_grid(getenv("TR_CHAIN_VERIFY_ROWS"), lengths.size())) return -1;
     const size_t cap = lengths.size(), kv = cap * kv_bytes() / sizeof(float);
     size_t words = 2 * kv + cap * D_MODEL +
         pair_width * (5 * D_MODEL + 14336 + D_INNER + 3 * D_FF);
