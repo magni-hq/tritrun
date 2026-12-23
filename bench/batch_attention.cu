@@ -1,6 +1,7 @@
 // nvcc -O3 --use_fast_math -std=c++17 -arch=sm_90 bench/batch_attention.cu -o check
-// ./check [rows=8] [context=1024] [prompt_rows=1] [iterations=30] [distinct [live_tokens=context]]
+// ./check [rows=8] [context=1024] [prompt_rows=1] [iterations=30] [distinct|staggered [live_tokens=context]]
 // distinct checks exact-grid packing with varying histories and unique positions.
+// staggered uses the same checks with prompt_rows=1 and positions eight tokens apart.
 // Synthetic projections, no weights required. TR_KV8=0/1 selects the cache.
 #include "../src/engine.cu"
 #include <random>
@@ -55,11 +56,19 @@ template<class T> void equal_bytes(const char* name, T* x, T* y, size_t n) {
 int main(int argc, char** argv) {
     int K = argc > 1 ? atoi(argv[1]) : 8, ctx = argc > 2 ? atoi(argv[2]) : 1024;
     int prompt = argc > 3 ? atoi(argv[3]) : 1, reps = argc > 4 ? atoi(argv[4]) : 30;
-    if (argc > 7 || (argc >= 6 && strcmp(argv[5], "distinct"))) return 2;
+    const bool staggered = argc >= 6 && !strcmp(argv[5], "staggered");
+    if (argc > 7 || (argc >= 6 && !staggered && strcmp(argv[5], "distinct"))) return 2;
     const bool distinct = argc >= 6;
     const int live = argc == 7 ? atoi(argv[6]) : ctx;
     if (live < K || live > ctx) return 2;
     if (K < 1 || K > KMAX || ctx < 256 || ctx % 32 || prompt < 1 || prompt > K || reps < 1) return 2;
+    std::vector<int> slots(K), pos(K);
+    const int users = K - prompt + 1;
+    if (staggered) {
+        if (prompt != 1 || !attention_staggered(K, live, slots.data(), pos.data())) return 2;
+    } else {
+        attention_inputs(K, live, prompt, distinct, slots.data(), pos.data());
+    }
     Engine e;
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, 0));
@@ -72,9 +81,6 @@ int main(int argc, char** argv) {
     y.A.cols = 128; y.A.yrows = 14336; // one input partition in both paths
     y.qnorm = y.knorm = upload(std::vector<float>(256, 1));
     e.signs[1] = upload(std::vector<float>(D_INNER, 1));
-    std::vector<int> slots(K), pos(K);
-    const int users = K - prompt + 1;
-    attention_inputs(K, live, prompt, distinct, slots.data(), pos.data());
     int *ds = upload(slots), *dp = upload(pos);
     std::mt19937 rng(42);
     std::vector<float> input(K*y.A.yrows);
@@ -148,6 +154,7 @@ int main(int argc, char** argv) {
         ref = compact;
     }
     std::string fields = distinct ? "\"distinct\":true,\"exact_grid\":true," : "";
+    if (staggered) fields += "\"staggered\":true,";
     if (argc == 7) fields += "\"live_tokens\":" + std::to_string(live) + ",";
     cudaEvent_t a,b;
     CK(cudaEventCreate(&a)); CK(cudaEventCreate(&b));

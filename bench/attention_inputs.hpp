@@ -20,6 +20,17 @@ inline void attention_inputs(int rows, int ctx, int prompt, bool distinct,
     }
 }
 
+// One new request admitted every eight steps, oldest first. Reproduce
+// position spacing only. Slot IDs are dense and histories are synthetic.
+inline bool attention_staggered(int rows, int live, int* slots, int* positions) {
+    if (rows < 1 || rows > 128 || live <= 8 * (rows - 1)) return false;
+    for (int r = 0; r < rows; ++r) {
+        slots[r] = r;
+        positions[r] = live - 1 - 8 * r;
+    }
+    return true;
+}
+
 // Single decodes stride by the allocated split count. Batch scratch uses
 // only the live splits, with all values followed by all (max, sum) pairs.
 // The callback copies a rectangle with pitches and width in floats.

@@ -42,5 +42,26 @@ int main() {
             }
         }
     }
+    int staggered = 0;
+    for (int n = 1; n <= 128; ++n) {
+        const int first = 8 * (n - 1) + 1;
+        for (int live : {first - 1, first, 1025, 1279, 33280}) {
+            int slots[129], pos[129];
+            std::fill_n(slots, 129, -1);
+            std::fill_n(pos, 129, -1);
+            const bool ok = attention_staggered(n, live, slots, pos);
+            if (ok != (live >= first)) return 10;
+            for (int i = 0; i <= 128; ++i) {
+                if (ok && i < n) {
+                    if (slots[i] != i || pos[i] != live - 1 - i * 8) return 11;
+                } else if (slots[i] != -1 || pos[i] != -1) return 12;
+            }
+            ++staggered;
+        }
+    }
+    int slots[129], pos[129];
+    for (int n : {-1, 0, 129})
+        if (attention_staggered(n, 1536, slots, pos)) return 13;
+    std::printf("%d staggered cases checked\n", staggered);
     std::printf("%d shapes checked in both modes\n", cases);
 }
