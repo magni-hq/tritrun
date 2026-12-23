@@ -13,9 +13,10 @@ int pair_step(int B, const int* ids, const int* slots, const int* pos, int* rows
     while (B) {
         const int n = std::min(B, chain_streams(width));
         int t[KMAX], ss[KMAX], pp[KMAX], end = 0;
-        for (int offset = 0; offset < n; offset += 8 / width) {
-            const int group = std::min(n-offset, 8 / width);
-            int cur[pair_width], at[pair_width], draft[pair_width];
+        const int tile = proposal_streams(width);
+        for (int offset = 0; offset < n; offset += tile) {
+            const int group = std::min(n-offset, tile);
+            int cur[KLOG], at[KLOG], draft[KLOG];
             for (int i = 0; i < group; ++i) {
                 t[(offset+i)*width] = cur[i] = ids[offset+i];
                 at[i] = pos[offset+i];

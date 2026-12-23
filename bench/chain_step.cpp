@@ -7,7 +7,7 @@
 #include <cstring>
 #include <string>
 struct Engine {
-    static constexpr int KMAX=128, D_MODEL=1, pair_width=4, kmax=KMAX;
+    static constexpr int KMAX=128, D_MODEL=1, KLOG=8, kmax=KMAX;
     bool exact_grid=true;
     int targets=0;
 #include "../src/chain_grid.hpp"
@@ -23,7 +23,7 @@ struct Engine {
     void sync() {}
     void pair_copy(float* dst,const float* src,size_t n=1) { std::copy_n(src,n,dst); }
     void pair_propose(int n,const int* ids,const int* slots,const int* pos,int* out,bool again) {
-        assert(n<=pair_width);
+        assert(n<=proposal_capacity);
         ++calls;
         for(int i=0;i<n;++i) {
             int s=slots[i], d=pos[i]-lengths[s];
@@ -67,7 +67,13 @@ int main() {
     assert(check.configure_chain_grid(nullptr,128) && check.prefix_capacity==6);
     for(auto bad:{"","0","16x","-32","24","256"})
         assert(!check.configure_chain_grid(bad,128));
+    for(auto bad:{"","0","4","08","8x","16"})
+        assert(!check.configure_chain_grid("32",128,bad));
+    assert(!check.configure_chain_grid("8",128,"8"));
+    assert(check.configure_chain_grid("32",128,"8") && check.proposal_capacity==8);
+    assert(check.configure_chain_grid("32",128) && check.proposal_capacity==4);
     check.exact_grid=false;
+    assert(!check.configure_chain_grid("32",128,"8"));
     assert(!check.configure_chain_grid("16",128));
     check.exact_grid=true;
     int tested=0;
@@ -77,11 +83,12 @@ int main() {
             for(int w=2;w<=4;++w)
                 assert((w-1)*std::min(capacity,check.chain_streams(w))<=check.prefix_capacity);
         }
+        for(int wide=0;wide<=(tile>8);++wide)
         for(int depth=1;depth<=3;++depth)
         for(int n=1;n<=128;++n)
         for(int mask=0;mask<16;++mask) {
             Engine e;
-            assert(e.configure_chain_grid(std::to_string(tile).c_str(),128));
+            assert(e.configure_chain_grid(std::to_string(tile).c_str(),128,wide?"8":nullptr));
             int slots[128],ids[128],p[128],rows[512],counts[128];
             for(int i=0;i<n;++i) {
                 int s=slots[i]=(i*53)%128;
@@ -99,7 +106,8 @@ int main() {
             --p[n-1];
             assert(!e.pair_step(n,ids,slots,p,rows,counts,depth));
             const int group=8/(depth+1), streams=group*(tile/8);
-            assert(e.calls==depth*((n+group-1)/group));
+            const int proposals=wide?std::min(8,streams):group;
+            assert(e.calls==depth*((n+proposals-1)/proposals));
             assert(e.targets==(n+streams-1)/streams);
             for(int i=0;i<n;++i) {
                 int s=slots[i], a=e.match[s], last=p[i]+a;
