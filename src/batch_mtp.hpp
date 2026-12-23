@@ -102,6 +102,9 @@ void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* 
 }
 
 int pair_validate(int B, const int* ids, const int* slots, const int* pos, bool draft) const {
+    // Plain rows must fit one batch_step before any other slot advances.
+    // Probes split their own work into tiles.
+    if (!draft && B > kmax) return -1;
     if (!ids || !slots || !pos || B < 1 || B > (int) lengths.size() || !pair_hidden) return -1;
     bool seen[KMAX] = {};
     for (int i = 0; i < B; ++i) {

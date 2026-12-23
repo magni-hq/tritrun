@@ -128,3 +128,46 @@ class CostTests(unittest.TestCase):
         self.assertEqual(mtp.off, {0})
         self.assertEqual((mtp.drafted, mtp.accepted), (12, 4))
         self.assertEqual(lib.tr_batch_mtp_probe.call_count, 2)
+
+    def test_native_plain_width_before_mixed_commit(self):
+        """A probe can tile, but retired rows go through one ordinary step."""
+        from pathlib import Path
+        import shutil
+        import subprocess
+        import tempfile
+
+        compiler = shutil.which("c++")
+        if not compiler:
+            self.skipTest("requires a C++ compiler")
+        header = (Path(__file__).resolve().parents[1] / "src/batch_mtp.hpp").read_text()
+        start = header.index("int pair_validate(")
+        validate = header[start:header.index("\n}", start) + 2]
+        source = """
+#include <cassert>
+#include <vector>
+struct State {
+    static constexpr int KMAX = 128;
+    int ctx = 2048, n_vocab = 16, kmax;
+    bool pair_hidden = true;
+    std::vector<int> lengths, pair_lengths;
+""" + validate + """
+};
+int main() {
+    State state;
+    int ids[128] = {}, slots[128], pos[128];
+    state.lengths.assign(128, 1024);
+    state.pair_lengths = state.lengths;
+    for (int i = 0; i < 128; ++i) { slots[i] = i; pos[i] = 1024; }
+    for (int width : {16, 32, 64}) {
+        state.kmax = width;
+        assert(state.pair_validate(width, ids, slots, pos, false) == 0);
+        assert(state.pair_validate(width + 1, ids, slots, pos, false) != 0);
+        assert(state.pair_validate(width + 1, ids, slots, pos, true) == 0);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = str(Path(tmp) / "validate")
+            subprocess.run([compiler, "-std=c++17", "-x", "c++", "-", "-o", binary],
+                           input=source, text=True, check=True)
+            subprocess.run([binary], cwd=tmp, check=True)
