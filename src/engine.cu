@@ -3817,7 +3817,7 @@ struct Engine {
     }
     bool packed_grid(int K) const {
         return grid_decode() && ((cc == 103 && mma_wg >= 20) || small_test()) && g_mma_rt == 1 && !tile_override()
-            && (K == 8 || K == 16 || K == 32 || K == 64 || K == 128);
+            && (K == 8 || (K >= 16 && K <= 128 && K % 16 == 0));
     }
     // --- launches ---
     void prep(int mode, const float* src, int n, int ncols, int parts, int yrows, const float* sgn, const float* w, int upoff, const float* yp, int K, ssq_t* ss = nullptr, int grp = 1) {
