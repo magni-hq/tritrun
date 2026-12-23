@@ -3,6 +3,31 @@
 #include <numeric>
 
 int main() {
+    // A same-length replacement must invalidate only the slots it wrote.
+    for (int count : {2, 4, 5}) {
+        int selected[] = {127, 3, 91, 0, 91};
+        std::vector<int> draft;
+        invalidate_draft_rows(draft, selected, count);
+        assert(draft.empty());
+        draft.assign(128, 128);
+        invalidate_draft_rows(draft, selected, count);
+        for (int i = 0; i < 128; ++i) {
+            bool touched = std::find(selected, selected + count, i) != selected + count;
+            assert(draft[i] == (touched ? 0 : 128));
+        }
+    }
+    // Quad and paired prefill may be wider than any legal mixed step.
+    for (int kmax : {16, 32, 127, 128, 256, 512}) {
+        assert(mixed_rows(kmax) == std::min(128, kmax));
+        // Even one slot can fill a mixed step with a contiguous run.
+        std::vector<int> ids(kmax), pos(kmax);
+        std::iota(pos.begin(), pos.end(), 0);
+        for (int k = 1; k <= kmax; ++k) {
+            std::vector<int> one(1);
+            int end = plan_rows(k, ids.data(), ids.data(), pos.data(), 1, kmax, one);
+            assert(end == (k <= mixed_rows(kmax) ? k : -1));
+        }
+    }
     std::vector<int> lengths(128);
     int tokens[128] = {}, slots[128], positions[128] = {};
     std::iota(slots, slots+128, 0);

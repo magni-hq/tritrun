@@ -7,10 +7,10 @@ float* batch_scratch = nullptr;
 int batch_max_len = 0;
 
 int batch_init(int capacity) {
-    if (capacity < 1 || capacity > KMAX || !lengths.empty()) return -1;
+    if (capacity < 1 || capacity > 128 || !lengths.empty()) return -1;
     const size_t conv = 3 * QKV, state = 48 * 128 * 128, kv = kv_bytes() / sizeof(float);
     const size_t words = capacity * (48 * (conv + state) + 32 * kv)
-                       + batch_attention_floats(kmax, ctx) + 2 * KMAX;
+                       + batch_attention_floats(mixed_rows(kmax), ctx) + 2 * KMAX;
     float* base;
     if (cudaMalloc(&base, words * sizeof(float)) != cudaSuccess) {
         cudaGetLastError();
@@ -58,7 +58,7 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
         batch_forward(K, tokens, slots, positions, next, logits, end, last_only, last_only);
     }
     lengths.swap(updated);
-    if (!pair_lengths.empty()) for (int i = 0; i < K; ++i) pair_lengths[slots[i]] = 0;
+    invalidate_draft_rows(pair_lengths, slots, K);
     return 0;
 }
 
