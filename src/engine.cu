@@ -3984,7 +3984,9 @@ struct Engine {
 #define PACKED_GO(GT_, T_, FIX_, WG_, S_) klaunch(true, mvm_mma_kernel<1, GT_, T_, FIX_, false, true, S_>, \
                     dim3(nb, parts + ga.gy, K / (8 * T_)), dim3(256), T_ * WG_ * MMA_GB * 16, \
                     st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, WG_, gr)
-                const bool specialize = cc == 103 && (K == 8 || K == 32 || K == 64 || K == 128);
+                // A shape uses the entire partition in a single shared window.
+                const bool specialize = (cc == 103 || small_test()) &&
+                    (G + parts - 1) / parts <= mma_wg / (K == 8 ? 1 : 2) && (K == 8 || K == 32 || K == 64 || K == 128);
                 if (specialize && G == 40 && parts == 8 && ss && !ga.gy && yrows == 14336) {
                     if (K == 8) PACKED_GO(false, 1, false, 5, 1);
                     else PACKED_GO(false, 2, false, 5, 1);
