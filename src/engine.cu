@@ -3077,8 +3077,9 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
             float fp[Tiles][RT][2][4];
             uint4 bv[Tiles]; float4 dv[Tiles]; int4 mv[Tiles];
 #if defined(TR_PACK_TEST) && __CUDA_ARCH__ == 1200
-            // Unroll in pairs to limit live fragments in the fixed two-tile path.
-            constexpr int step = Shape == 5 && Tiles == 2 ? 2 : 4;
+            // Unroll in pairs to limit live fragments in two-tile paths with stack spills.
+            constexpr bool paired = Shape == 1 || Shape == 2 || Shape == 4 || Shape == 5;
+            constexpr int step = paired && Tiles == 2 ? 2 : 4;
 #pragma unroll 1
             for (int start_q = 0; start_q < 4; start_q += step)
 #pragma unroll
