@@ -1,0 +1,34 @@
+#include "../src/batch_plan.hpp"
+#include <cassert>
+#include <numeric>
+
+int main() {
+    std::vector<int> lengths(128);
+    int tokens[128] = {}, slots[128], positions[128] = {};
+    std::iota(slots, slots+128, 0);
+    auto step = [&](int n) {
+        auto copy = lengths;
+        int end = plan_rows(n, tokens, slots, positions, 20, 32, copy);
+        if (end > 0) lengths.swap(copy);
+        return end;
+    };
+    assert(step(128) == 1);
+    assert(step(0) == -1 && step(129) == -1);
+    slots[0] = 127; slots[1] = slots[2] = 3;
+    positions[0] = positions[1] = 1; positions[2] = 2;
+    assert(step(3) == 3);
+    assert(lengths[127] == 2 && lengths[3] == 3 && lengths[0] == 1);
+    positions[0] = 2; positions[1] = 3; positions[2] = 5;
+    assert(step(3) == -1 && lengths[127] == 2);
+    slots[2] = 127; positions[2] = 3;
+    assert(step(3) == -1);
+    positions[0] = 0;
+    assert(step(1) == 1 && lengths[127] == 1);
+    slots[1] = 127; positions[1] = 0;
+    assert(step(2) == -1);
+    tokens[0] = 20; assert(step(1) == -1);
+    tokens[0] = -1; assert(step(1) == -1);
+    tokens[0] = 0; slots[0] = 128; assert(step(1) == -1);
+    slots[0] = -1; assert(step(1) == -1);
+    slots[0] = 0; positions[0] = 32; assert(step(1) == -1);
+}

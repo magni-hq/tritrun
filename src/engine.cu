@@ -19,6 +19,7 @@
 #include <chrono>
 #include <map>
 #include <type_traits>
+#include "batch_plan.hpp"
 #include "gguf.hpp"
 #ifndef _WIN32
 #include <cuda.h>
@@ -4049,6 +4050,7 @@ struct Engine {
         else if (aw2_ver == 2) attn_wide2(q_, g_, kc, vc, pos, o_, K);
         else attn_wide_kernel<<<dim3(24, (K + AW_T - 1) / AW_T), 128, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K);
     }
+#include "batch.hpp"
     void layer(int il, int K, int pos) {
         Layer& y = L[il];
         ssq_t* sA = slot(2 * il); ssq_t* sP = slot(2 * il + 1);
@@ -4062,14 +4064,21 @@ struct Engine {
         if (y.recr) {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
                 P("gate", (gate_mma_kernel<GATE_NWG, GATE_MT><<<dim3((K + 7) / 8, 6 / GATE_MT), GATE_NWG * 32, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
-                P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
-                P("gdn", (gdn_wide_kernel<GDN_TT, GDN_NTH><<<dim3(48, 128 / (GDN_NTH / GDN_L * GDN_CPT)), GDN_NTH, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
+                if (batch_max_len) P("batch_recurrent", batch_recurrent(batch_layers[il], K, batch_slots, batch_pos))
+                else {
+                    P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
+                    P("gdn", (gdn_wide_kernel<GDN_TT, GDN_NTH><<<dim3(48, 128 / (GDN_NTH / GDN_L * GDN_CPT)), GDN_NTH, 0, st>>>(qkv, y.g_raw, y.dt_bias, y.ssm_a, y.gdn[cur], y.gdn[cur ^ 1], gout, K)));
+                }
             } else {
                 if (!gfuse) P("gate", klaunch(true, gate_kernel, dim3(96, (K + 7) / 8), dim3(256), 0, st, (const float*) rx, (const ssq_t*) sA, (const float*) y.attn_norm, (const half*) y.wb, (const half*) y.wa, y.g_raw, K));
-                P("conv+gdn", conv_gdn(y, K, nullptr, K > KREC ? nullptr : y.rec_conv, true));
+                if (batch_max_len) P("batch_recurrent", batch_recurrent(batch_layers[il], K, batch_slots, batch_pos))
+                else P("conv+gdn", conv_gdn(y, K, nullptr, K > KREC ? nullptr : y.rec_conv, true));
             }
             if (K <= 8) P("prep_ssm", prep(2, gout, D_INNER, D_INNER, 1, QKV + D_INNER, signs[1], y.ssm_norm, 0, zsum, K))   // z summed by conv
             else P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
+        } else if (batch_max_len) {
+            auto& b = batch_layers[il];
+            P("batch_attention", batch_attention(il, K, batch_slots, batch_pos, b.kc, b.vc, batch_scratch, batch_max_len));
         } else {
 #define AP_GO(G_) klaunch(K <= 8, attn_prep_kernel<G_>, dim3(32, K), dim3(256), 0, st, (const float*) ybuf, out_parts(y.A, K), y.A.yrows, (const float*) y.qnorm, (const float*) y.knorm, Q, gate, y.kc, y.vc, ctx, pos, rope_base, 0, (const int*) d_pos, tns ? K - tns : 1 << 30, (int) kv8)
             P("attn_prep", GRP_SW(out_grp(y.A, K), AP_GO));
@@ -4402,6 +4411,18 @@ void* tr_load(const char* path, int ctx, int with_mtp) {
     auto* e = new Engine(); e->load(path, ctx, with_mtp != 0);
     e->prewarm(e->mtp.ok, e->mtp.ok ? std::min(3, e->spec_leaves()) : 0);
     return e;
+}
+int tr_batch_init(void* p, int capacity) {
+    return p ? ((Engine*) p)->batch_init(capacity) : -1;
+}
+int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next, float* logits) {
+    return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;
+}
+int tr_batch_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
+    if (!p || K < 1 || K > KMAX || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;
+    int slots[KMAX], positions[KMAX];
+    for (int i = 0; i < K; ++i) { slots[i] = slot; positions[i] = pos + i; }
+    return ((Engine*) p)->batch_step(K, tokens, slots, positions, next, nullptr, true);
 }
 int tr_vocab(void* p) { return ((Engine*) p)->n_vocab; }
 long long tr_device_bytes(void* p) { return (long long) ((Engine*) p)->dev_bytes; }

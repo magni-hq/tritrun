@@ -82,6 +82,62 @@ class Engine:
             raise RuntimeError("tr_load failed")
         self.tok = Tokenizer(gguf_path, meta)
 
+    def batch_init(self, capacity: int):
+        """Allocate independent slots once. Serialize all calls on this engine."""
+        if not 1 <= capacity <= 128:
+            raise ValueError("capacity must be in [1, 128]")
+        lib = self.lib
+        ip = ctypes.POINTER(ctypes.c_int)
+        lib.tr_batch_init.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        lib.tr_batch_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ip, ip, ip,
+                                      ctypes.POINTER(ctypes.c_float)]
+        lib.tr_batch_prefill.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ip]
+        rc = lib.tr_batch_init(self.h, capacity)
+        if rc == -2:
+            raise MemoryError("batch allocation failed")
+        if rc:
+            raise ValueError("batch already initialized")
+        self.capacity = capacity
+
+    @staticmethod
+    def _batch_array(values):
+        if any(not 0 <= x < 2**31 for x in values):
+            raise ValueError("expected nonnegative int32 values")
+        return (ctypes.c_int * len(values))(*values)
+
+    def batch_step(self, tokens, slots, positions) -> List[int]:
+        """One contiguous run per slot. Position zero starts a fresh sequence."""
+        return self._batch_step(tokens, slots, positions, False)
+
+    def batch_step_logits(self, tokens, slots, positions):
+        """Advance the same state as batch_step and return a NumPy float32 matrix."""
+        return self._batch_step(tokens, slots, positions, True)
+
+    def _batch_step(self, tokens, slots, positions, logits):
+        n = len(tokens)
+        if not hasattr(self, "capacity") or not 1 <= n <= 128 or n != len(slots) or n != len(positions):
+            raise ValueError("initialize batch and supply 1..128 aligned rows")
+        out = (ctypes.c_int * n)()
+        ptr = None
+        if logits:
+            import numpy as np
+            self.lib.tr_vocab.argtypes = [ctypes.c_void_p]
+            scores = np.empty((n, self.lib.tr_vocab(self.h)), dtype=np.float32)
+            ptr = scores.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        if self.lib.tr_batch_step(self.h, n, self._batch_array(tokens), self._batch_array(slots),
+                                  self._batch_array(positions), out, ptr):
+            raise ValueError("invalid batch token, slot, position, width or run order")
+        return scores if logits else list(out)
+
+    def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
+        """Consume one prompt chunk and return only its last prediction."""
+        if not 0 <= slot < getattr(self, "capacity", 0) or not 1 <= len(tokens) <= 128 or not 0 <= position < self.ctx:
+            raise ValueError("invalid prompt chunk")
+        out = ctypes.c_int()
+        if self.lib.tr_batch_prefill(self.h, len(tokens), self._batch_array(tokens), slot, position, ctypes.byref(out)):
+            raise ValueError("invalid prompt token, position or width")
+        return out.value
+
     def device_bytes(self) -> int:
         return int(self.lib.tr_device_bytes(self.h))
 

@@ -1,0 +1,67 @@
+"""Compare each greedy stream with independent generation. Run with PYTHONPATH=."""
+import argparse
+import json
+from time import perf_counter
+
+from tritrun.engine import Engine
+
+
+def check(engine, count, prompt_len, output_len):
+    prompts = [engine.tok.encode("Write a short story about a lighthouse on island %d. " % i)
+               for i in range(count)]
+    prompts = [(x * (1 + prompt_len // len(x)))[:prompt_len] for x in prompts]
+    assert len(set(map(tuple, prompts))) == count
+    refs = [engine.generate(p, output_len, 0, [-1])[0] for p in prompts]
+    slots = list(range(count))
+    start = perf_counter()
+    streams = []
+    ttft = []
+    for slot, prompt in enumerate(prompts):
+        for pos in range(0, prompt_len, 128):
+            first = engine.batch_prefill(prompt[pos:pos+128], slot, pos)
+        streams.append([first])
+        ttft.append(perf_counter() - start)
+    decode = perf_counter()
+    for j in range(1, output_len):
+        ids = engine.batch_step([streams[i][-1] for i in slots], slots, [prompt_len+j-1]*count)
+        for i, token in zip(slots, ids):
+            streams[i].append(token)
+        slots.reverse()
+    end = perf_counter()
+    equal = streams == refs
+    print(json.dumps(dict(users=count, prompt_len=prompt_len, equal=equal, reference=refs,
+                          actual=streams, ttft=ttft, device_bytes=engine.device_bytes(),
+                          decode_seconds=end-decode, elapsed=end-start,
+                          total_tok_s=count*output_len/(end-start))), flush=True)
+    if not equal:
+        raise SystemExit("greedy mismatch")
+
+
+def check_mixed(engine):
+    # Recycle two occupied slots, then mix one decode with a second prompt.
+    a = engine.tok.encode("The capital of France is")
+    b = engine.tok.encode("The square root of nine is")
+    ref_a = engine.generate(a, 2, 0, [-1])[0]
+    ref_b = engine.generate(b, 2, 0, [-1])[0]
+    first = engine.batch_prefill(a, 7)
+    scores = engine.batch_step_logits([first] + b, [7] + [1]*len(b), [len(a)] + list(range(len(b))))
+    ids = scores.argmax(axis=1).tolist()
+    second = engine.batch_step([ids[-1]], [1], [len(b)])[0]
+    if [first, ids[0]] != ref_a or [ids[-1], second] != ref_b:
+        raise SystemExit("mixed prompt or slot reuse mismatch")
+    print(json.dumps(dict(mixed=True, reference=[ref_a, ref_b], actual=[[first, ids[0]], [ids[-1], second]])),
+          flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("model")
+    parser.add_argument("--users", type=int, choices=(8, 32, 64, 128), default=8)
+    args = parser.parse_args()
+    e = Engine(args.model, ctx=1280, mtp=False)
+    e.batch_init(args.users)
+    check(e, 8, 16, 8)
+    check_mixed(e)
+    for b in (8, 32, 64, 128):
+        if b <= args.users:
+            check(e, b, 1024, 256)
