@@ -12,7 +12,7 @@ import numpy as np
 from tritrun.engine import Engine
 
 
-def check(engine, capacity=128):
+def check(engine, capacity=128, *, small_test=False):
     if not 16 <= capacity <= 128:
         raise ValueError("need 16..128 slots to exercise aligned pairing")
     vocab = None
@@ -37,7 +37,10 @@ def check(engine, capacity=128):
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} paired launches, got {count}")
         count = ctypes.c_uint(packed(engine.h) - prior).value
-        expected = 256 if default_tiles and (width == 8 or paired) else 0
+        expect_packed = width == 8 or paired
+        if small_test:
+            expect_packed = width % 16 == 0 or width in (8, 9, 15, 25, 31, 33, 40, 41, 47, 49, 56, 57, 63)
+        expected = 256 if default_tiles and expect_packed else 0
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} packed launches, got {count}")
         if vocab is None:
@@ -81,6 +84,8 @@ def main(argv=None):
     parser.add_argument("model")
     parser.add_argument("--slots", type=int, default=128, help="maximum width to test (16..128)")
     parser.add_argument("--ctx", type=int, default=1536, help="context allocation per slot")
+    parser.add_argument("--small-test", action="store_true",
+                        help="expect TR_PACK_TEST counters on SM75, SM86, SM89 or SM120")
     args = parser.parse_args(argv)
     if args.ctx < 16:
         parser.error("--ctx must be at least 16")
@@ -99,7 +104,7 @@ def main(argv=None):
         parser.error("use TR_BATCH_EXACT=1 and optionally TR_MMA_TILES=2 with default row tiling")
     engine = Engine(args.model, ctx=args.ctx, mtp=False)
     engine.batch_init(args.slots)
-    check(engine, args.slots)
+    check(engine, args.slots, small_test=args.small_test)
     scope = "full" if args.slots == 128 else "partial"
     print(f"{scope} paired grid passed for widths 8..{args.slots} at positions 0..2, ctx={args.ctx}")
 

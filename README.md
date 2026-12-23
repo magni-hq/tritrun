@@ -277,6 +277,9 @@ reduction order. Single-stream prompt chunks use the original prefill path.
 Set `TR_MMA_TILES=1` to disable pairing and packing or `TR_MMA_TILES=2`
 for aligned pairing alone on SM 9.0 or 10.3. Experimental builds with
 `-DTR_PACK_TEST` also enable testing on SM 7.5, 8.6, 8.9 and 12.0.
+On those four targets, add `--small-test` to the check below. These builds
+pack multiples of 16 and widths 8, 9, 15, 25, 31, 33, 40, 41, 47, 49, 56, 57
+and 63. Other paired widths use unpacked activations.
 
 Run `PYTHONPATH=. TR_BATCH_EXACT=1 python3 bench/paired_grid.py MODEL`
 with `TR_MMA_TILES` unset to check both launch counters, native greedy IDs

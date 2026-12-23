@@ -10,7 +10,8 @@ from bench.paired_grid import check, main
 
 
 class Fixture:
-    def __init__(self, fault, width=128):
+    def __init__(self, fault, width=128, *, small_test=False):
+        self.small_test = small_test
         self.width = width
         self.calls = []
         self.buffer = np.empty((128, 4), dtype=np.float32)
@@ -30,6 +31,8 @@ class Fixture:
             delta = {'fallback': 0, 'partial': 255, 'extra': 257, 'tail': 1}.get(self.fault, delta)
         self.count = (self.count + delta) % (1 << 32)
         packed = "TR_MMA_TILES" not in os.environ and (8 <= n <= 16 or 25 <= n <= 128)
+        if self.small_test and n % 16:
+            packed &= n in {8, 9, 15, 25, 31, 33, 40, 41, 47, 49, 56, 57, 63}
         if self.fault == "packed" and n == self.width:
             packed = not packed
         self.packed = (self.packed + 256 * packed) % (1 << 32)
@@ -71,6 +74,21 @@ class Fixture:
 
 
 class GridTest(unittest.TestCase):
+    def test_small_counters(self):
+        for settings in ({}, {"TR_MMA_TILES": "2"}):
+            with patch.dict(os.environ, settings, clear=True):
+                check(Fixture(None, small_test=True), small_test=True)
+                for width in (8, 9, 10, 16, 17, 41, 63, 64, 65, 127, 128):
+                    with self.assertRaisesRegex(AssertionError, "packed launches"):
+                        check(Fixture("packed", width, small_test=True), small_test=True)
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(AssertionError, "width 10"):
+                check(Fixture(None, small_test=True))
+            with self.assertRaisesRegex(AssertionError, "width 10"):
+                check(Fixture(None), small_test=True)
+            with self.assertRaisesRegex(AssertionError, "paired launches"):
+                check(Fixture("fallback", 65, small_test=True), small_test=True)
+
     def test_complete(self):
         engine = Fixture(None)
         check(engine)
@@ -130,11 +148,11 @@ class GridTest(unittest.TestCase):
             self.assertIn("full paired grid passed for widths 8..128", output.getvalue())
             engine.assert_called_once_with("model", ctx=1536, mtp=False)
             engine.return_value.batch_init.assert_called_once_with(128)
-            run.assert_called_once_with(engine.return_value, 128)
+            run.assert_called_once_with(engine.return_value, 128, small_test=False)
             run.reset_mock()
             with patch.dict(os.environ, {"TR_BATCH_EXACT": "1"}, clear=True), redirect_stdout(io.StringIO()):
-                main(["model"])
-            run.assert_called_once_with(engine.return_value, 128)
+                main(["model", "--small-test"])
+            run.assert_called_once_with(engine.return_value, 128, small_test=True)
 
     def test_native_ids(self):
         for fault, error in (("wrong_id", "ID mismatch"), ("swapped_ids", "ID mismatch"),
@@ -191,7 +209,7 @@ class GridTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()), patch("bench.paired_grid.check") as run:
                 main(["model", "--slots", "16", "--ctx", "16"])
             load.assert_called_once_with("model", ctx=16, mtp=False)
-            run.assert_called_once_with(load.return_value, 16)
+            run.assert_called_once_with(load.return_value, 16, small_test=False)
 
     def test_invalid_batch_layout(self):
         for fault in ('surplus', 'integer'):
