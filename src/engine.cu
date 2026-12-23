@@ -3673,7 +3673,7 @@ struct Engine {
           size_t decode = 0;
           for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) {
               for (int k : { 4, 8, kmax }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k);
-              if (exact_grid) decode = std::max(decode, (size_t) eff_parts(*m, 1) * m->yrows * kmax);
+              if (exact_grid) decode = std::max(decode, (size_t) eff_parts(*m, 1) * m->yrows * batch_row_limit(kmax));
           }
           // Extra decode partials must not change the split order of a prompt.
           ybuf = dalloc(std::max(mx, decode));

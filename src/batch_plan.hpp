@@ -2,6 +2,10 @@
 #include <algorithm>
 #include <vector>
 
+// Grouped prefill runs multiple chunks through the prompt kernels. Only mixed
+// steps use batch attention scratch and exact decode partitions.
+inline int batch_row_limit(int kmax) { return std::min(kmax, 128); }
+
 // Validate before touching the device. The caller only commits updated lengths
 // after the step completes. A slot may appear in one contiguous run.
 inline int plan_rows(int n, const int* tokens, const int* slots, const int* positions,
