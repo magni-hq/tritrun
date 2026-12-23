@@ -1,6 +1,6 @@
-// nvcc -DTR_PAIR_PREFILL -O3 --use_fast_math -std=c++17 -arch=sm_90 bench/pair_attention.cu -o pair
+// nvcc -DTR_QUAD_PREFILL -O3 --use_fast_math -std=c++17 -arch=sm_90 bench/pair_attention.cu -o pair
 // Columns: kv8, heads per block, prefix length, paired, microseconds.
-// Each position is printed only after byte comparison against two independent chunks.
+// Each position is printed only after byte comparison against independent chunks. Pass 2 or 4 as the first argument.
 #include "../src/engine.cu"
 #include <random>
 
@@ -32,29 +32,35 @@ template<class T> void equal_bytes(const char* name, T* x, T* y, size_t n) {
 }
 
 
-int main() {
-    Engine e; e.pair_slots[0] = 2; e.pair_slots[1] = 0;
+int main(int argc, char** argv) {
+    const int chunks = argc > 1 ? atoi(argv[1]) : 2;
+    if ((chunks != 2 && chunks != 4) || chunks * 128 > KMAX) return 2;
+    const int rows = chunks * 128;
+    Engine e;
+    e.pair_count = chunks;
+    for (int i = 0; i < chunks; ++i) e.pair_slots[i] = chunks - i - (i >= chunks/2);
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, 0));
     e.ctx = 8192; e.n_sm = prop.multiProcessorCount; e.cc_major = prop.major;
     e.attn_setup();
+    if (e.aw2_ver != 2) return 3; // Never time the serial fallback against itself.
     e.aw2_smax = 8;
     Layer b{};
     b.A.cols = 128; b.A.yrows = 14336;
     b.qnorm = b.knorm = upload(std::vector<float>(256, 1));
     std::mt19937 rng(42);
-    std::vector<float> input(256*b.A.yrows);
+    std::vector<float> input(rows*b.A.yrows);
     for (float& x : input) x = std::uniform_real_distribution<float>(-1,1)(rng);
     auto proj = upload(input);
-    constexpr int n = 256*D_INNER;
-    e.ybuf = buffer<float>(256*24*258*8);
+    const int n = rows*D_INNER;
+    e.ybuf = buffer<float>(rows*24*258*8);
     e.Q = buffer<float>(n); e.gate = buffer<float>(n);
     e.d_pos = buffer<int>(1);
     auto ref = buffer<float>(n), out = buffer<float>(n);
-    const size_t stride = e.kv_bytes()/2, count = 3*stride;
+    const size_t stride = e.kv_bytes()/2, count = (chunks+1)*stride;
     half *k = buffer<half>(count), *v = buffer<half>(count);
     half *kr = buffer<half>(count), *vr = buffer<half>(count);
-    for (int i = 0; i < 3; ++i) {
+    for (int i = 0; i <= chunks; ++i) {
         CK(cudaMemset(k+i*stride, 32+i, stride*2));
         CK(cudaMemset(v+i*stride, 37+i, stride*2));
     }

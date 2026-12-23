@@ -1713,18 +1713,26 @@ struct AttentionRows {
 template<bool Batch>
 using AttentionPos = std::conditional_t<Batch, AttentionRows, const int*>;
 
+// One uniform slot lookup per block. Pass by value so replay needs no device upload.
+struct PromptSlots {
+    int ids[4];
+    __device__ __forceinline__ int slot(int chunk) const {
+        return chunk < 2 ? (chunk ? ids[1] : ids[0]) : (chunk == 2 ? ids[2] : ids[3]);
+    }
+};
+
 template <int GRP = 1, bool Batch = false, bool Pair = false>
 __global__ void attn_prep_kernel(const float* yA, int parts, int yrows, const float* qn, const float* kn,
-                                 float* Q, float* gate, half* kc, half* vc, int ctx, int pos, float theta_base, int hb0, std::conditional_t<Pair, int2, AttentionPos<Batch>> posd = {}, int nc = 1 << 30,
+                                 float* Q, float* gate, half* kc, half* vc, int ctx, int pos, float theta_base, int hb0, std::conditional_t<Pair, PromptSlots, AttentionPos<Batch>> posd = {}, int nc = 1 << 30,
                                  int kv8 = 0) {
     pdl_launch();
     pdl_wait();
     if constexpr (Pair) {
-        const bool second = blockIdx.y >= 128;
-        const size_t off = (size_t) (second ? posd.y : posd.x) * 4 * ctx * (kv8 ? 136 : 256);
+        const int chunk = blockIdx.y / 128;
+        const size_t off = (size_t) posd.slot(chunk) * 4 * ctx * (kv8 ? 136 : 256);
         kc += off;
         vc += off;
-        if (second) pos -= 128;
+        pos -= chunk * 128;
     } else if constexpr (Batch) {
         const int row = blockIdx.y;
         const size_t off = posd.offset(row, ctx, kv8);
@@ -2672,14 +2680,14 @@ __device__ __forceinline__ void aw2_load(half* sK, half* sV, const half* Kp, con
 }
 template <int HPB, bool KV8 = false, bool Pair = false>
 __global__ __launch_bounds__(HPB * 32) void attn_wide2_kernel(const float* Q, const float* gate, const half* kc, const half* vc, int ctx, int pos, float* out, int K,
-                                                             int SPW, float* part, float2* pml, int2 ids = {}) {
+                                                             int SPW, float* part, float2* pml, PromptSlots ids = {}) {
     if constexpr (Pair) {
         // Keep global row numbers for Q and partials, local positions for KV and the mask.
-        const bool second = blockIdx.y >= 8;
-        const size_t off = (size_t) (second ? ids.y : ids.x) * 4 * ctx * (KV8 ? 136 : 256);
+        const int chunk = blockIdx.y / 8;
+        const size_t off = (size_t) ids.slot(chunk) * 4 * ctx * (KV8 ? 136 : 256);
         kc += off;
         vc += off;
-        if (second) pos -= 128;
+        pos -= chunk * 128;
     }
     constexpr bool STG = KV8 && TR_CPASYNC;                      // 8-bit cache from sm_80: raw chunks staged, dequantised into one tile
     constexpr int NBT = STG ? 1 : 2;                             // FP16 tile buffers
@@ -2807,7 +2815,7 @@ __global__ __launch_bounds__(HPB * 32) void attn_wide2_kernel(const float* Q, co
 }
 // the S splits of attn_wide2_kernel merged in order (those below the positions of the token's block of 16), times the gate
 __global__ __launch_bounds__(256) void attn_wide_combine(const float* part, const float2* pml, const float* gate, float* out, int pos, int K, int SPW, int S, bool pair = false) {
-    if (pair && blockIdx.y >= 128) pos -= 128;
+    if (pair) pos -= int(blockIdx.y / 128) * 128;
     const int h = blockIdx.x, k = blockIdx.y, d = threadIdx.x;
     const int Lb = pos + min(K, (k / 16 + 1) * 16), Sk = min(S, (Lb + SPW - 1) / SPW);
     const size_t r0 = ((size_t) k * 24 + h) * S;
@@ -4063,7 +4071,7 @@ struct Engine {
     }
     // wide steps: GQA-packed attention, split over the positions so that the blocks fill whole waves (partials in ybuf, free here)
     template<bool Pair = false>
-    void attn_wide2(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int2 ids = {}) {
+    void attn_wide2(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, PromptSlots ids = {}) {
         const int width = Pair ? 128 : K; // split as a single prompt to preserve rounding
         const int hpb = aw2_hpb, blocks0 = 4 * (6 / hpb) * ((width + 15) / 16), slots = std::max(1, aw2_occ) * n_sm, Lmax = pos + width;
         int S = 1; double best = 0;

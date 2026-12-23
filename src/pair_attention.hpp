@@ -18,7 +18,7 @@ void serial_pair_attention(Layer& b, int pos) {
 
 bool pair_configured = false;
 void pair_attention(Layer& b, int pos) {
-    if (pair_count != 2 || aw2_ver != 2) return serial_pair_attention(b, pos);
+    if (aw2_ver != 2) return serial_pair_attention(b, pos);
     if (!pair_configured) {
 #define SET_PAIR(H, B) CK(cudaFuncSetAttribute(attn_wide2_kernel<H, B, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, aw2_smem(H)))
         if (kv8) {
@@ -31,9 +31,11 @@ void pair_attention(Layer& b, int pos) {
 #undef SET_PAIR
         pair_configured = true;
     }
-    int2 ids = make_int2(pair_slots[0], pair_slots[1]);
-    attn_prep_kernel<1, false, true><<<dim3(32, 256), 256, 0, st>>>(
+    PromptSlots ids{};
+    for (int i = 0; i < pair_count; ++i) ids.ids[i] = pair_slots[i];
+    const int rows = pair_count * 128;
+    attn_prep_kernel<1, false, true><<<dim3(32, rows), 256, 0, st>>>(
         ybuf, out_parts(b.A, pair_count * 128), b.A.yrows, b.qnorm, b.knorm,
         Q, gate, b.kc, b.vc, ctx, pos, rope_base, 0, ids, 1 << 30, kv8);
-    attn_wide2<true>(Q, gate, b.kc, b.vc, pos, attn_out, 256, ids);
+    attn_wide2<true>(Q, gate, b.kc, b.vc, pos, attn_out, rows, ids);
 }
