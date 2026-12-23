@@ -1,5 +1,7 @@
 // nvcc -O3 --use_fast_math -std=c++17 -arch=sm_90 bench/batch_attention.cu -o check
 // ./check [rows=8] [context=1024] [prompt_rows=1] [iterations=30]
+// -DTR_ATTN_TAIL selects one long history (optional fifth argument = row).
+// Set TR_TAIL_BASE=1 for the same positions with a rectangular grid.
 // Synthetic projections, no weights required. TR_KV8=0/1 selects the cache.
 #include "../src/engine.cu"
 #include <random>
@@ -51,6 +53,17 @@ int main(int argc, char** argv) {
         slots[r] = std::max(0, users-1-r);
         pos[r] = r >= users-1 ? ctx-K+r : (K == 8 && r < 7 ? edges[r] : ctx-1-r);
     }
+#ifdef TR_ATTN_TAIL
+    // A long history among short decoders, in an arbitrary slot order.
+    if (prompt != 1) return 2;
+    int longest = argc > 5 ? atoi(argv[5]) : K/2;
+    if (longest < 0 || longest >= K) return 2;
+    for (int r = 0; r < K; ++r) pos[r] = r == longest ? ctx-1 : (17*r) % (ctx/8);
+    const bool base = getenv("TR_TAIL_BASE") && atoi(getenv("TR_TAIL_BASE"));
+    if (!base)
+        e.tail = attention_tail(pos.data(), K, e.asp);
+    fprintf(stderr, "longest=%d height=%d extra=%d\n", longest, e.tail.height, e.tail.extra);
+#endif
     int *ds = upload(slots), *dp = upload(pos);
     std::mt19937 rng(42);
     std::vector<float> input(K*y.A.yrows);
@@ -116,7 +129,12 @@ int main(int argc, char** argv) {
             CK(cudaEventRecord(b)); CK(cudaEventSynchronize(b));
             float ms;
             CK(cudaEventElapsedTime(&ms,a,b));
-            printf("{\"device\":\"%s\",\"rows\":%d,\"prompt_rows\":%d,\"ctx\":%d,\"kv8\":%d,"
+#ifdef TR_ATTN_TAIL
+            printf("{\"longest\":%d,\"baseline\":%s,\"extra_planes\":%d,", longest, base ? "true" : "false", e.tail.extra);
+#else
+            printf("{");
+#endif
+            printf("\"device\":\"%s\",\"rows\":%d,\"prompt_rows\":%d,\"ctx\":%d,\"kv8\":%d,"
                    "\"split\":%d,\"buffers\":%d,\"trial\":%d,\"exact\":true,\"us\":%.3f}\n",
                    prop.name,K,prompt,ctx,(int)e.kv8,e.asp,buffers,trial,ms*1000/reps);
         }

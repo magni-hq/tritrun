@@ -5,6 +5,9 @@ int* batch_slots = nullptr;
 int* batch_pos = nullptr;
 float* batch_scratch = nullptr;
 int batch_max_len = 0;
+#ifdef TR_ATTN_TAIL
+AttentionTail tail;
+#endif
 
 int batch_init(int capacity) {
     if (capacity < 1 || capacity > KMAX || !lengths.empty()) return -1;
@@ -97,9 +100,15 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         CK(cudaMemcpyAsync(batch_slots, slots, K * sizeof(int), cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(batch_pos, positions, K * sizeof(int), cudaMemcpyHostToDevice, st));
         embed_upload(tokens, K, 0);
+#ifdef TR_ATTN_TAIL
+        tail = attention_tail(positions, K, asp);
+#endif
         batch_max_len = end;
         step_body(K, 0, 0);
         batch_max_len = 0;
+#ifdef TR_ATTN_TAIL
+        tail = {};
+#endif
     }
 
     // Keep the head's partitioning and workspace identical to narrow verification.

@@ -1690,6 +1690,9 @@ __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const f
 // 32 dimensions (q8_0 style: d = max|x| / 127, q = round(x / d), x ~ q d).  Same base pointers (kc / vc), reinterpreted.
 // ---------------------------------------------------------------------------------------------
 // A slot holds all four heads, including the trailing scale plane for Q8.
+#ifdef TR_ATTN_TAIL
+#include "attention_tail.hpp"
+#endif
 struct AttentionRows {
     const int *slots, *positions;
     __device__ size_t offset(int row, int ctx, bool q8) const {
@@ -2227,8 +2230,14 @@ __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const h
     half* sP = (half*) (sX + 2 * NTP * 32 * 4);                 // [team][hi, lo][NPP][24]: probabilities
     float* sR = (float*) (sP + 2 * 2 * NPP * 24);               // [team][NPP]: rescale of the running output; then [team][NPP][2] (max, sum)
     pdl_launch();
+    int s = blockIdx.y;
     if constexpr (Batch) {
+#ifdef TR_ATTN_TAIL
+        // Batch launches pass the number of rows in K and the longest row in pos.
+        const int row = attention_row(blockIdx.z, K, gridDim.y, pos, s);
+#else
         const int row = blockIdx.z;
+#endif
         const size_t off = posd.offset(row, ctx, KV8);
         kc += off;
         vc += off;
@@ -2238,7 +2247,7 @@ __global__ __launch_bounds__(AD_NT) void attn_dec_kernel(const float* Q, const h
         pos = posd.positions[row];
         K = 1;
     } else if (posd) pos = *posd;                                      // uploaded before the step: no kernel of the step writes it
-    const int g = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t4 = lane & 3;
+    const int g = blockIdx.x, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gq = lane >> 2, t4 = lane & 3;
     const int hh = warp & 1, dh = warp >> 1;
     const int Lmax = pos + K, p0 = s * SP;
     if (p0 >= Lmax) return;
@@ -3904,8 +3913,14 @@ struct Engine {
                                     cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
             return;
         }
+#ifdef TR_ATTN_TAIL
+        const int height = tail.extra ? tail.height : splits;
+        attn_dec_kernel<1, NB, Q8, false, true><<<dim3(4, height, K + tail.extra), AD_NT, bytes, st>>>(
+            Q, kc, vc, ctx, K, asp, splits, part, ml, rows, tail.row, 0);
+#else
         attn_dec_kernel<1, NB, Q8, false, true><<<dim3(4, splits, K), AD_NT, bytes, st>>>(
             Q, kc, vc, ctx, 1, asp, splits, part, ml, rows, 0, 0);
+#endif
     }
     template<int NB, int HB>
     void batch_scalar(AttentionRows rows, const half* kc, const half* vc, float* part,
