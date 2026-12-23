@@ -9,7 +9,7 @@ template<class T> T* managed(size_t n) {
 }
 
 int main() {
-    constexpr int N = 9, C = 3 * QKV, S = 48 * 128 * 128, R = QKV + D_INNER, P = 3;
+    constexpr int N = 128, C = 3 * QKV, S = 48 * 128 * 128, R = QKV + D_INNER, P = 3;
     std::mt19937 rng(193);
     auto data = [&](size_t n) {
         float* p = managed<float>(n);
@@ -57,4 +57,16 @@ int main() {
     run({7,0,4,2,8,5,1,6}, {17,0,5,1023,4,61,2,8});
     run({6,1,5,8,2,4,0,7}, {9,3,0,5,1024,6,1,18});
     run({5,5,5,8,8,2,4,0,7}, {1,2,3,6,7,1025,7,2,19});
+    // Permute all active slots at each width. Slot 3 stayed untouched
+    // above. Reset every new slot and advance the others from their last row.
+    int next[N] = {2,4,1026,0,8,4,10,20,8};
+    for (int width : {32,64,128}) {
+        std::vector<int> ids, positions;
+        for (int i = 0; i < width; ++i) {
+            const int slot = (17 * i + 7) % width;
+            ids.push_back(slot);
+            positions.push_back(next[slot]++);
+        }
+        run(ids, positions);
+    }
 }
