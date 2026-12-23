@@ -24,7 +24,7 @@ class Fixture:
 
     def batch_step_with_logits(self, tokens, slots, positions):
         n = len(tokens)
-        paired = n % 16 == 0 or ("TR_MMA_TILES" not in os.environ and (n in range(9, 16) or n in range(25, 64)))
+        paired = n % 16 == 0 or ("TR_MMA_TILES" not in os.environ and (n in range(9, 16) or n in range(25, 96)))
         delta = 256 if paired else 0
         if n == self.width:
             delta = {'fallback': 0, 'partial': 255, 'extra': 257, 'tail': 1}.get(self.fault, delta)
@@ -90,7 +90,7 @@ class GridTest(unittest.TestCase):
         for settings in ({}, {"TR_MMA_TILES": "2"}):
             with patch.dict(os.environ, settings, clear=True):
                 check(Fixture(None))
-                for width in (9, 15, 25, 31, 33, 40, 47, 49, 56, 63):
+                for width in (9, 15, 25, 31, 33, 40, 47, 49, 56, 63, 65, 72, 73, 79, 81, 88, 89, 95):
                     with self.assertRaisesRegex(AssertionError, "paired launches"):
                         check(Fixture("extra" if settings else "fallback", width))
 

@@ -32,7 +32,7 @@ def check(engine, capacity=128):
         count = ctypes.c_uint(launches(engine.h) - before).value
         # Four projections per layer. A fallback can also match every logit.
         width = len(tokens)
-        paired = width % 16 == 0 or (default_tiles and (9 <= width <= 15 or 25 <= width <= 63))
+        paired = width % 16 == 0 or (default_tiles and (9 <= width <= 15 or 25 <= width <= 95))
         expected = 4 * 64 if paired else 0
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} paired launches, got {count}")
