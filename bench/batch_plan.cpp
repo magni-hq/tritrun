@@ -30,5 +30,14 @@ int main() {
     tokens[0] = -1; assert(step(1) == -1);
     tokens[0] = 0; slots[0] = 128; assert(step(1) == -1);
     slots[0] = -1; assert(step(1) == -1);
-    slots[0] = 0; positions[0] = 32; assert(step(1) == -1);
+    // Keep other guards satisfied when checking a single boundary.
+    slots[0] = 3; positions[0] = 1;
+    assert(lengths[3] == 3 && step(1) == -1);  // no nonzero rewind
+    slots[0] = 0; positions[0] = 32;
+    lengths[0] = 32;
+    assert(step(1) == -1);  // exactly at context limit, otherwise contiguous
+    slots[0] = 3; slots[1] = 1;
+    positions[0] = 3; positions[1] = 0;
+    assert(step(2) == 4);  // longest sequence comes first
+    assert(lengths[3] == 4 && lengths[1] == 1);
 }
