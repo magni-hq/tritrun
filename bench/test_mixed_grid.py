@@ -27,7 +27,7 @@ class Fixture:
             self.positions[slot] = pos + 1
             ids.append((slot + pos + 1) % 8)
             scores[i] = [token, slot, pos, 0, 0, 0, 0, 0]
-        if n == 1 and self.fault == "rank":
+        if self.fault == "rank":
             return ids, scores[0]
         if self.fault == "negative":
             ids[:] = [-1] * n
@@ -39,9 +39,9 @@ class Fixture:
             ids.append(0)
         if self.fault == "extra_row":
             return ids, np.vstack((scores, scores[-1]))
-        if n == 1 and self.fault == "nan":
-            scores[0, 0] = np.nan
-        if n == 1 and self.fault == "empty":
+        if self.fault in ("nan", "inf", "-inf"):
+            scores[:, -1] = float(self.fault)
+        if self.fault == "empty":
             return ids, scores[:, :0]
         if n == 128 and positions[-1] == 2:
             if self.fault == "id":
@@ -80,15 +80,22 @@ class MixedGridTest(unittest.TestCase):
 
     def test_consistently_invalid_outputs(self):
         # The reference and every batch agree. Reject on the first call.
-        for fault in ("negative", "boundary", "double", "extra_id", "extra_row"):
-            engine = Fixture(fault)
-            reason = "invalid logits" if fault in ("double", "extra_row") else "invalid greedy IDs"
-            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, reason):
-                check(engine)
-            self.assertEqual(len(engine.calls), 1)
+        reasons = {
+            "invalid greedy IDs": ("negative", "boundary", "extra_id"),
+            "invalid logits": ("double", "extra_row"),
+            "invalid reference shape": ("rank", "empty"),
+            "nonfinite reference": ("nan", "inf", "-inf"),
+        }
+        for reason, faults in reasons.items():
+            for fault in faults:
+                engine = Fixture(fault)
+                with self.subTest(fault=fault):
+                    with self.assertRaisesRegex(AssertionError, reason):
+                        check(engine)
+                    self.assertEqual(len(engine.calls), 1)
 
     def test_faults(self):
-        for fault in ("nan", "rank", "empty", "id", "short", "bits", "truncated", "dtype"):
+        for fault in ("id", "short", "bits", "truncated", "dtype"):
             with self.subTest(fault=fault), self.assertRaises(AssertionError):
                 check(Fixture(fault))
 
