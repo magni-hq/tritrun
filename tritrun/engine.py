@@ -82,6 +82,16 @@ class Engine:
             raise RuntimeError("tr_load failed")
         self.tok = Tokenizer(gguf_path, meta)
 
+    @property
+    def batch_prefill_groups(self) -> int:
+        """Maximum prompt group size, or one for unverified older libraries."""
+        query = getattr(self.lib, "tr_batch_prefill_groups", None)
+        if query is None:
+            return 1
+        query.argtypes = [ctypes.c_void_p]
+        query.restype = ctypes.c_int
+        return query(self.h)
+
     def batch_init(self, capacity: int):
         """Allocate independent slots once. Serialize all calls on this engine."""
         if not 1 <= capacity <= 128:
@@ -134,6 +144,23 @@ class Engine:
         if not logits:
             return list(out)
         return (list(out), scores) if return_ids else scores
+
+    def batch_prefill_pair(self, prompts, slots, position=0, emit=True):
+        """Two 128-token chunks at one position. Requires -DTR_PAIR_PREFILL."""
+        if len(prompts) != 2 or any(len(p) != 128 for p in prompts):
+            raise ValueError("expected two 128-token chunks")
+        if len(slots) != 2 or slots[0] == slots[1] or any(not 0 <= s < self.capacity for s in slots):
+            raise ValueError("expected two distinct allocated slots")
+        if not 0 <= position < 2**31:
+            raise ValueError("invalid position")
+        ip = ctypes.POINTER(ctypes.c_int)
+        fn = self.lib.tr_batch_prefill_pair
+        fn.argtypes = [ctypes.c_void_p, ip, ctypes.c_int, ctypes.c_int, ctypes.c_int, ip]
+        out = (ctypes.c_int * 2)() if emit else None
+        tokens = self._batch_array(list(prompts[0]) + list(prompts[1]))
+        if fn(self.h, tokens, *slots, position, out):
+            raise ValueError("invalid prompt pair or pair support disabled")
+        return list(out) if emit else None
 
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""

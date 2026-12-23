@@ -47,7 +47,7 @@ void pair_copy(float* dst, const float* src, size_t words = D_MODEL) {
 }
 
 int pair_prefill(int K, const int* ids, int s, int pos, int* next) {
-    if (!ids || !next || K < 1 || K > kmax || s < 0 || s >= (int) lengths.size() ||
+    if (!ids || !next || K < 1 || K > 128 || K > kmax || s < 0 || s >= (int) lengths.size() ||
         pos < 0 || pos > ctx - K || (pos && (pair_lengths.empty() || pair_lengths[s] != pos))) return -1;
     int rc = pair_init();
     if (rc) return rc;

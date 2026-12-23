@@ -7,7 +7,7 @@ float* batch_scratch = nullptr;
 int batch_max_len = 0;
 
 int batch_init(int capacity) {
-    if (capacity < 1 || capacity > KMAX || !lengths.empty()) return -1;
+    if (capacity < 1 || capacity > 128 || !lengths.empty()) return -1;
     const size_t conv = 3 * QKV, state = 48 * 128 * 128, kv = kv_bytes() / sizeof(float);
     const size_t words = capacity * (48 * (conv + state) + 32 * kv)
                        + batch_attention_floats(kmax, ctx) + 2 * KMAX;
@@ -37,7 +37,7 @@ int batch_init(int capacity) {
 
 int batch_step(int K, const int* tokens, const int* slots, const int* positions,
                int* next, float* logits, bool last_only = false) {
-    if (!tokens || !slots || !positions || !next || K < 1 || K > kmax) return -1;
+    if (!tokens || !slots || !positions || !next || K < 1 || K > 128 || K > kmax) return -1;
     auto updated = lengths;
     const int end = plan_rows(K, tokens, slots, positions, n_vocab, ctx, updated);
     if (end < 0) return -1;
