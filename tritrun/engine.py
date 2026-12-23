@@ -135,6 +135,26 @@ class Engine:
             return list(out)
         return (list(out), scores) if return_ids else scores
 
+    def batch_prefill_logits(self, tokens, slot: int, position: int = 0):
+        """Advance a prompt chunk and return its final float32 vocabulary row."""
+        import numpy as np
+        n = len(tokens)
+        if (not 0 <= slot < getattr(self, "capacity", 0) or not 1 <= n <= 128
+                or not 0 <= position <= self.ctx - n):
+            raise ValueError("invalid prompt chunk")
+        fn = getattr(self.lib, "tr_batch_prefill_logits", None)
+        if fn is None:
+            rows = self.batch_step_logits(tokens, [slot] * n, range(position, position + n))
+            return rows[-1].copy()
+        fp = ctypes.POINTER(ctypes.c_float)
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int),
+                       ctypes.c_int, ctypes.c_int, fp]
+        self.lib.tr_vocab.argtypes = [ctypes.c_void_p]
+        row = np.empty(self.lib.tr_vocab(self.h), dtype=np.float32)
+        if fn(self.h, n, self._batch_array(tokens), slot, position, row.ctypes.data_as(fp)):
+            raise ValueError("invalid prompt token, position or width")
+        return row
+
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""
         if not 0 <= slot < getattr(self, "capacity", 0) or not 1 <= len(tokens) <= 128 or not 0 <= position < self.ctx:

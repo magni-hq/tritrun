@@ -4460,6 +4460,12 @@ int tr_batch_init(void* p, int capacity) {
 int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next, float* logits) {
     return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;
 }
+int tr_batch_prefill_logits(void* p, int K, const int* tokens, int slot, int pos, float* scores) {
+    if (!p || !scores || K < 1 || K > KMAX || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;
+    int slots[KMAX], positions[KMAX], unused[KMAX];
+    for (int i = 0; i < K; ++i) { slots[i] = slot; positions[i] = pos + i; }
+    return ((Engine*) p)->batch_step(K, tokens, slots, positions, unused, scores, false, true);
+}
 int tr_batch_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
     if (!p || K < 1 || K > KMAX || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;
     int slots[KMAX], positions[KMAX];

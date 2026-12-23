@@ -36,7 +36,7 @@ int batch_init(int capacity) {
 }
 
 int batch_step(int K, const int* tokens, const int* slots, const int* positions,
-               int* next, float* logits, bool last_only = false) {
+               int* next, float* logits, bool last_only = false, bool final_scores = false) {
     if (!tokens || !slots || !positions || !next || K < 1 || K > kmax) return -1;
     auto updated = lengths;
     const int end = plan_rows(K, tokens, slots, positions, n_vocab, ctx, updated);
@@ -45,7 +45,11 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
     // projections can round differently from isolated greedy generation.
     // Keep prompt-only prefill on the original path used by generate().
     static const bool wide = getenv("TR_BATCH_WIDE") && atoi(getenv("TR_BATCH_WIDE")) == 1;
-    if (!wide && !last_only) {
+    if (final_scores) {
+        // Only a single contiguous prompt may request a compact result.
+        if (!logits || last_only || slots[0] != slots[K-1]) return -1;
+        batch_forward(K, tokens, slots, positions, next, logits, end, !wide && K > 1, false, true);
+    } else if (!wide && !last_only) {
         for (int i = 0; i < K; ) {
             const int n = stream_tile(slots + i, K - i, exact_grid ? KMAX : 8);
             const int limit = 1 + *std::max_element(positions + i, positions + i + n);
@@ -63,7 +67,7 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
 }
 
 void batch_forward(int K, const int* tokens, const int* slots, const int* positions,
-                   int* next, float* logits, int end, bool single_prompt, bool last_only) {
+                   int* next, float* logits, int end, bool single_prompt, bool last_only, bool final_scores = false) {
     if (single_prompt) {
         // A single prompt can reuse the original wide kernels, including their
         // reduction order. Never capture a graph with temporary slot pointers.
@@ -106,8 +110,19 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
     for (int i = 0; i < K; ) {
         int n = std::min(KLOG, K - i);
         if (logit_rows(n) != n) n = 4;
+        // Retain the original last tile width, including the non-MMA tail.
+        if (final_scores && i + n < K) {
+            i += n;
+            continue;
+        }
         prep(0, rx + (size_t) i * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, n);
         lm_head(n, slot(128) + i, y_logits);
+        if (final_scores) {
+            CK(cudaMemcpyAsync(logits, y_logits + (size_t) (n - 1) * out.yrows,
+                               n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st));
+            sync();
+            return;
+        }
         CK(cudaMemsetAsync(am + i, 0, n * sizeof(ssq_t), st));
         argmax_kernel<<<dim3(128, n), 256, 0, st>>>(y_logits, out.yrows, n_vocab, am + i);
         if (logits) CK(cudaMemcpy2DAsync(logits + (size_t) i * n_vocab, n_vocab * sizeof(float),
