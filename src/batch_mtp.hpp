@@ -46,6 +46,15 @@ void pair_copy(float* dst, const float* src, size_t words = D_MODEL) {
     CK(cudaMemcpyAsync(dst, src, words * sizeof(float), cudaMemcpyDeviceToDevice, st));
 }
 
+#include "pair_fill.hpp"
+
+void pair_store_kv(const float* kv, int slot_id, int position) {
+    const size_t off = slot_id * kv_bytes() / sizeof(half);
+    attn_prep_kernel<1><<<8, 256, 0, st>>>(kv - 12288, 1, 2048, mtp.qnorm, mtp.knorm,
+        mtp.Q, mtp.gateb, pair_k + off, pair_v + off, ctx, position, rope_base,
+        24, nullptr, 1 << 30, (int) kv8);
+}
+
 int pair_prefill(int K, const int* ids, int s, int pos, int* next) {
     if (!ids || !next || K < 1 || K > kmax || s < 0 || s >= (int) lengths.size() ||
         pos < 0 || pos > ctx - K || (pos && (pair_lengths.empty() || pair_lengths[s] != pos))) return -1;
@@ -104,6 +113,8 @@ int pair_step(int B, const int* ids, const int* slots, const int* pos, int* pair
             lengths[s] != pos[i] || pair_lengths[s] != pos[i] || ids[i] < 0 || ids[i] >= n_vocab) return -1;
         seen[s] = true;
     }
+    static const char* opt = getenv("TR_GROUP_DRAFT_FILL");
+    static const bool grouped = opt && atoi(opt) == 1;
     while (B) {
         const int n = std::min(B, pair_width);
         int draft[pair_width], t[2*pair_width], ss[2*pair_width], pp[2*pair_width], end = 0;
@@ -116,12 +127,14 @@ int pair_step(int B, const int* ids, const int* slots, const int* pos, int* pair
         }
         verifying_pairs = true;
         batch_forward(2*n, t, ss, pp, pairs, nullptr, end, false, false);
+        if (grouped) pair_fill_accepted(n, draft, pairs, slots, pos);
         verifying_pairs = false;
         for (int i = 0; i < n; ++i) {
             const int s = slots[i], accepted = draft[i] == pairs[2*i];
             counts[i] = 1 + accepted;
-            if (accepted) pair_fill(s, hlast + 2*i*D_MODEL, draft+i, 1, pos[i]+1);
-            else {
+            if (accepted) {
+                if (!grouped) pair_fill(s, hlast + 2*i*D_MODEL, draft+i, 1, pos[i]+1);
+            } else {
                 pairs[2*i+1] = -1;
                 // Attention reads only the committed prefix. Recurrent state
                 // needs the intermediate result from before the rejected row.
