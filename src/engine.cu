@@ -2936,11 +2936,17 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
             for (int q = 0; q < 7; ++q) w[j][q] = Wg_[q * CH + 32 * j];
     }
     pdl_wait();                                                 // the first weights are requested before the previous kernel is done
+    // A nested unrolled loop changes the narrow scale loads on Blackwell.
     float ir[Tiles][2];
+    if constexpr (Tiles == 1) {
 #pragma unroll
-    for (int tile = 0; tile < Tiles; ++tile)
+        for (int v = 0; v < 2; ++v) ir[0][v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
+    } else {
 #pragma unroll
-        for (int v = 0; v < 2; ++v) ir[tile][v] = (ssq && tile * 8 + 2 * tq + v < K) ? ssq_rms_inv(ssq[tile * 8 + 2 * tq + v], D_MODEL) : 1.0f;
+        for (int tile = 0; tile < Tiles; ++tile)
+#pragma unroll
+            for (int v = 0; v < 2; ++v) ir[tile][v] = (ssq && tile * 8 + 2 * tq + v < K) ? ssq_rms_inv(ssq[tile * 8 + 2 * tq + v], D_MODEL) : 1.0f;
+    }
     float acc[Tiles][RT][2][4];
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile)
@@ -2954,17 +2960,18 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
     for (int x0 = g0; x0 < g1; x0 += WG) {
         const int nw = min(WG, g1 - x0);
         if (x0 != g0) __syncthreads();                          // the previous window has been read
+        // Keep the one-tile address arithmetic identical to the narrow kernel.
         for (int i = tid; i < K * nw * 8; i += 256) {           // 16-byte piece c of a record = sub-block c >> 1, slots 4 (c & 1) + t
             const int tok = i / (nw * 8), r = i - tok * nw * 8, gi = r >> 3, c = r & 7;
             const uint4 v = ((const uint4*) A)[((size_t) tok * G + x0 + gi) * 8 + c];
-            u32* dst = (u32*) (sX + (size_t) (gi * Tiles + tok / 8) * MMA_GB + (c >> 2) * 32 + (tok % 8) * 4) + (c & 3);
+            u32* dst = (u32*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + (c >> 2) * 32 + (Tiles == 1 ? tok : tok % 8) * 4) + (c & 3);
             dst[0] = v.x; dst[4] = v.y; dst[8] = v.z; dst[12] = v.w;
         }
         for (int i = tid; i < K * nw; i += 256) {
             const int tok = i / nw, gi = i - tok * nw, t = tok >> 1, v = tok & 1;
             const size_t o = ((size_t) tok * G + x0 + gi) * 4;
             const float4 d = *(const float4*) (d8 + o); const int4 s4 = *(const int4*) (sa + o);
-            float* dst = (float*) (sX + (size_t) (gi * Tiles + tok / 8) * MMA_GB + 64 + (t % 4));
+            float* dst = (float*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + 64 + (Tiles == 1 ? t : t % 4));
             dst[v * 2] = d.x; dst[v * 2 + 1] = d.y; dst[32 + v * 2] = d.z; dst[32 + v * 2 + 1] = d.w;
             int* dm = (int*) dst + 16;
             dm[v * 2] = F_MAGIC_I - s4.x; dm[v * 2 + 1] = F_MAGIC_I - s4.y; dm[32 + v * 2] = F_MAGIC_I - s4.z; dm[32 + v * 2 + 1] = F_MAGIC_I - s4.w;
