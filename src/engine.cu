@@ -3404,7 +3404,7 @@ struct Engine {
     bool kv8 = false;                                // TR_KV8=1: 8-bit K/V cache (int8 + an FP16 scale per 32 dims; layout at attn_prep_kernel)
     // KV format: FP16 up to a context of 8192 (bit-exact with earlier builds), 8-bit above it; TR_KV8=0 / 1 forces either
     bool kv8_env() const { const char* v = getenv("TR_KV8"); return v ? atoi(v) != 0 : ctx > 8192; }
-    size_t kv_bytes() const { return kv8 ? (size_t) 4 * ctx * (256 + 16) : (size_t) 4 * ctx * 256 * 2; }   // one of K, V of a layer
+    size_t kv_bytes(bool force8 = false) const { return (kv8 || force8) ? (size_t) 4 * ctx * (256 + 16) : (size_t) 4 * ctx * 256 * 2; }   // one of K, V of a layer
     double spec_hist[16] = {0};                      // rounds of the last tr_generate call by accepted drafts
     // adaptive draft length (tr_generate), kept across calls: measured round time by (context bucket, drafts) with sample counts, and
     // decayed acceptance counts (successes, trials) by draft position; host seconds spent capturing CUDA graphs (out of round times)
@@ -4019,10 +4019,10 @@ struct Engine {
     void attn_free() { CK((cudaFree)(aml)); aml = nullptr; }      // (aml is a separate allocation)
     std::string attn_desc() const { char b[160]; snprintf(b, sizeof b, "v%d SP %d x %d NB %d HB %d%s", as_ver, asp, asmax, as_nb, as_hb, kv8 ? " KV8" : ""); return b; }
     // narrow-step attention of layer y: split partials into ybuf (free between attn_prep and mvmB), then prep mode 4 combines them
-    void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl, const float* q_ = nullptr, float* part_ = nullptr, float2* ml_ = nullptr, int pstart = 0) {
+    void attn_split(const half* kc, const half* vc, int K, const int* posd, int pos, bool pdl, const float* q_ = nullptr, float* part_ = nullptr, float2* ml_ = nullptr, int pstart = 0, bool draft8 = false) {
         if (!q_) { q_ = Q; part_ = ybuf; ml_ = aml; }
         if (as_ver == 2) {
-#define AD_GO(NTP, NB) { if (kv8) klaunch(pdl, attn_dec_kernel<NTP, NB, true>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM8(NTP, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart, 1 << 30); \
+#define AD_GO(NTP, NB) { if (kv8 || draft8) klaunch(pdl, attn_dec_kernel<NTP, NB, true>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM8(NTP, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart, 1 << 30); \
             else klaunch(pdl, attn_dec_kernel<NTP, NB>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(NTP, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart, 1 << 30); }
 #define AD_GT(NB) { if (kv8) klaunch(pdl, attn_dec_kernel<3, NB, true, true>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM8(3, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart, K - tns); \
             else klaunch(pdl, attn_dec_kernel<3, NB, false, true>, dim3(4, asmax), dim3(AD_NT), (size_t) AD_SMEM(3, NB), st, q_, kc, vc, ctx, K, asp, asmax, part_, ml_, posd, pos, pstart, K - tns); }
@@ -4082,9 +4082,9 @@ struct Engine {
         if (aw2_hpb == 6) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&aw2_occ, attn_wide2_kernel<6>, 6 * 32, AW2_SMEM(6)));
         else CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&aw2_occ, attn_wide2_kernel<3>, 3 * 32, AW2_SMEM(3)));
     }
-    void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr, bool pdl = false) {
+    void attn(const float* q_, const float* g_, const half* kc, const half* vc, int pos, float* o_, int K, int pstart, const int* posd = nullptr, bool pdl = false, bool draft8 = false) {
         if (K == 1 && pstart && as_ver == 2 && mtp_part) {                  // MTP head: split over the context like the trunk's narrow steps
-            attn_split(kc, vc, 1, posd, pos, pdl, q_, mtp_part, mtp_ml, pstart);
+            attn_split(kc, vc, 1, posd, pos, pdl, q_, mtp_part, mtp_ml, pstart, draft8);
             attn_split_combine<<<24, 256, 0, st>>>(mtp_part, mtp_ml, g_, o_, posd, pos, asp, asmax);
         } else if (kv8 && (K <= 8 || pstart)) { fprintf(stderr, "tritrun: TR_KV8 attention path not supported (K %d, pstart %d)\n", K, pstart); abort(); }
         else if (K == 1) klaunch(pdl, attn_kernel<1>, dim3(24, 1), dim3(256), 0, st, q_, g_, kc, vc, ctx, pos, o_, K, pstart, posd);
@@ -4251,7 +4251,7 @@ struct Engine {
         else q4mv_kernel<4><<<dim3((nr + 63) / 64, (K + 3) / 4), 512, 0, st>>>(m.nib, m.sc, x, y, m.rows, r0, m.nblk, ystride, K);
     }
     // MTP K/V rows for K consecutive tokens: (embedding of toks[k], h[k]) at positions pos..pos+K-1.  Uses trunk scratch, no extra VRAM
-    void mtp_catchup(const float* h, const int* toks, int K, int pos, const unsigned char* rows = nullptr) {
+    void mtp_catchup(const float* h, const int* toks, int K, int pos, const unsigned char* rows = nullptr, bool draft8 = false) {
         if (K <= 0) return;
         kv_ensure(pos + K);
         Mtp& m = mtp;
@@ -4263,7 +4263,7 @@ struct Engine {
         q4mv(m.eh, cat, y0, D_MODEL, K);
         norm(y0, nullptr, nullptr, m.attn_norm, yn, D_MODEL, K);
         q4mv(m.qkv, yn, ykv, 2048, K, 12288, 2048);
-        attn_prep_kernel<1><<<dim3(8, K), 256, 0, st>>>(ykv - 12288, 1, 2048, m.qnorm, m.knorm, m.Q, m.gateb, m.kc, m.vc, ctx, pos, rope_base, 24, nullptr, 1 << 30, (int) kv8);
+        attn_prep_kernel<1><<<dim3(8, K), 256, 0, st>>>(ykv - 12288, 1, 2048, m.qnorm, m.knorm, m.Q, m.gateb, m.kc, m.vc, ctx, pos, rope_base, 24, nullptr, 1 << 30, (int) (kv8 || draft8));
     }
     int mtp_row(const float* h, int tok, int pos, bool draft) {
         Mtp& m = mtp;
