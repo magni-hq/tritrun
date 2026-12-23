@@ -1,6 +1,11 @@
 """CPU scheduling tests. No inference or CUDA arithmetic."""
+import io
+import json
 import unittest
-from bench.ragged_equal import check
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import patch
+
+from bench.ragged_equal import check, main
 
 
 class Recorder:
@@ -55,6 +60,65 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(e.calls[0][0][-97:], [0]*97)
         self.assertEqual(e.calls[0][1][-97:], list(range(1024, 1121)))
         self.assertTrue(row["equal"])
+
+    def test_mixed_full_pool(self):
+        e = Recorder()
+        for prefix in (128, 8192):
+            with self.subTest(prefix=prefix):
+                e.calls.clear()
+                row = check(e, 128, mixed=True, prefix=prefix)
+                self.assertEqual(row["step_widths"], [128, 128, 128, 128, 64])
+                self.assertEqual(row["actual"], row["reference"])
+                self.assertEqual(len(row["reference"]), 128)
+                self.assertTrue(all(len(ids) == 5 for ids in row["actual"]))
+                lengths = [1, 31, 32, 33, 63, 64, 127, 128, *range(129, 248)]
+                self.assertEqual(row["lengths"], lengths + [prefix + 64])
+                slots = list(range(127, -1, -1))
+                self.assertEqual(e.calls[0], (slots[:64] + [0] * 64,
+                                              lengths[:64] + list(range(prefix, prefix + 64))))
+                positions = lengths + [prefix + 64]
+                for tick in range(1, 4):
+                    positions = [p + int(tick > 1 or i < 64) for i, p in enumerate(positions)]
+                    self.assertEqual(e.calls[tick], (slots[tick:] + slots[:tick],
+                                                     positions[tick:] + positions[:tick]))
+                self.assertEqual(e.calls[-1], (slots[64:], [p + 1 for p in positions[64:]]))
+
+    def test_corrupt_resumed_slot(self):
+        for tick, slot, index in ((2, 63, 1), (5, 1, 4), (5, 0, 4)):
+            class Broken(Recorder):
+                def batch_step(self, *args):
+                    tokens = super().batch_step(*args)
+                    if len(self.calls) == tick:
+                        tokens[self.calls[-1][0].index(slot)] += 1
+                    return tokens
+
+            with self.subTest(tick=tick, slot=slot), self.assertRaises(AssertionError) as err:
+                check(Broken(), 128, mixed=True)
+            failure = err.exception.args[0]
+            self.assertEqual((failure["slot"], failure["output_index"]), (slot, index))
+
+    def test_full_pool_cli(self):
+        with patch("bench.ragged_equal.Engine") as engine:
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                main(["model", "--mixed-128"])
+            self.assertEqual(err.exception.code, 2)
+            engine.assert_not_called()
+            for extra in ([], ["--mixed-128"]):
+                with self.subTest(extra=extra), redirect_stdout(io.StringIO()) as output:
+                    engine.reset_mock()
+                    recorder = Recorder()
+                    engine.return_value = recorder
+                    with patch.object(recorder, "batch_init", create=True) as init:
+                        main(["model", "--users", "128", "--prefix", "8192", *extra])
+                        init.assert_called_once_with(128)
+                    engine.assert_called_once_with("model", ctx=8448, mtp=False)
+                    waves = [json.loads(s) for s in output.getvalue().splitlines()]
+                    expected = [(n, mixed) for n in (8, 16, 32, 64, 128)
+                                for mixed in (False, True) if n < 128 or not mixed or extra]
+                    self.assertEqual([(w["users"], w["mixed"]) for w in waves], expected)
+                    if extra:
+                        self.assertEqual(waves[-1]["lengths"][-1], 8256)
+                        self.assertEqual(waves[-1]["step_widths"], [128, 128, 128, 128, 64])
 
     def test_bad_last_prompt_prediction(self):
         class Broken(Recorder):

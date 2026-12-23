@@ -1,4 +1,8 @@
-"""PYTHONPATH=. python3 bench/ragged_equal.py MODEL --users 32"""
+"""PYTHONPATH=. python3 bench/ragged_equal.py MODEL --users 128 --mixed-128
+
+The extra wave keeps 128 slots resident while a 64-token prompt tail
+shares the first call with 64 decoders. The other 63 resume next call.
+"""
 import argparse
 import json
 
@@ -10,8 +14,9 @@ def check(engine, users, mixed=False, steps=5, prefix=128):
     # the order of active streams after every decode.
     lengths = [1, 31, 32, 33, 63, 64, 127, 128] + list(range(129, 129 + users - 8))
     slots = list(reversed(range(users)))
+    decoders = 64 if users == 128 else users - 1
     if mixed:
-        lengths[-1] = prefix + 129 - users
+        lengths[-1] = prefix + 128 - decoders
     prompts, refs = [], []
     for i, length in enumerate(lengths):
         ids = engine.tok.encode(f"{i}: Describe a lighthouse in winter. ")
@@ -43,7 +48,10 @@ def check(engine, users, mixed=False, steps=5, prefix=128):
     widths = []
     while any(len(stream) < steps for stream in actual):
         tokens, owners, positions, outputs = [], [], [], []
-        for i in order:
+        active = order
+        if mixed and not widths:
+            active = order[:decoders] + [users - 1]
+        for i in active:
             if len(actual[i]) == steps:
                 continue
             if actual[i]:
@@ -67,13 +75,17 @@ def check(engine, users, mixed=False, steps=5, prefix=128):
                 step_widths=widths, reference=refs, actual=actual, equal=actual == refs)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
     parser.add_argument("--users", type=int, choices=(8, 16, 32, 64, 128), default=8)
     parser.add_argument("--prefix", type=int, default=128,
                         help="whole 128-token chunks before the last mixed prompt chunk")
-    args = parser.parse_args()
+    parser.add_argument("--mixed-128", action="store_true",
+                        help="include the 128-slot pause and resume wave with --users 128")
+    args = parser.parse_args(argv)
+    if args.mixed_128 and args.users != 128:
+        parser.error("--mixed-128 requires --users 128")
     if args.prefix < 128 or args.prefix % 128:
         parser.error("prefix must be a positive multiple of 128")
     engine = Engine(args.model, ctx=max(1280, args.prefix+256), mtp=False)
@@ -81,5 +93,9 @@ if __name__ == "__main__":
     for n in (8, 16, 32, 64, 128):
         if n <= args.users:
             print(json.dumps(check(engine, n)), flush=True)
-            if n < 128:
+            if n < 128 or args.mixed_128:
                 print(json.dumps(check(engine, n, mixed=True, prefix=args.prefix)), flush=True)
+
+
+if __name__ == "__main__":
+    main()
