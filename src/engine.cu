@@ -4460,6 +4460,10 @@ int tr_batch_init(void* p, int capacity) {
 int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next, float* logits) {
     return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;
 }
+// Only entries at the end of each contiguous slot run are defined in next[K].
+int tr_batch_step_ends(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next) {
+    return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, nullptr, false, true) : -1;
+}
 int tr_batch_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
     if (!p || K < 1 || K > KMAX || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;
     int slots[KMAX], positions[KMAX];

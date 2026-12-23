@@ -91,6 +91,8 @@ class Engine:
         lib.tr_batch_init.argtypes = [ctypes.c_void_p, ctypes.c_int]
         lib.tr_batch_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ip, ip, ip,
                                       ctypes.POINTER(ctypes.c_float)]
+        if hasattr(lib, "tr_batch_step_ends"):
+            lib.tr_batch_step_ends.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ip, ip, ip]
         lib.tr_batch_prefill.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ip]
         rc = lib.tr_batch_init(self.h, capacity)
         if rc == -2:
@@ -109,6 +111,12 @@ class Engine:
         """One contiguous run per slot. Position zero starts a fresh sequence."""
         return self._batch_step(tokens, slots, positions, False)
 
+    def batch_step_ends(self, tokens, slots, positions):
+        """Advance all rows, returning IDs at slot run ends and None elsewhere."""
+        ids = self._batch_step(tokens, slots, positions, False, ends_only=True)
+        return [tok if i + 1 == len(ids) or slots[i] != slots[i+1] else None
+                for i, tok in enumerate(ids)]
+
     def batch_step_logits(self, tokens, slots, positions):
         """Advance the same state as batch_step and return a NumPy float32 matrix."""
         return self._batch_step(tokens, slots, positions, True)
@@ -117,7 +125,7 @@ class Engine:
         """Advance once and return both native greedy IDs and float32 logits."""
         return self._batch_step(tokens, slots, positions, True, return_ids=True)
 
-    def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False):
+    def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False, ends_only=False):
         n = len(tokens)
         if not hasattr(self, "capacity") or not 1 <= n <= 128 or n != len(slots) or n != len(positions):
             raise ValueError("initialize batch and supply 1..128 aligned rows")
@@ -128,8 +136,10 @@ class Engine:
             self.lib.tr_vocab.argtypes = [ctypes.c_void_p]
             scores = np.empty((n, self.lib.tr_vocab(self.h)), dtype=np.float32)
             ptr = scores.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        if self.lib.tr_batch_step(self.h, n, self._batch_array(tokens), self._batch_array(slots),
-                                  self._batch_array(positions), out, ptr):
+        args = (self.h, n, self._batch_array(tokens), self._batch_array(slots),
+                self._batch_array(positions), out)
+        ends = getattr(self.lib, "tr_batch_step_ends", None) if ends_only and not logits else None
+        if (ends(*args) if ends is not None else self.lib.tr_batch_step(*args, ptr)):
             raise ValueError("invalid batch token, slot, position, width or run order")
         if not logits:
             return list(out)

@@ -36,7 +36,7 @@ int batch_init(int capacity) {
 }
 
 int batch_step(int K, const int* tokens, const int* slots, const int* positions,
-               int* next, float* logits, bool last_only = false) {
+               int* next, float* logits, bool last_only = false, bool ends_only = false) {
     if (!tokens || !slots || !positions || !next || K < 1 || K > kmax) return -1;
     auto updated = lengths;
     const int end = plan_rows(K, tokens, slots, positions, n_vocab, ctx, updated);
@@ -49,9 +49,12 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
         for (int i = 0; i < K; ) {
             const int n = stream_tile(slots + i, K - i, exact_grid ? KMAX : 8);
             const int limit = 1 + *std::max_element(positions + i, positions + i + n);
-            batch_forward(n, tokens + i, slots + i, positions + i, next + i,
+            const bool prompt = n > 1 && slots[i] == slots[i+1];
+            // Match isolated prefill when only the final prediction is consumed.
+            const bool tail = ends_only && prompt && logit_rows(n) == 1;
+            batch_forward(n, tokens + i, slots + i, positions + i, next + i + (tail ? n - 1 : 0),
                           logits ? logits + (size_t) i * n_vocab : nullptr,
-                          limit, n > 1 && slots[i] == slots[i+1], false);
+                          limit, prompt, tail);
             i += n;
         }
     } else {
