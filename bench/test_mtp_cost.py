@@ -74,6 +74,7 @@ class CostTests(unittest.TestCase):
         lib = Mock()
         lib.tr_batch_mtp_probe.side_effect = probe
         lib.tr_batch_mtp_prefill.return_value = 0
+        lib.tr_batch_mtp_prefill_prefix.return_value = 0
         e = SimpleNamespace(lib=lib, capacity=2, ctx=2048, h=None,
                             _batch_array=list, batch_step=Mock(return_value=[8]))
         mtp = BatchMTP(e, adaptive=True)
@@ -85,6 +86,9 @@ class CostTests(unittest.TestCase):
         self.assertFalse(mtp.off)
         self.assertEqual(mtp.step([4, 5], [0, 1], [1025, 1024]), [[5], [6]])
         self.assertEqual(mtp.costs[(2, 11, 1)].plain, 0.05)
+        mtp.prefill_prefix([2], 1, 1025)
+        mtp.defer_join(1)
+        self.assertFalse(mtp.prefilling)
         self.assertEqual(mtp.step([5], [0], [1026]), [[8]])
         self.assertEqual(mtp.off, {0})
         self.assertEqual((mtp.drafted, mtp.accepted), (0, 0))

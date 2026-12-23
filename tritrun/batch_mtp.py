@@ -67,6 +67,10 @@ class BatchMTP:
             self.off.discard(slot)
         return out.value
 
+    def defer_join(self, slot):
+        """Ignore this prompt as a source of new decode rows for this step."""
+        self.prefilling.discard(slot)
+
     def step(self, tokens, slots, positions):
         """Return one or two verified tokens per slot. Require two free output positions.
 
