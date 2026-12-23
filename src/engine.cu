@@ -2910,19 +2910,26 @@ __device__ __forceinline__ void mma_s8c(int (&D)[4], const u32 (&Af)[4], const u
     asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(D[2]), "+r"(D[3]) : "r"(Af[3]), "r"(b1));
 #endif
 }
-template <int RT, bool GT, int Tiles = 1, bool Fixed = false, bool Pad = false, bool Packed = false>
+template <int RT, bool GT, int Tiles = 1, bool Fixed = false, bool Pad = false, bool Packed = false, int Shape = 0>
 __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
                                                          const int in_G, const int in_parts, const int in_yrows, const int total, const ssq_t* ssq, const GateArgs ga, const int in_WG, const int GR) {
     // A full feed-forward window covers ten groups per partition.
     static_assert(!Fixed || (!Pad && RT == 1 && !GT));
     static_assert(!Pad || Tiles == 2);
-    const int G = Fixed ? 40 : in_G, parts = Fixed ? 4 : in_parts;
-    const int yrows = Fixed ? 34816 : in_yrows, WG = Fixed ? 10 : in_WG;
+    // Packed input, gate, output and down projections retain their original
+    // partition boundaries, including uneven down partitions.
+    constexpr bool Shaped = Shape != 0;
+    static_assert(!Shaped || (Packed && !Fixed && !Pad && RT == 1 && Shape >= 1 && Shape <= 4));
+    const int G = Fixed ? 40 : !Shaped ? in_G : Shape == 4 ? 136 : Shape == 3 ? 48 : 40;
+    const int parts = Fixed ? 4 : !Shaped ? in_parts : Shape >= 3 ? 24 : 8;
+    const int yrows = Fixed ? 34816 : !Shaped ? in_yrows : Shape >= 3 ? 5120 : Shape == 2 ? 16384 : 14336;
+    const int WG = Fixed ? 10 : !Shaped ? in_WG : (G + parts - 1) / parts;
+    if constexpr (Shape >= 3) ssq = nullptr;
     // Only unfused projections use multiple tiles. The gate has a separate
     // launch for batches above eight rows. Each tile keeps the narrow scales.
     static_assert(Tiles == 1 || (Tiles == 2 && !GT && RT == 1));
     const int start = 8 * Tiles * blockIdx.z;
-    const int K = Fixed ? 8 * Tiles : min(8 * Tiles, total - start);
+    const int K = Fixed || Shaped ? 8 * Tiles : min(8 * Tiles, total - start);
     A += start * G * (Packed ? 160 : 128);
     d8 += start * G * 4;
     sa += start * G * 4;
@@ -2974,15 +2981,19 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
     }
     pdl_wait();                                                 // the first weights are requested before the previous kernel is done
     // A nested unrolled loop changes the narrow scale loads on Blackwell.
-    float ir[Tiles][2];
-    if constexpr (Tiles == 1) {
+    constexpr bool Transpose = Shaped && Tiles == 1;
+    // Defer the inverse on specialized packed projections to keep it out of the fragment loop.
+    float early[Tiles][2];
+    if constexpr (!Shaped) {
+        if constexpr (Tiles == 1) {
 #pragma unroll
-        for (int v = 0; v < 2; ++v) ir[0][v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
-    } else {
+            for (int v = 0; v < 2; ++v) early[0][v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
+        } else {
 #pragma unroll
-        for (int tile = 0; tile < Tiles; ++tile)
+            for (int tile = 0; tile < Tiles; ++tile)
 #pragma unroll
-            for (int v = 0; v < 2; ++v) ir[tile][v] = (ssq && tile * 8 + 2 * tq + v < K) ? ssq_rms_inv(ssq[tile * 8 + 2 * tq + v], D_MODEL) : 1.0f;
+                for (int v = 0; v < 2; ++v) early[tile][v] = (ssq && tile * 8 + 2 * tq + v < K) ? ssq_rms_inv(ssq[tile * 8 + 2 * tq + v], D_MODEL) : 1.0f;
+        }
     }
     float acc[Tiles][RT][2][4];
 #pragma unroll
@@ -2994,8 +3005,10 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
 #pragma unroll
                 for (int p = 0; p < 4; ++p) acc[tile][j][f][p] = 0.0f;
     uint4 (*stg)[2][2][16] = sD[wp];
-    for (int x0 = g0; x0 < g1; x0 += WG) {
-        const int nw = min(WG, g1 - x0);
+    // The single-tile down projection fits all five or six groups at once.
+    constexpr bool SingleWindow = Shape == 4 && Tiles == 1;
+    for (int x0 = g0; SingleWindow || x0 < g1; x0 += WG) {
+        const int nw = SingleWindow ? g1 - g0 : min(WG, g1 - x0);
         if (x0 != g0) __syncthreads();                          // the previous window has been read
         if constexpr (Packed) {
             for (int i = tid; i < Tiles * nw * MMA_GB; i += 256)
@@ -3033,10 +3046,26 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
             const bool more = g + 1 < g1;
             u32 lo[RT][4], hi[RT][4], l2[RT][4], c6[RT];
             float dhv[RT];
+            if constexpr (Transpose) {
+                // Exchange bytes 0..15 once before decoding five planes in fragment order.
+                __syncwarp();
 #pragma unroll
-            for (int j = 0; j < RT; ++j)
+                for (int j = 0; j < RT; ++j)
+                    stg[j][0][lane >> 4][lane & 15] = make_uint4(w[j][0], w[j][1], w[j][2], w[j][3]);
+                __syncwarp();
 #pragma unroll
-                for (int q = 0; q < 4; ++q) { lo[j][q] = w[j][q] & 0x00FF00FFu; hi[j][q] = (w[j][q] >> 8) & 0x00FF00FFu; }
+                for (int j = 0; j < RT; ++j) {
+                    u32 v[4];
+                    ldsm_x4(v, &stg[j][0][lane >> 4][lane & 15]);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) { lo[j][r] = v[r] & 0x00FF00FFu; hi[j][r] = (v[r] >> 8) & 0x00FF00FFu; }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < RT; ++j)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) { lo[j][q] = w[j][q] & 0x00FF00FFu; hi[j][q] = (w[j][q] >> 8) & 0x00FF00FFu; }
+            }
             if (more) {                                         // next group's bytes 0..15 (the ones of this group are in lo / hi now)
 #pragma unroll
                 for (int j = 0; j < RT; ++j)
@@ -3062,27 +3091,57 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
                             for (int q2 = 4; q2 < 7; ++q2) w[j][q2] = Wn[q2 * CH + 32 * j];
                     }
                 }
-                __syncwarp();                                   // the previous sub-block's fragments have been read
+                u32 upper[RT][4];
+                if constexpr (Transpose) {
+                    // q=2 uses the untouched half of staging. q=3 reuses both halves.
+                    if (q == 3) __syncwarp();
 #pragma unroll
-                for (int j = 0; j < RT; ++j) {
-                    uint4 v0, v1;
-                    if (q < 2) {                                // steps 2q, 2q + 1 of bytes 0..15: record words 8q .. 8q + 7
-                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
-                        DIGIT_STEP(lo[j][0], hi[j][0], v1.x) DIGIT_STEP(lo[j][1], hi[j][1], v1.y) DIGIT_STEP(lo[j][2], hi[j][2], v1.z) DIGIT_STEP(lo[j][3], hi[j][3], v1.w)
-                    } else if (q == 2) {                        // step 4 of bytes 0..15 (words 16..19); steps 0, 1 of bytes 16..23 (words 20..23)
-                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
-                        DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y) DIGIT_STEP(l2[j][0], l2[j][1], v1.z) DIGIT_STEP(l2[j][2], l2[j][3], v1.w)
-                    } else {                                    // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
-                        DIGIT_STEP(l2[j][0], l2[j][1], v0.x) DIGIT_STEP(l2[j][2], l2[j][3], v0.y) DIGIT_STEP(l2[j][0], l2[j][1], v0.z) DIGIT_STEP(l2[j][2], l2[j][3], v0.w)
-                        DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y)
-                        u32 c = c6[j];
-                        const u32 t0 = c * 3u; c = t0 & 0x00FF00FFu; const u32 t1 = c * 3u; c = t1 & 0x00FF00FFu; const u32 t2 = c * 3u; c = t2 & 0x00FF00FFu; const u32 t3 = c * 3u;
-                        v1.z = __byte_perm(t0, t1, 0x7531); v1.w = __byte_perm(t2, t3, 0x7531);   // elements 120..127 in natural order
+                    for (int j = 0; j < RT; ++j) {
+                        uint4 v0, v1;
+                        if (q == 2) {
+                            DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y) DIGIT_STEP(l2[j][0], l2[j][1], v1.z) DIGIT_STEP(l2[j][2], l2[j][3], v1.w)
+                        } else if (q == 3) {                         // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v0.x) DIGIT_STEP(l2[j][2], l2[j][3], v0.y) DIGIT_STEP(l2[j][0], l2[j][1], v0.z) DIGIT_STEP(l2[j][2], l2[j][3], v0.w)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y)
+                            u32 c = c6[j];
+                            const u32 t0 = c * 3u; c = t0 & 0x00FF00FFu; const u32 t1 = c * 3u; c = t1 & 0x00FF00FFu; const u32 t2 = c * 3u; c = t2 & 0x00FF00FFu; const u32 t3 = c * 3u;
+                            v1.z = __byte_perm(t0, t1, 0x7531); v1.w = __byte_perm(t2, t3, 0x7531);   // elements 120..127 in natural order
+                        }
+                        if (q == 2) stg[j][1][lane >> 4][lane & 15] = v1;
+                        if (q == 3) {
+                            stg[j][lane >> 4][0][lane & 15] = v0;
+                            stg[j][lane >> 4][1][lane & 15] = v1;
+                        }
                     }
-                    stg[j][lane >> 4][0][lane & 15] = v0;
-                    stg[j][lane >> 4][1][lane & 15] = v1;
+                    if (q >= 2) __syncwarp();
+                    if (q == 2) {
+#pragma unroll
+                        for (int j = 0; j < RT; ++j)
+                            ldsm_x4(upper[j], &stg[j][1][lane >> 4][lane & 15]);
+                    }
+                } else {
+                    __syncwarp();                                   // the previous sub-block's fragments have been read
+#pragma unroll
+                    for (int j = 0; j < RT; ++j) {
+                        uint4 v0, v1;
+                        if (q < 2) {                                // steps 2q, 2q + 1 of bytes 0..15: record words 8q .. 8q + 7
+                            DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
+                            DIGIT_STEP(lo[j][0], hi[j][0], v1.x) DIGIT_STEP(lo[j][1], hi[j][1], v1.y) DIGIT_STEP(lo[j][2], hi[j][2], v1.z) DIGIT_STEP(lo[j][3], hi[j][3], v1.w)
+                        } else if (q == 2) {                        // step 4 of bytes 0..15 (words 16..19); steps 0, 1 of bytes 16..23 (words 20..23)
+                            DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y) DIGIT_STEP(l2[j][0], l2[j][1], v1.z) DIGIT_STEP(l2[j][2], l2[j][3], v1.w)
+                        } else {                                    // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v0.x) DIGIT_STEP(l2[j][2], l2[j][3], v0.y) DIGIT_STEP(l2[j][0], l2[j][1], v0.z) DIGIT_STEP(l2[j][2], l2[j][3], v0.w)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y)
+                            u32 c = c6[j];
+                            const u32 t0 = c * 3u; c = t0 & 0x00FF00FFu; const u32 t1 = c * 3u; c = t1 & 0x00FF00FFu; const u32 t2 = c * 3u; c = t2 & 0x00FF00FFu; const u32 t3 = c * 3u;
+                            v1.z = __byte_perm(t0, t1, 0x7531); v1.w = __byte_perm(t2, t3, 0x7531);   // elements 120..127 in natural order
+                        }
+                        stg[j][lane >> 4][0][lane & 15] = v0;
+                        stg[j][lane >> 4][1][lane & 15] = v1;
+                    }
+                    __syncwarp();
                 }
-                __syncwarp();
                 if ((q & 1) == 0) {
 #pragma unroll
                     for (int tile = 0; tile < Tiles; ++tile) {
@@ -3097,7 +3156,20 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
 #pragma unroll
                     for (int f = 0; f < 2; ++f) {
                         u32 Af[4]; int D[4];
-                        ldsm_x4(Af, &stg[j][f][lane >> 4][lane & 15]);
+                        if constexpr (Transpose) {
+                            if (q == 3) ldsm_x4(Af, &stg[j][f][lane >> 4][lane & 15]);
+                            else {
+#pragma unroll
+                                for (int r = 0; r < 2; ++r) {
+                                    const int idx = 2 * f + r;
+                                    DIGIT_STEP(lo[j][idx], hi[j][idx], Af[r])
+                                    if (q < 2) { DIGIT_STEP(lo[j][idx], hi[j][idx], Af[r + 2]) }
+                                    else Af[r + 2] = upper[j][idx];
+                                }
+                            }
+                        } else {
+                            ldsm_x4(Af, &stg[j][f][lane >> 4][lane & 15]);
+                        }
 #pragma unroll
                         for (int tile = 0; tile < Tiles; ++tile) {
                             const u32 b0 = (q & 1) ? bv[tile].z : bv[tile].x, b1 = (q & 1) ? bv[tile].w : bv[tile].y;
@@ -3119,7 +3191,21 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
                     }
             }
         }
+        if constexpr (SingleWindow) break;
     }
+    float late[Tiles][2];
+    if constexpr (Shaped) {
+        if constexpr (Tiles == 1) {
+#pragma unroll
+            for (int v = 0; v < 2; ++v) late[0][v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
+        } else {
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile)
+#pragma unroll
+                for (int v = 0; v < 2; ++v) late[tile][v] = (ssq && tile * 8 + 2 * tq + v < K) ? ssq_rms_inv(ssq[tile * 8 + 2 * tq + v], D_MODEL) : 1.0f;
+        }
+    }
+    const auto& inverse = Shaped ? late : early;
     if (MVM_TRIG) pdl_launch();                                    // the successor may launch while the results are stored
 #pragma unroll
     for (int tile = 0; tile < Tiles; ++tile)
@@ -3130,7 +3216,7 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                     const int tok = tile * 8 + 2 * tq + (p & 1);
-                    if (tok < K) Y[((size_t) tok * parts + part) * yrows + wrow + 32 * j + 16 * f + gq + 8 * (p >> 1)] = acc[tile][j][f][p] * ir[tile][p & 1];
+                    if (tok < K) Y[((size_t) tok * parts + part) * yrows + wrow + 32 * j + 16 * f + gq + 8 * (p >> 1)] = acc[tile][j][f][p] * inverse[tile][p & 1];
                 }
 }
 
@@ -3895,14 +3981,27 @@ struct Engine {
             if (packed_grid(K)) {
                 const bool fixed = mma_wg >= (K == 8 ? 10 : 20) && G == 40 && parts == 4 && yrows == 34816;
                 const int window = std::min(wg, mma_wg / 2);
-#define PACKED_GO(GT_, T_, FIX_, WG_) klaunch(true, mvm_mma_kernel<1, GT_, T_, FIX_, false, true>, \
+#define PACKED_GO(GT_, T_, FIX_, WG_, S_) klaunch(true, mvm_mma_kernel<1, GT_, T_, FIX_, false, true, S_>, \
                     dim3(nb, parts + ga.gy, K / (8 * T_)), dim3(256), T_ * WG_ * MMA_GB * 16, \
                     st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, WG_, gr)
-                if (ga.gy) PACKED_GO(true, 1, false, wg);
-                else if (fixed && K == 8) PACKED_GO(false, 1, true, 10);
-                else if (fixed) PACKED_GO(false, 2, true, 10);
-                else if (K == 8) PACKED_GO(false, 1, false, wg);
-                else PACKED_GO(false, 2, false, window);
+                const bool specialize = cc == 103 && (K == 8 || K == 32 || K == 64 || K == 128);
+                if (specialize && G == 40 && parts == 8 && ss && !ga.gy && yrows == 14336) {
+                    if (K == 8) PACKED_GO(false, 1, false, 5, 1);
+                    else PACKED_GO(false, 2, false, 5, 1);
+                } else if (specialize && G == 40 && parts == 8 && ss && bool(ga.gy) == (K == 8) && yrows == 16384) {
+                    if (K == 8) PACKED_GO(true, 1, false, 5, 2);
+                    else PACKED_GO(false, 2, false, 5, 2);
+                } else if (specialize && G == 48 && parts == 24 && !ss && !ga.gy && yrows == 5120) {
+                    if (K == 8) PACKED_GO(false, 1, false, 2, 3);
+                    else PACKED_GO(false, 2, false, 2, 3);
+                } else if (specialize && G == 136 && parts == 24 && !ss && !ga.gy && yrows == 5120) {
+                    if (K == 8) PACKED_GO(false, 1, false, 6, 4);
+                    else PACKED_GO(false, 2, false, 6, 4);
+                } else if (ga.gy) PACKED_GO(true, 1, false, wg, 0);
+                else if (fixed && K == 8) PACKED_GO(false, 1, true, 10, 0);
+                else if (fixed) PACKED_GO(false, 2, true, 10, 0);
+                else if (K == 8) PACKED_GO(false, 1, false, wg, 0);
+                else PACKED_GO(false, 2, false, window, 0);
 #undef PACKED_GO
                 if (K > 8) ++paired_launches;
                 ++packed_launches;
