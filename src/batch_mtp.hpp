@@ -2,6 +2,10 @@
 // target rows on the narrow path and allocate rollback space once per tile.
 static constexpr int pair_width = 4;
 static constexpr size_t conv_words = 3 * QKV, state_words = 48 * 128 * 128;
+static_assert(pair_width == RestoreRows::width && conv_words == RestoreSpan::conv &&
+              state_words == RestoreSpan::gdn);
+RestoreLayers restore_layers;
+bool tile_restore = false;
 bool verifying_pairs = false;
 std::vector<float*> pair_backup;
 std::vector<int> pair_lengths;
@@ -26,10 +30,17 @@ int pair_init() {
     pair_v = reinterpret_cast<half*>(base); base += kv;
     pair_hidden = base; base += cap * D_MODEL;
     pair_lengths.resize(cap);
+    int recurrent = 0;
     for (auto& l : batch_layers) {
         pair_backup.push_back(l.recr ? base : nullptr);
-        if (l.recr) base += pair_width * (conv_words + state_words);
+        if (!l.recr) continue;
+        if (recurrent < RestoreLayers::count)
+            restore_layers.layer[recurrent] = {base, l.conv[0], l.gdn[0]};
+        ++recurrent;
+        base += pair_width * (conv_words + state_words);
     }
+    const char* opt = getenv("TR_BATCH_RESTORE");
+    tile_restore = opt && atoi(opt) == 1 && recurrent == RestoreLayers::count;
     pair_work = base;
     return 0;
 }
@@ -117,6 +128,7 @@ int pair_step(int B, const int* ids, const int* slots, const int* pos, int* pair
         verifying_pairs = true;
         batch_forward(2*n, t, ss, pp, pairs, nullptr, end, false, false);
         verifying_pairs = false;
+        RestoreRows rejected;
         for (int i = 0; i < n; ++i) {
             const int s = slots[i], accepted = draft[i] == pairs[2*i];
             counts[i] = 1 + accepted;
@@ -125,7 +137,8 @@ int pair_step(int B, const int* ids, const int* slots, const int* pos, int* pair
                 pairs[2*i+1] = -1;
                 // Attention reads only the committed prefix. Recurrent state
                 // needs the intermediate result from before the rejected row.
-                for (size_t j = 0; j < batch_layers.size(); ++j) if (float* p = pair_backup[j]) {
+                if (tile_restore) rejected.add(i, s);
+                else for (size_t j = 0; j < batch_layers.size(); ++j) if (float* p = pair_backup[j]) {
                     auto& l = batch_layers[j];
                     pair_copy(l.conv[0] + s*conv_words, p + i*conv_words, conv_words);
                     pair_copy(l.gdn[0] + s*state_words, p + pair_width*conv_words + i*state_words, state_words);
@@ -133,6 +146,11 @@ int pair_step(int B, const int* ids, const int* slots, const int* pos, int* pair
             }
             pair_copy(pair_hidden + s*D_MODEL, hlast + (2*i+accepted)*D_MODEL);
             lengths[s] = pair_lengths[s] = pos[i] + counts[i];
+        }
+        // Restore before another tile can overwrite the shared prefix.
+        if (rejected.count) {
+            const dim3 grid(RestoreSpan::blocks, RestoreLayers::count, rejected.count);
+            restore_pairs<<<grid, RestoreSpan::threads, 0, st>>>(restore_layers, rejected);
         }
         B -= n; ids += n; slots += n; pos += n; pairs += 2*n; counts += n;
     }

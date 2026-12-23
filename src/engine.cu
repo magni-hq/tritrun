@@ -20,6 +20,7 @@
 #include <map>
 #include <type_traits>
 #include "batch_plan.hpp"
+#include "pair_restore.hpp"
 #include "gguf.hpp"
 #ifndef _WIN32
 #include <cuda.h>
