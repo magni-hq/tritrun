@@ -29,6 +29,26 @@ class StepCostTest(unittest.TestCase):
             self.assertEqual(r["projections"], 14)
             self.assertEqual(r["mvmA"], 1)
 
+    def test_unmeasured_width(self):
+        for k in (0, 2, 7, 9, 127, 129):
+            with self.subTest(k=k), self.assertRaises(ValueError):
+                list(summarize(io.StringIO(samples() + f"{k},0,stock,step,1\n")))
+
+    def test_single_row_gate_is_fused(self):
+        separate = "".join(f"1,{i},event,gate,1\n" for i in range(9))
+        with self.assertRaises(ValueError):
+            list(summarize(io.StringIO(samples() + separate)))
+
+    def test_event_duration_boundary(self):
+        # A CUDA event interval can round to zero even when the step is positive.
+        data = samples().replace(",event,attn,1\n", ",event,attn,0\n")
+        rows = list(summarize(io.StringIO(data)))
+        self.assertEqual([r["attn"] for r in rows], [0] * 6)
+        for bad in ("-1", "nan", "inf"):
+            invalid = data.replace(",event,attn,0\n", f",event,attn,{bad}\n", 1)
+            with self.subTest(ms=bad), self.assertRaises(ValueError):
+                list(summarize(io.StringIO(invalid)))
+
     def test_unexpected_series(self):
         data = samples()
         for op in ("rows", "projections", "conv+gdn", "batch_attention", "unknown"):
