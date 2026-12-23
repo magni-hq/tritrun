@@ -275,7 +275,10 @@ uses a fixed window of ten groups per partition when it fits. These
 paths preserve 32-element activation scales and the
 partition reduction order. Single-stream prompt chunks use the original
 prefill path. Set `TR_MMA_TILES=1` before startup to disable both optimizations.
-`TR_MMA_TILES=2` selects aligned pairing alone on SM 9.0 or 10.3.
+`TR_MMA_TILES=2` selects aligned pairing alone on SM 7.5, 8.6, 8.9, 9.0, 10.3 and 12.0.
+Pairing on SM 7.5, 8.6, 8.9 and 12.0 is experimental. Check it on the
+target GPU before timing it with
+`PYTHONPATH=. TR_BATCH_EXACT=1 TR_MMA_TILES=2 python3 bench/paired_grid.py MODEL`.
 
 To check the B300 default, run
 `PYTHONPATH=. TR_BATCH_EXACT=1 python3 bench/paired_grid.py MODEL`.

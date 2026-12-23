@@ -3842,7 +3842,8 @@ struct Engine {
                 const char* value = getenv("TR_MMA_TILES");
                 return value ? (atoi(value) == 2 ? 2 : 1) : 0;
             }();
-            const bool paired = tiles ? tiles == 2 : cc == 103;
+            const bool aligned_target = cc == 75 || cc == 86 || cc == 89 || cc == 90 || cc == 103 || cc == 120;
+            const bool paired = tiles ? tiles == 2 && aligned_target : cc == 103;
             if (!tiles && cc == 103 && grid_decode() && !ga.gy && g_mma_rt == 1) {
                 if (G == 40 && parts == 4 && yrows == 34816) {
                     if (K == 8 && mma_wg >= 10) {
@@ -3865,7 +3866,7 @@ struct Engine {
                     return;
                 }
             }
-            if (paired && (cc == 90 || cc == 103) && grid_decode() && K % 16 == 0 && !ga.gy && g_mma_rt == 1) {
+            if (paired && grid_decode() && K % 16 == 0 && !ga.gy && g_mma_rt == 1) {
                 const int window = std::min(wg, mma_wg / 2);
                 klaunch(true, mvm_mma_kernel<1, false, 2>, dim3(nb, parts, K / 16), dim3(256),
                         (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, window, gr);
