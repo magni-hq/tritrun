@@ -41,7 +41,9 @@ static const int CH = 1024;            // rows per chunk
 #define MVM_TRIG 1                     // where a narrow matmul lets its successor launch: 0 at the start, 1 after its main loop
 #endif
 static const int KREC = 8;             // tokens per step that can be rolled back
-#ifdef TR_PAIR_PREFILL
+#ifdef TR_QUAD_PREFILL
+static const int KMAX = 512;
+#elif defined(TR_PAIR_PREFILL)
 static const int KMAX = 256;
 #else
 static const int KMAX = 128;
@@ -1587,10 +1589,11 @@ __global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int p
 #endif
 template <int TT, int NTH, bool Pair = false>
 __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
-                                                       const float* S_in, float* S_out, float* out, int K, int a = 0, int b = 0) {
+                                                       const float* S_in, float* S_out, float* out, int K, int4 slots = {}) {
     if constexpr (Pair) {
         int row = blockIdx.z * K;
-        size_t off = (size_t) (blockIdx.z ? b : a) * 48 * 128 * 128;
+        int slot = blockIdx.z < 2 ? (blockIdx.z ? slots.y : slots.x) : (blockIdx.z == 2 ? slots.z : slots.w);
+        size_t off = (size_t) slot * 48 * 128 * 128;
         qkv += row * QKV;
         g_raw += row * GATE96;
         out += row * D_INNER;
@@ -4485,7 +4488,11 @@ int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int
     return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;
 }
 int tr_batch_prefill_pair(void* p, const int* tokens, int a, int b, int pos, int* next) {
-    return p ? ((Engine*) p)->prefill_pair(tokens, a, b, pos, next) : -1;
+    const int slots[] = {a, b};
+    return p ? ((Engine*) p)->prefill_group(tokens, slots, 2, pos, next) : -1;
+}
+int tr_batch_prefill_quad(void* p, const int* tokens, const int* slots, int pos, int* next) {
+    return p ? ((Engine*) p)->prefill_group(tokens, slots, 4, pos, next) : -1;
 }
 int tr_batch_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
     if (!p || K < 1 || K > KMAX || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;

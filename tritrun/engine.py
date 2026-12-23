@@ -146,6 +146,23 @@ class Engine:
             raise ValueError("invalid prompt pair or pair support disabled")
         return list(out) if emit else None
 
+    def batch_prefill_quad(self, prompts, slots, position=0, emit=True):
+        """Four independent 128-token chunks at one position. Requires -DTR_QUAD_PREFILL."""
+        if len(prompts) != 4 or any(len(p) != 128 for p in prompts):
+            raise ValueError("expected four 128-token chunks")
+        if len(slots) != 4 or len(set(slots)) != 4 or any(not 0 <= s < self.capacity for s in slots):
+            raise ValueError("expected four distinct allocated slots")
+        if not 0 <= position < 2**31:
+            raise ValueError("invalid position")
+        ip = ctypes.POINTER(ctypes.c_int)
+        fn = self.lib.tr_batch_prefill_quad
+        fn.argtypes = [ctypes.c_void_p, ip, ip, ctypes.c_int, ip]
+        out = (ctypes.c_int * 4)() if emit else None
+        tokens = self._batch_array([token for prompt in prompts for token in prompt])
+        if fn(self.h, tokens, self._batch_array(slots), position, out):
+            raise ValueError("invalid prompt group or quad support disabled")
+        return list(out) if emit else None
+
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""
         if not 0 <= slot < getattr(self, "capacity", 0) or not 1 <= len(tokens) <= 128 or not 0 <= position < self.ctx:

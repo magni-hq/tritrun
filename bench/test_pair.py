@@ -15,6 +15,25 @@ class PairTest(unittest.TestCase):
         self.e.lib = SimpleNamespace(tr_batch_prefill_pair=self.fn)
         self.p = [list(range(128)), list(range(128, 256))]
 
+    def test_quad(self):
+        prompts = [list(range(i, i+128)) for i in range(0, 512, 128)]
+        slots = [127, 9, 0, 64]
+        def run(_, tokens, ids, pos, out):
+            self.assertEqual(list(tokens), list(range(512)))
+            self.assertEqual(list(ids), slots)
+            self.assertEqual(pos, 128)
+            if out is not None:
+                out[:] = slots
+            return 0
+        fn = self.e.lib.tr_batch_prefill_quad = Mock(side_effect=run)
+        for bad in (slots[:3], [1, 2, 3, 1], [1, 2, 3, 128]):
+            with self.assertRaises(ValueError):
+                self.e.batch_prefill_quad(prompts, bad)
+        fn.assert_not_called()
+        self.assertEqual(self.e.batch_prefill_quad(prompts, slots, 128), slots)
+        self.assertIsNone(self.e.batch_prefill_quad(prompts, slots, 128, False))
+        self.assertIsNone(fn.call_args.args[-1])
+
     def test_order(self):
         def run(_, tokens, a, b, pos, out):
             self.assertEqual(list(tokens), list(range(256)))

@@ -28,5 +28,6 @@ void check() {
 int main() {
     check<128, 32>(); check<128, 64>(); check<128, 128>();
     check<256, 32>(); check<256, 64>(); check<256, 128>();
-    puts("All six wide layouts cover every activation piece exactly once.");
+    check<512, 32>(); check<512, 64>(); check<512, 128>();
+    puts("All nine wide layouts cover every activation piece exactly once.");
 }
