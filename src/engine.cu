@@ -3920,6 +3920,10 @@ struct Engine {
             && (K == 8 || (K >= 16 && K <= 128 && K % 16 == 0));
     }
     bool partial_grid(int K) const {
+        if (small_test())
+            return grid_decode() && g_mma_rt == 1 && !tile_override()
+                && (K == 9 || K == 15 || K == 25 || K == 31 || K == 33 || K == 40 ||
+                K == 41 || K == 47 || K == 49 || K == 56 || K == 57 || K == 63);
         return grid_decode() && cc == 103 && mma_wg >= 20 && g_mma_rt == 1 && !tile_override()
             && K % 16 != 0 && ((K >= 9 && K <= 15) || (K >= 25 && K <= 127));
     }
@@ -4010,7 +4014,11 @@ struct Engine {
 #define PARTIAL_GO(FIX_, WG_, S_) klaunch(true, mvm_mma_kernel<1, false, 2, FIX_, false, true, S_, (S_ != 0)>, \
                     dim3(nb, parts, (prefix + 15) / 16), dim3(256), WG_ * 2 * MMA_GB * 16, \
                     st, w, A_, d8_, sa_, y, G, parts, yrows, prefix, ss, ga, WG_, gr)
-                const bool specialize = K == 31 && cc == 103 && mma_wg >= 20 && !ga.gy;
+                bool specialize = cc == 103 && mma_wg >= 20;
+#if defined(TR_PACK_TEST) && defined(TR_PARTIAL_SHAPE_TEST)
+                specialize |= small_test() && (G + parts - 1) / parts <= mma_wg / 2;
+#endif
+                specialize = specialize && K == 31 && !ga.gy;
                 if (specialize && G == 40 && parts == 8 && ss && yrows == 14336)
                     PARTIAL_GO(false, 5, 1);
                 else if (specialize && G == 40 && parts == 8 && ss && yrows == 16384)
