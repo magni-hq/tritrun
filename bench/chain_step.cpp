@@ -7,7 +7,7 @@
 struct Engine {
     static constexpr int KMAX=128, D_MODEL=1, pair_width=4, prefix_capacity=6;
     static constexpr int conv_words=1, state_words=1, ctx=400, n_vocab=10000;
-    int verify_width=0, calls=0;
+    int verify_width=0, calls=0, forwards=0;
     bool verifying_pairs=false;
     float hidden[128], *pair_hidden=hidden, hlast[8], saved[12];
     struct Layer { float conv[1][128], gdn[1][128]; };
@@ -29,6 +29,7 @@ struct Engine {
     }
     void batch_forward(int k,const int* ids,const int* slots,const int* pos,int* out,
                        float*,int end,bool,bool) {
+        ++forwards;
         assert(verifying_pairs && k<=8 && k%verify_width==0);
         assert(end==1+*std::max_element(pos,pos+k));
         int prefix=0;
@@ -77,6 +78,8 @@ int main() {
         assert(e.pair_step(n,ids,slots,p,rows,counts,depth)==-1 && !e.calls);
         --p[n-1];
         assert(!e.pair_step(n,ids,slots,p,rows,counts,depth));
+        const int per=8/(depth+1), tiles=(n+per-1)/per;
+        assert(e.forwards==tiles && e.calls==depth*tiles);
         for(int i=0;i<n;++i) {
             int s=slots[i], a=e.match[s], last=p[i]+a;
             assert(counts[i]==a+1 && e.filled[s]==a);
@@ -86,6 +89,20 @@ int main() {
             for(int j=0;j<=depth;++j)
                 assert(rows[i*(depth+1)+j]==(j>a?-1:ids[i]+j+1+(j==a?500:0)));
             ++tested;
+        }
+    }
+    for(int depth=-1;depth<=5;++depth) {
+        const int w=depth+1;
+        for(int pos: {0,1,Engine::ctx-w,Engine::ctx-w+1})
+        for(int dup=0;dup<2;++dup) {
+            Engine e;
+            int slots[2]={3,dup?3:4},ids[2]={103,dup?103:104},p[2]={pos,pos},rows[16],counts[2];
+            e.lengths.assign(128,0);
+            for(int s: {3,4}) { e.lengths[s]=pos; e.hidden[s]=s; e.filled[s]=0; e.match[s]=0; }
+            e.pair_lengths=e.lengths;
+            const bool ok=depth>=1 && depth<=3 && pos>=1 && pos<=Engine::ctx-w && !dup;
+            assert(e.pair_step(2,ids,slots,p,rows,counts,depth)==(ok?0:-1));
+            assert(ok || (!e.calls && !e.forwards && e.lengths[3]==pos));
         }
     }
     printf("%d verified slot transitions\n",tested);
