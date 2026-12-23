@@ -7,10 +7,10 @@ from tritrun.batch_mtp import BatchMTP
 import tritrun.engine as runtime
 
 
-def check(e, prompts, n, prefix=False):
+def check(e, prompts, n, adaptive=False, prefix=False):
     users = len(prompts)
     refs = [e.generate(p, n, 0, [-2])[0] for p in prompts]
-    batch = BatchMTP(e)
+    batch = BatchMTP(e, adaptive=adaptive)
     if prefix and batch._prefix is None:
         raise RuntimeError("rebuild the library with draft prefix support")
     start = perf_counter()
@@ -52,6 +52,7 @@ def check(e, prompts, n, prefix=False):
     if any(len(x) != n for x in actual) or actual != refs:
         raise AssertionError("incomplete streams")
     print(json.dumps(dict(users=users, equal=True, reference=refs, actual=actual,
+                          adaptive=adaptive, costs={str(k): vars(v) for k,v in batch.costs.items()},
                           prefix=prefix, prefill_seconds=prefill_seconds,
                           draft_n=batch.drafted, draft_n_accepted=batch.accepted,
                           decode_seconds=perf_counter()-start, device_bytes=e.device_bytes())), flush=True)
@@ -63,6 +64,7 @@ if __name__ == "__main__":
     parser.add_argument("traffic")
     parser.add_argument("users", type=int, nargs="+")
     parser.add_argument("--tokens", type=int, default=256)
+    parser.add_argument("--adaptive", action="store_true")
     parser.add_argument("--prefix", action="store_true")
     args = parser.parse_args()
     with open(args.traffic) as f:
@@ -73,4 +75,4 @@ if __name__ == "__main__":
     e = runtime.Engine(args.model, ctx=max(map(len, prompts))+args.tokens)
     e.batch_init(max(args.users))
     for users in args.users:
-        check(e, prompts[:users], args.tokens, args.prefix)
+        check(e, prompts[:users], args.tokens, args.adaptive, args.prefix)

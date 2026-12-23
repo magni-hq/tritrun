@@ -50,3 +50,19 @@ class DraftPrefix(unittest.TestCase):
             fn.return_value = rc
             with self.assertRaises(error):
                 batch.prefill_prefix([1], 0)
+
+    def test_only_successful_restart_reenables_slot(self):
+        e = engine()
+        e.lib.tr_batch_mtp_probe = Mock()
+        batch = BatchMTP(e, adaptive=True)
+        batch.off.update([0, 1])
+        fn = e.lib.tr_batch_mtp_prefill_prefix
+        fn.return_value = -1
+        with self.assertRaises(ValueError):
+            batch.prefill_prefix([4], 0)
+        self.assertEqual(batch.off, {0, 1})
+        fn.return_value = 0
+        batch.prefill_prefix([5], 1, 128)
+        self.assertEqual(batch.off, {0, 1})
+        batch.prefill_prefix([4], 0)
+        self.assertEqual(batch.off, {1})
