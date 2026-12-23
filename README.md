@@ -269,8 +269,7 @@ python -m tritrun.cli Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf "Write a haiku abou
 
 With `TR_BATCH_EXACT=1` on B300 (SM 10.3), default row tiling pairs
 eight-row tiles at multiples of 16 and widths 9–15 and 25–127. The engine
-packs activations into MMA windows at multiples of 16 through 128 and
-at widths 8, 9, 15, 25, 31, 33, 40, 41, 47, 49, 56, 57 and 63.
+packs activations into MMA windows at widths 8 through 16 and 25 through 128.
 It zero-fills unused rows in the last window. At widths 8, 32, 64 and 128, selected projections use a
 fixed shape when the full partition fits in the activation window.
 These paths preserve 32-element scales and partition

@@ -3920,8 +3920,7 @@ struct Engine {
     }
     bool partial_grid(int K) const {
         return grid_decode() && cc == 103 && mma_wg >= 20 && g_mma_rt == 1 && !tile_override()
-            && (K == 9 || K == 15 || K == 25 || K == 31 || K == 33 || K == 40 ||
-                K == 41 || K == 47 || K == 49 || K == 56 || K == 57 || K == 63);
+            && K % 16 != 0 && ((K >= 9 && K <= 15) || (K >= 25 && K <= 127));
     }
     // --- launches ---
     void prep(int mode, const float* src, int n, int ncols, int parts, int yrows, const float* sgn, const float* w, int upoff, const float* yp, int K, ssq_t* ss = nullptr, int grp = 1) {
@@ -4026,7 +4025,7 @@ struct Engine {
                     st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, WG_, gr)
                 // A shape uses the entire partition in a single shared window.
                 const bool specialize = (cc == 103 || small_test()) &&
-                    (G + parts - 1) / parts <= mma_wg / (K == 8 ? 1 : 2) && (K == 8 || K == 32 || K == 64 || K == 128);
+                    (G + parts - 1) / parts <= mma_wg / (K == 8 ? 1 : 2) && (cc == 103 ? K != 16 : (K == 8 || K == 32 || K == 64 || K == 128));
                 if (specialize && G == 40 && parts == 8 && ss && !ga.gy && yrows == 14336) {
                     if (K == 8) PACKED_GO(false, 1, false, 5, 1);
                     else PACKED_GO(false, 2, false, 5, 1);
@@ -4041,7 +4040,7 @@ struct Engine {
                     else PACKED_GO(false, 2, false, 6, 4);
                 } else if (ga.gy) PACKED_GO(true, 1, false, wg, 0);
                 else if (fixed && cc == 103 && K == 8) PACKED_GO(false, 1, true, 10, 5);
-                else if (fixed && cc == 103 && (K == 16 || K == 32 || K == 64 || K == 128))
+                else if (fixed && cc == 103)
                     PACKED_GO(false, 2, true, 10, 5);
                 else if (fixed && K == 8) PACKED_GO(false, 1, true, 10, 0);
                 else if (fixed) PACKED_GO(false, 2, true, 10, 0);

@@ -37,7 +37,7 @@ def check(engine, capacity=128):
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} paired launches, got {count}")
         count = ctypes.c_uint(packed(engine.h) - prior).value
-        expected = 256 if default_tiles and (width == 8 or width % 16 == 0 or width in (9, 15, 25, 31, 33, 40, 41, 47, 49, 56, 57, 63)) else 0
+        expected = 256 if default_tiles and (width == 8 or paired) else 0
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} packed launches, got {count}")
         if vocab is None:

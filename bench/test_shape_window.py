@@ -34,7 +34,8 @@ int main() {
     for (int cc : arch) for (auto p : cases) for (int k : widths) {
         const bool gate = p.id == 2 && k == 8;
         const int needed = p.per_tile * (k == 8 ? 1 : 2);
-        const bool eligible = k == 8 || k == 32 || k == 64 || k == 128;
+        const bool eligible = k == 8 || k == 32 || k == 64 || k == 128 ||
+                              (cc == 103 && (k == 48 || k == 80 || k == 96 || k == 112));
         for (int budget = 1; budget <= 24; ++budget) {
             Engine e{cc};
             assert(e.choose(k,p.groups,p.parts,p.rows,p.norm,budget,gate)
