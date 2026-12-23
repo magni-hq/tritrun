@@ -26,13 +26,15 @@ code = r"""
 #define __launch_bounds__(x)
 #define __shared__
 #define __syncthreads()
-struct Index { int x, y; } blockIdx, threadIdx;
+struct int4 { int x, y, z, w; };
+struct Index { int x, y, z; } blockIdx, threadIdx;
 constexpr int QKV = 10240;
 float warp_sum(float) { std::abort(); }
 float silu_f(float x) { return x / (1 + expf(-x)); }
 """
 code += function("template <int GRP = 1>\n__device__ __forceinline__ float part_sum(")
-code += "\n" + function("template <int TT>\n__global__ __launch_bounds__(128) void convqk_wide_kernel")
+code += "\n" + function("__device__ __forceinline__ int prompt_slot(")
+code += "\n" + function("template <int TT, bool Group = false>\n__global__ __launch_bounds__(128) void convqk_wide_kernel")
 code += r"""
 int main() {
     constexpr int parts = 3, rows = QKV + 6144, ch = 4097;
@@ -64,6 +66,43 @@ int main() {
         }
     }
     puts("wide history: all 120 widths passed");
+
+    // Independent reference calls use disjoint history and contiguous slices.
+    // The grouped path operates in place, with stale state on fresh prompts.
+    constexpr int stride = 3 * QKV;
+    const int ids[] = {127, 0, 65, 9};
+    const int4 slots{ids[0], ids[1], ids[2], ids[3]};
+    y.resize(4 * 128 * parts * rows);
+    ref.resize(4 * 128 * QKV);
+    out.resize(ref.size());
+    for (int r = 0; r < 4 * 128 * parts; ++r) y[r * rows + ch] = (r + 1) / 512.f;
+    for (int width : {2, 4}) for (bool reset : {false, true}) {
+        std::vector<float> state(128 * stride, -7.f);
+        for (int i = 0; i < width; ++i)
+            for (int j = 0; j < 3; ++j) state[ids[i]*stride + 3*ch+j] = 1.f + 3*i+j;
+        auto expected = state;
+        std::fill(out.begin(), out.end(), -1.f);
+        for (int i = 0; i < width; ++i) {
+            std::vector<float> history(stride);
+            int off = ids[i] * stride;
+            if (!reset) std::copy_n(state.data()+off, stride, history.data());
+            for (int t = 0; t < 8; ++t) {
+                blockIdx.y = t;
+                convqk_wide_kernel<16>(y.data()+i*128*parts*rows, parts, rows, weights.data(),
+                    history.data(), expected.data()+off, ref.data()+i*128*QKV, 128);
+            }
+        }
+        for (int t = 7; t >= 0; --t) for (int i = width-1; i >= 0; --i) {
+            blockIdx.y = t;
+            blockIdx.z = i;
+            convqk_wide_kernel<16, true>(y.data(), parts, rows, weights.data(),
+                state.data(), state.data(), out.data(), 128, slots, reset);
+        }
+        if (state != expected) return 3;
+        for (int t = 0; t < 512; ++t)
+            if (out[t*QKV+ch] != (t < width*128 ? ref[t*QKV+ch] : -1.f)) return 4;
+    }
+    puts("grouped history: pairs and quads match for reset and continuation");
 }
 """
 with tempfile.TemporaryDirectory() as directory:
