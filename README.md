@@ -284,3 +284,7 @@ To check the B300 default, run
 `PYTHONPATH=. TR_BATCH_EXACT=1 python3 bench/paired_grid.py MODEL`.
 The check compares logits and greedy IDs against individual streams and
 verifies that paired launches occurred at eligible widths.
+The default checks widths 8 through 128 at positions 0 through 2.
+If there is too little device memory for 128 resident slots, append
+`--slots 16` to check widths 8 through 16. This partial run exercises
+one aligned width and leaves larger widths unverified.

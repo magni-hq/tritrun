@@ -1,7 +1,7 @@
 import io
 import os
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -20,7 +20,7 @@ class Fixture:
         self.lib = Mock()
         self.lib.tr_paired_launches.side_effect = lambda h: self.count
 
-    def batch_step_logits(self, tokens, slots, positions):
+    def batch_step_with_logits(self, tokens, slots, positions):
         n = len(tokens)
         paired = n % 16 == 0 or ("TR_MMA_TILES" not in os.environ and n in (15, 31))
         delta = 256 if paired else 0
@@ -29,22 +29,31 @@ class Fixture:
         self.count = (self.count + delta) % (1 << 32)
         self.calls.append((list(tokens), list(slots), list(positions)))
         result = np.array([[t, s, p, 0] for t, s, p in zip(tokens, slots, positions)], dtype=np.float32)
+        ids = [t % 4 for t in tokens]
+        if self.fault == "invalid_id":
+            ids[-1] = 4
         if len(tokens) == 1:
             if self.fault == 'nan':
                 result[0, 0] = np.nan
             if self.fault == 'empty':
-                return result[:, :0]
+                return ids, result[:, :0]
             if self.fault == 'rank':
-                return result[:, None, :]
+                return ids, result[:, None, :]
         if len(tokens) == self.width and positions[0] == 2:
             if self.fault == 'alias':
                 result[-1] = result[0]
             if self.fault == 'sign':
                 result[-1, -1] = -0.0
             if self.fault == 'truncated':
-                return result[:-1]
+                return ids, result[:-1]
+            if self.fault == "wrong_id":
+                ids[-1] ^= 1
+            if self.fault == "swapped_ids":
+                ids[0], ids[1] = ids[1], ids[0]
+            if self.fault == "short_ids":
+                ids.pop()
         self.buffer[:len(tokens)] = result
-        return self.buffer[:len(tokens)]
+        return ids, self.buffer[:len(tokens)]
 
 
 class GridTest(unittest.TestCase):
@@ -94,15 +103,41 @@ class GridTest(unittest.TestCase):
                         main(["model"])
                     self.assertEqual(err.exception.code, 2)
                     engine.assert_not_called()
-            with patch.dict(os.environ, valid, clear=True):
+            with patch.dict(os.environ, valid, clear=True), redirect_stdout(io.StringIO()) as output:
                 main(["model"])
+            self.assertIn("full paired grid passed for widths 8..128", output.getvalue())
             engine.assert_called_once_with("model", ctx=1536, mtp=False)
             engine.return_value.batch_init.assert_called_once_with(128)
-            run.assert_called_once_with(engine.return_value)
+            run.assert_called_once_with(engine.return_value, 128)
             run.reset_mock()
-            with patch.dict(os.environ, {"TR_BATCH_EXACT": "1"}, clear=True):
+            with patch.dict(os.environ, {"TR_BATCH_EXACT": "1"}, clear=True), redirect_stdout(io.StringIO()):
                 main(["model"])
-            run.assert_called_once_with(engine.return_value)
+            run.assert_called_once_with(engine.return_value, 128)
+
+    def test_native_ids(self):
+        for fault, error in (("wrong_id", "ID mismatch"), ("swapped_ids", "ID mismatch"),
+                             ("short_ids", "invalid greedy IDs"),
+                             ("invalid_id", "invalid greedy IDs")):
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, error):
+                check(Fixture(fault, 16), 16)
+
+    def test_partial_capacity(self):
+        env = dict(TR_BATCH_EXACT="1", TR_MMA_TILES="2")
+        with patch.dict(os.environ, env, clear=True), patch("bench.paired_grid.Engine") as load:
+            for n in (15, 129):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    main(["model", "--slots", str(n)])
+            load.assert_not_called()
+            for n in (16, 33):
+                engine = Fixture(None)
+                engine.batch_init = Mock()
+                load.return_value = engine
+                with redirect_stdout(io.StringIO()) as output:
+                    main(["model", "--slots", str(n)])
+                engine.batch_init.assert_called_once_with(n)
+                self.assertEqual([len(c[0]) for c in engine.calls],
+                                 [1] * (3 * n) + [w for w in range(8, n + 1) for _ in range(3)])
+                self.assertIn(f"partial paired grid passed for widths 8..{n}", output.getvalue())
 
     def test_corrupt_last_tile(self):
         for fault in ('alias', 'sign', 'truncated'):
