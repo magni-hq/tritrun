@@ -38,16 +38,25 @@ int main() {
     CK(cudaGetDeviceProperties(&prop, 0));
     e.ctx = 8192; e.n_sm = prop.multiProcessorCount; e.cc_major = prop.major;
     e.attn_setup();
-    e.aw2_smax = 8;
+    if (e.aw2_ver != 2) {
+        fprintf(stderr, "Packed attention requires TR_WATTN=2 (serial fallback selected)\n");
+        return 2;
+    }
+    // Use the full gate/up projection footprint that bounds prompt scratch.
+    e.wide_cap = 2 * D_FF;
+    const size_t words = 256 * e.wide_cap;
+    e.aw2_smax = std::min(8, e.wide_cap / (24 * 258));
     Layer b{};
-    b.A.cols = 128; b.A.yrows = 14336;
+    b.A.cols = D_MODEL; b.A.yrows = 14336;
     b.qnorm = b.knorm = upload(std::vector<float>(256, 1));
     std::mt19937 rng(42);
-    std::vector<float> input(256*b.A.yrows);
+    const int parts = e.out_parts(b.A, 256);
+    fprintf(stderr, "projection parts=%d split cap=%d\n", parts, e.aw2_smax);
+    std::vector<float> input(256*parts*b.A.yrows);
     for (float& x : input) x = std::uniform_real_distribution<float>(-1,1)(rng);
     auto proj = upload(input);
     constexpr int n = 256*D_INNER;
-    e.ybuf = buffer<float>(256*24*258*8);
+    e.ybuf = buffer<float>(words);
     e.Q = buffer<float>(n); e.gate = buffer<float>(n);
     e.d_pos = buffer<int>(1);
     auto ref = buffer<float>(n), out = buffer<float>(n);
@@ -75,12 +84,25 @@ int main() {
             float ms; CK(cudaEventElapsedTime(&ms,start,stop));
             return ms*1000;
         };
+        auto check = [&]() {
+            equal_bytes("K", k, kr, count);
+            equal_bytes("V", v, vr, count);
+            equal_bytes("output", out, ref, n);
+        };
+        CK(cudaMemset(out, 0xa5, n*sizeof(float)));
+        CK(cudaMemset(ref, 0x5a, n*sizeof(float)));
         run(false); run(true);
-        equal_bytes("K",k,kr,count); equal_bytes("V",v,vr,count); equal_bytes("output",out,ref,n);
+        check();
+        float timings[35][2];
         for (int i=0;i<35;++i) for (int j=0;j<2;++j) {
             bool pair = (i+j)%2;
-            float us = run(pair);
-            if (i>=5) printf("%d %d %d %d %.3f\n",e.kv8,e.aw2_hpb,pos,pair,us);
+            timings[i][j] = run(pair);
+        }
+        check();
+        for (int i=5;i<35;++i) for (int j=0;j<2;++j) {
+            bool pair = (i+j)%2;
+            float us = timings[i][j];
+            printf("%d %d %d %d %.3f\n",e.kv8,e.aw2_hpb,pos,pair,us);
         }
         fflush(stdout);
     }
