@@ -9,6 +9,20 @@
 static void verify(const std::vector<int>& p, int span) {
     int rows = p.size(), full = *std::max_element(p.begin(),p.end()) / span + 1;
     auto t = attention_tail(p.data(), rows, span);
+    // Compute the expected plan from sorted live split counts. Coverage alone
+    // cannot detect unused planes or unnecessary rectangular fallbacks.
+    std::vector<int> counts;
+    for (int pos : p) counts.push_back(pos / span + 1);
+    std::sort(counts.begin(), counts.end());
+    int second = rows > 1 ? counts[rows-2] : full;
+    int planes = (full + second - 1) / second;
+    int depth = rows - 1 + planes;
+    bool packed = depth <= 65535 && 1LL * depth * second < 1LL * rows * full;
+    assert(t.extra == (packed ? planes - 1 : 0));
+    if (packed) {
+        assert(t.height == second);
+        assert(t.row == std::max_element(p.begin(), p.end()) - p.begin());
+    }
     int height = t.extra ? t.height : full;
     assert(height > 0 && rows + t.extra <= 65535);
     if (t.extra) assert((rows + t.extra)*height < rows*full);
@@ -47,6 +61,9 @@ int main() {
             verify(p,span);
         }
     }
-    assert(!attention_tail(std::vector<int>{0,65535*32-1}.data(),2,32).extra);
+    verify({0, 63, 127}, 32);  // Exactly two planes cover the longest row.
+    verify({63, 95}, 32);      // Equal block counts keep the rectangle.
+    verify({0, 65534*32-1}, 32);  // Grid depth 65535 is legal.
+    verify({0, 65535*32-1}, 32);  // Grid depth 65536 must fall back.
     std::cout << "PASS all widths and longest rows, ties, split boundaries and grid limit\n";
 }
