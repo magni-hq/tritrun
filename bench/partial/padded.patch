@@ -1,0 +1,35 @@
+--- engine.cu
++++ padded.cu
+@@ -2881,2 +2881,2 @@
+-template <int RT, bool GT, int Tiles = 1>
+-__global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
++template <int RT, bool GT, int Tiles = 1, bool Pad = false>
++__global__ __launch_bounds__(256, Tiles == 4 ? 1 : 2) void mvm_mma_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
+@@ -2886 +2886 @@
+-    static_assert(Tiles == 1 || (Tiles == 2 && !GT && RT == 1));
++    static_assert(Tiles == 1 || ((Tiles == 2 || Tiles == 4) && !GT && RT == 1));
+@@ -2970 +2970 @@
+-        for (int i = tid; i < K * nw; i += 256) {
++        for (int i = tid; i < (Pad ? 8 * Tiles : K) * nw; i += 256) {
+@@ -2972 +2972 @@
+-            const size_t o = ((size_t) tok * G + x0 + gi) * 4;
++            const size_t o = ((size_t) (Pad ? min(tok, K - 1) : tok) * G + x0 + gi) * 4;
+@@ -3430,0 +3431 @@
++    unsigned quad_launches = 0;
+@@ -3823,0 +3825,16 @@
++            if (cc == 103 && grid_decode() && !ga.gy && g_mma_rt == 1 && tiles == 0) {
++                if (K == 15 || K == 31) {
++                    const int window = std::min(wg, mma_wg / 2);
++                    klaunch(true, mvm_mma_kernel<1,false,2,true>, dim3(nb, parts, (K+15)/16), dim3(256),
++                            (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, window, gr);
++                    ++paired_launches;
++                    return;
++                }
++                if (K == 32 || K == 64 || K == 96 || K == 128) {
++                    const int window = std::min(wg, mma_wg / 4);
++                    klaunch(true, mvm_mma_kernel<1,false,4,true>, dim3(nb, parts, K/32), dim3(256),
++                            (size_t) window * 4 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, window, gr);
++                    ++quad_launches;
++                    return;
++                }
++            }
