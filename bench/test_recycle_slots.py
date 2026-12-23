@@ -1,4 +1,5 @@
 """CPU checks for the slot reuse comparator."""
+import random
 import unittest
 
 from bench.recycle_slots import check
@@ -11,8 +12,12 @@ class Fixture:
         self.fault = fault
         self.calls = []
         self.resets = []
+        self.references = []
 
     def generate(self, prompt, count, drafts, eos):
+        self.references.append((len(prompt), count, drafts, eos))
+        if self.fault == "short":
+            count -= 1
         return [sum(prompt) + i for i in range(count)], {}
 
     def batch_prefill(self, chunk, slot, pos):
@@ -77,6 +82,25 @@ class RecycleTest(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         check(Fixture(fault), width)
 
+    def test_shuffled_order(self):
+        engine = Fixture()
+        check(engine, 7)
+        self.assertEqual(engine.references, [(128, 25, 0, [-1])] + [(256, 8, 0, [-1])] * 21)
+        rng = random.Random(37)
+        # All isolated prompts draw from this stream before the first decode.
+        for _ in range(128 + 3 * 7 * 256):
+            rng.randrange(100, 65000)
+        recycled = [127, 0, 91, 13, 1, 2, 3]
+        for i, (slots, _) in enumerate(engine.calls):
+            if i % 8 == 0:
+                recycled.reverse()
+            expected = [64] if i % 8 == 7 else [64, *recycled]
+            rng.shuffle(expected)
+            self.assertEqual(slots, expected, i)
+
+    def test_incomplete_reference(self):
+        with self.assertRaisesRegex(AssertionError, "incomplete isolated generation"):
+            check(Fixture("short"), 7)
 
     def test_return_only(self):
         for fault, message in (("terminal", "decode"), ("recycled", "decode"),
