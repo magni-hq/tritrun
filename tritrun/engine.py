@@ -113,7 +113,11 @@ class Engine:
         """Advance the same state as batch_step and return a NumPy float32 matrix."""
         return self._batch_step(tokens, slots, positions, True)
 
-    def _batch_step(self, tokens, slots, positions, logits):
+    def batch_step_with_logits(self, tokens, slots, positions):
+        """Advance once and return both native greedy IDs and float32 logits."""
+        return self._batch_step(tokens, slots, positions, True, return_ids=True)
+
+    def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False):
         n = len(tokens)
         if not hasattr(self, "capacity") or not 1 <= n <= 128 or n != len(slots) or n != len(positions):
             raise ValueError("initialize batch and supply 1..128 aligned rows")
@@ -127,7 +131,9 @@ class Engine:
         if self.lib.tr_batch_step(self.h, n, self._batch_array(tokens), self._batch_array(slots),
                                   self._batch_array(positions), out, ptr):
             raise ValueError("invalid batch token, slot, position, width or run order")
-        return scores if logits else list(out)
+        if not logits:
+            return list(out)
+        return (list(out), scores) if return_ids else scores
 
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""
