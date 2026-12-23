@@ -29,7 +29,7 @@ class Fixture:
         if n == self.width:
             delta = {'fallback': 0, 'partial': 255, 'extra': 257, 'tail': 1}.get(self.fault, delta)
         self.count = (self.count + delta) % (1 << 32)
-        packed = "TR_MMA_TILES" not in os.environ and n in (8, 16, 32, 48, 64, 80, 96, 112, 128)
+        packed = "TR_MMA_TILES" not in os.environ and n in (8, 9, 15, 16, 25, 31, 32, 33, 40, 41, 47, 48, 49, 56, 57, 63, 64, 80, 96, 112, 128)
         if self.fault == "packed" and n == self.width:
             packed = not packed
         self.packed = (self.packed + 256 * packed) % (1 << 32)
@@ -98,7 +98,7 @@ class GridTest(unittest.TestCase):
     def test_packed(self):
         for settings in ({}, {"TR_MMA_TILES": "2"}):
             with patch.dict(os.environ, settings, clear=True):
-                for width in (8, 16, 24, 32, 48, 64, 80, 96, 112, 127, 128):
+                for width in (8, 9, 15, 16, 24, 25, 31, 32, 33, 40, 41, 47, 48, 49, 56, 57, 63, 64, 80, 96, 112, 127, 128):
                     with self.assertRaisesRegex(AssertionError, "packed launches"):
                         check(Fixture("packed", width))
 

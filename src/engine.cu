@@ -170,7 +170,7 @@ __device__ __forceinline__ int plane_slot(int e) {
     return 30 * 4 + (e - 120);                      // last 8 elements in natural order (words 30, 31)
 }
 
-template <int GRP, bool Packed = false>                                              // GRP: see part_sum
+template <int GRP, bool Packed = false, bool Partial = false>                                              // GRP: see part_sum
 __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int mode) {
     __shared__ float s[1024];
     const int k = blockIdx.y, seg = blockIdx.x, tid = threadIdx.x;
@@ -304,15 +304,26 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
     if constexpr (Packed) {
         // Write the MMA shared-memory layout directly. Each group holds one
         // or two tiles of 256 activation words followed by 64 metadata words.
-        const int tiles = gridDim.y == 8 ? 1 : 2;
+        // A partial suffix of up to eight rows occupies one tile after all full pairs.
+        const int tiles = Partial ? (gridDim.y - (k & ~15) <= 8 ? 1 : 2) : (gridDim.y == 8 ? 1 : 2);
         const int t = k & 7, c = wd >> 2;
         u32* buf = (u32*) a.A + (((size_t) (k / (8 * tiles)) * a.G + gg) * tiles + (k / 8) % tiles) * 320;
-        buf[((c >> 2) * 32 + t * 4 + (wd & 3)) * 4 + (c & 3)] = word;
+        const int at = ((c >> 2) * 32 + t * 4 + (wd & 3)) * 4 + (c & 3);
+        const int live = min(8, int(gridDim.y) - (k & ~7));
+        buf[at] = word;
+        // Each live row initializes a distinct residue class of unused rows.
+        if constexpr (Partial)
+            for (int u = t + live; u < 8; u += live) buf[at + 16 * (u - t)] = 0;
         if ((tid & 7) == 0) {
             const int sub = el >> 5;
             const int i = 256 + (sub >> 1) * 32 + (t >> 1) * 4 + (t & 1) * 2 + (sub & 1);
             buf[i] = __float_as_uint(m / 127.0f);
             buf[i + 16] = F_MAGIC_I - sum;
+            if constexpr (Partial)
+                for (int u = t + live; u < 8; u += live) {
+                    buf[i + 2 * (u - t)] = 0;
+                    buf[i + 16 + 2 * (u - t)] = F_MAGIC_I;
+                }
         }
         return;
     }
@@ -3907,9 +3918,20 @@ struct Engine {
         return grid_decode() && ((cc == 103 && mma_wg >= 20) || small_test()) && g_mma_rt == 1 && !tile_override()
             && (K == 8 || (K >= 16 && K <= 128 && K % 16 == 0));
     }
+    bool partial_grid(int K) const {
+        return grid_decode() && cc == 103 && mma_wg >= 20 && g_mma_rt == 1 && !tile_override()
+            && (K == 9 || K == 15 || K == 25 || K == 31 || K == 33 || K == 40 ||
+                K == 41 || K == 47 || K == 49 || K == 56 || K == 57 || K == 63);
+    }
     // --- launches ---
     void prep(int mode, const float* src, int n, int ncols, int parts, int yrows, const float* sgn, const float* w, int upoff, const float* yp, int K, ssq_t* ss = nullptr, int grp = 1) {
         PrepArgs a{}; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8 && !grid_decode(); a.A = A; a.d8 = d8; a.sa = sa;
+        if (partial_grid(K)) {
+#define PACK_GO(G_) klaunch(K <= 8, prep_kernel<G_, true, true>, dim3(n / 1024, K), dim3(256), 0, st, a, mode)
+            GRP_SW(grp, PACK_GO)
+#undef PACK_GO
+            return;
+        }
         if (packed_grid(K)) {
 #define PACK_GO(G_) klaunch(K <= 8, prep_kernel<G_, true>, dim3(n / 1024, K), dim3(256), 0, st, a, mode)
             GRP_SW(grp, PACK_GO)
@@ -3980,6 +4002,22 @@ struct Engine {
             // Reuse each decoded fragment for two full tiles. Keep the narrow
             // partitions, 32-element scales and total shared memory budget.
             const int tiles = tile_override();
+            if (partial_grid(K)) {
+                const int prefix = K % 16 <= 8 ? K / 16 * 16 : K;
+                const int window = std::min(wg, mma_wg / 2);
+                klaunch(true, mvm_mma_kernel<1, false, 2, false, false, true>, dim3(nb, parts, (prefix + 15) / 16),
+                        dim3(256), (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts,
+                        yrows, prefix, ss, ga, window, gr);
+                if (prefix < K) {
+                    const size_t offset = (size_t) prefix * G;
+                    klaunch(true, mvm_mma_kernel<1, false, 1, false, false, true>, dim3(nb, parts), dim3(256), sm, st, w,
+                            A_ + offset * 160, d8_ + offset * 4, sa_ + offset * 4, y + (size_t) prefix * parts * yrows,
+                            G, parts, yrows, K - prefix, ss ? ss + prefix : nullptr, ga, wg, gr);
+                }
+                ++paired_launches;
+                ++packed_launches;
+                return;
+            }
             if (packed_grid(K)) {
                 const bool fixed = mma_wg >= (K == 8 ? 10 : 20) && G == 40 && parts == 4 && yrows == 34816;
                 const int window = std::min(wg, mma_wg / 2);
@@ -4210,7 +4248,8 @@ struct Engine {
         PrepArgs a{};
         a.signs = signs[1]; a.n = D_INNER; a.G = D_INNER / 128; a.A = A; a.d8 = d8; a.sa = sa;
         a.wide = K > 8 && !grid_decode(); a.apart = scratch; a.aml = ml; a.agate = gate; a.aposd = positions; a.asp = asp; a.asmax = splits;
-        if (packed_grid(K)) prep_kernel<1, true><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
+        if (partial_grid(K)) prep_kernel<1, true, true><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
+        else if (packed_grid(K)) prep_kernel<1, true><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
         else prep_kernel<1><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
     }
     // Fixed for the engine context so all widths split a position alike.
