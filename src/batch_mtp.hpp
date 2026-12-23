@@ -101,4 +101,41 @@ void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* 
     for (int i = 0; i < B; ++i) draft[i] = argmax_tok(am_host[i]);
 }
 
+int pair_validate(int B, const int* ids, const int* slots, const int* pos, bool draft) const {
+    if (!ids || !slots || !pos || B < 1 || B > (int) lengths.size() || !pair_hidden) return -1;
+    bool seen[KMAX] = {};
+    for (int i = 0; i < B; ++i) {
+        int s = slots[i];
+        if (s < 0 || s >= (int) lengths.size() || seen[s] || pos[i] < 1 || pos[i] >= ctx - 1 ||
+            lengths[s] != pos[i] || (draft && pair_lengths[s] != pos[i]) || ids[i] < 0 || ids[i] >= n_vocab) return -1;
+        seen[s] = true;
+    }
+    return 0;
+}
+
+int pair_probe(int B, const int* ids, const int* slots, const int* pos, int* pairs, double* probe) {
+    if (!pairs || !probe || pair_validate(B, ids, slots, pos, true)) return -1;
+    // Time only ordinary decode. Keeping the optional draft cache current
+    // is calibration overhead, never part of the plain decode baseline.
+    *probe = 0;
+    sync();
+    while (B) {
+        const int n = std::min(B, exact_grid ? kmax : 8);
+        auto start = std::chrono::steady_clock::now();
+        int rc = batch_step(n, ids, slots, pos, pairs, nullptr);
+        if (rc) return rc;
+        *probe += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        for (int i = 0; i < n; ++i) {
+            const int s = slots[i];
+            float* last = pair_hidden + s * D_MODEL;
+            pair_fill(s, last, ids + i, 1, pos[i]);
+            pair_copy(last, hlast + i * D_MODEL);
+            pair_lengths[s] = pos[i] + 1;
+        }
+        sync();
+        B -= n; ids += n; slots += n; pos += n; pairs += n;
+    }
+    return 0;
+}
+
 #include "chain_step.hpp"

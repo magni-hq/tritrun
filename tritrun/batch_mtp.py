@@ -1,9 +1,26 @@
 """Opt-in speculation on independent Engine.batch_init slots."""
 import ctypes
+from time import perf_counter
+
+
+class _Cost:
+    """Compare wall seconds per emitted token at the same active width."""
+    def __init__(self):
+        self.plain = self.seconds = 0.
+        self.tokens = self.rounds = 0
+        self.disabled = False
+
+    def observe(self, seconds, tokens):
+        self.seconds += seconds
+        self.tokens += tokens
+        self.rounds += 1
+        if self.rounds >= 4 and self.seconds >= self.tokens * self.plain:
+            self.disabled = True
+
 
 
 class BatchMTP:
-    def __init__(self, engine):
+    def __init__(self, engine, adaptive=False):
         self.engine = engine
         self.capacity = engine.capacity
         lib = engine.lib
@@ -12,6 +29,12 @@ class BatchMTP:
         lib.tr_batch_mtp_prefill.argtypes = [h, i, p, i, i, p]
         lib.tr_batch_mtp_step.argtypes = [h, i, p, p, p, p, p]
         self.drafted = self.accepted = 0
+        self.adaptive = adaptive
+        self.costs = {}
+        self.off = set()
+        self.prefilling = set()
+        if adaptive:
+            lib.tr_batch_mtp_probe.argtypes = [h, i, p, p, p, p, ctypes.POINTER(ctypes.c_double)]
 
     def prefill(self, tokens, slot, position=0):
         """Fill one chunk and retain hidden states for the next proposal."""
@@ -24,6 +47,10 @@ class BatchMTP:
             raise MemoryError("MTP batch allocation failed")
         if rc:
             raise ValueError("invalid prompt or missing draft head")
+        if self.adaptive:
+            self.prefilling.add(slot)
+        if not position:
+            self.off.discard(slot)
         return out.value
 
     def step(self, tokens, slots, positions):
@@ -42,11 +69,72 @@ class BatchMTP:
         """
         if type(depth) is not int or not 1 <= depth <= 3:
             raise ValueError("invalid draft depth")
-        width = depth + 1
         e = self.engine
         n = len(tokens)
         if not 1 <= n <= self.capacity or len(slots) != n or len(positions) != n:
             raise ValueError("invalid row count")
+        if not self.adaptive:
+            return self._draft(tokens, slots, positions, depth)
+        if len(set(slots)) != n or any(not 1 <= p < e.ctx-depth for p in positions):
+            raise ValueError("invalid draft positions or duplicate slot")
+        # A retired draft slot has stale draft KV. Keep it plain without
+        # disabling fresh requests that happen to share its next batch.
+        plain = [i for i, slot in enumerate(slots) if slot in self.off]
+        if len(plain) == n:
+            rows = e.batch_step(tokens, slots, positions)
+            self.prefilling.clear()
+            return [[t] for t in rows]
+        if plain:
+            active = [i for i, slot in enumerate(slots) if slot not in self.off]
+
+            def gather(indices):
+                return tuple([column[i] for i in indices] for column in (tokens, slots, positions))
+
+            # Validate the plain subset before either subset changes state.
+            # The active call validates its own rows before committing them.
+            args = gather(plain)
+            validate = e.lib.tr_batch_mtp_validate_plain
+            ptr = ctypes.POINTER(ctypes.c_int)
+            validate.argtypes = [ctypes.c_void_p, ctypes.c_int, ptr, ptr, ptr]
+            if validate(e.h, len(plain), *(e._batch_array(x) for x in args)):
+                raise ValueError("invalid plain rows")
+            rows = [None] * n
+            for i, row in zip(active, self.step_chain(*gather(active), depth)):
+                rows[i] = row
+            for i, token in zip(plain, e.batch_step(*args)):
+                rows[i] = [token]
+            return rows
+        key = (n, max(positions).bit_length(), depth)
+        cost = self.costs.setdefault(key, _Cost())
+        # Plain decode invalidates MTP history. Never re-enable such a slot
+        # mid-request, even when other slots retire or the context grows.
+        # Another prompt advanced since the last call. Keep its neighbours'
+        # history current without making proposals at a known losing width.
+        # Stop maintaining history immediately when prefill stops.
+        growing = bool(self.prefilling.difference(slots))
+        if cost.disabled and not growing:
+            rows = e.batch_step(tokens, slots, positions)
+            self.prefilling.clear()
+            self.off.update(slots)
+            return [[t] for t in rows]
+        if not cost.plain or cost.disabled:
+            out = (ctypes.c_int * n)()
+            seconds = ctypes.c_double()
+            if e.lib.tr_batch_mtp_probe(e.h, n, e._batch_array(tokens), e._batch_array(slots),
+                                        e._batch_array(positions), out, ctypes.byref(seconds)):
+                raise ValueError("invalid draft probe")
+            self.prefilling.clear()
+            if not cost.plain:
+                cost.plain = seconds.value / n
+            return [[t] for t in out]
+        start = perf_counter()
+        rows = self._draft(tokens, slots, positions, depth)
+        cost.observe(perf_counter()-start, sum(map(len, rows)))
+        self.prefilling.clear()
+        return rows
+
+    def _draft(self, tokens, slots, positions, depth):
+        e, n, width = self.engine, len(tokens), depth + 1
         rows = (ctypes.c_int * (width*n))()
         counts = (ctypes.c_int * n)()
         args = (e.h, n, e._batch_array(tokens), e._batch_array(slots), e._batch_array(positions))
