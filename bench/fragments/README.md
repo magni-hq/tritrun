@@ -18,3 +18,13 @@ done
 ```
 
 Generated instruction counts do not establish speed or output parity.
+
+Run `sh verify.sh` to reconstruct and hash all the probe sources.
+The additional patches apply independently to `frag.cu`. Use the same
+compilation flags above for any of these variants.
+
+* `four` instantiates four tiles with two minimum resident blocks.
+* `one` changes that minimum to one block.
+* `lut` replaces digit extraction with shared table lookups.
+* `packed` writes activation windows during quantization.
+* `warp.cu` is a separate probe for warp synchronization during rotation.

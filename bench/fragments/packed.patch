@@ -1,0 +1,114 @@
+--- frag.cu
++++ packed.cu
+@@ -169 +169 @@
+-template <int GRP>                                              // GRP: see part_sum
++template <int GRP,int T> // GRP: see part_sum
+@@ -297,0 +298,12 @@
++    if constexpr (T > 0) {
++        const int t=k&7, c=wd>>2;
++        u32* buf=(u32*)a.A+(((size_t)(k/(8*T))*a.G+gg)*T+(k/8)%T)*320;
++        buf[((c>>2)*32+t*4+(wd&3))*4+(c&3)]=word;
++        if ((tid&7)==0) {
++            const int sub=el>>5;
++            const int i=256+(sub>>1)*32+(t>>1)*4+(t&1)*2+(sub&1);
++            buf[i]=__float_as_uint(m/127.0f);
++            buf[i+16]=F_MAGIC_I-sum;
++        }
++        return;
++    }
+@@ -2888 +2900 @@
+-    A += start * G * 128;
++    A += start * G * 160;
+@@ -3081 +3093 @@
+-    A += start * G * 128;
++    A += start * G * 160;
+@@ -3149,15 +3161,4 @@
+-        for (int i = tid; i < K * nw * 8; i += 256) {           // 16-byte piece c of a record = sub-block c >> 1, slots 4 (c & 1) + t
+-            const int tok = i / (nw * 8), r = i - tok * nw * 8, gi = r >> 3, c = r & 7;
+-            const uint4 v = ((const uint4*) A)[((size_t) tok * G + x0 + gi) * 8 + c];
+-            u32* dst = (u32*) (sX + (size_t) (gi * Tiles + tok / 8) * MMA_GB + (c >> 2) * 32 + (tok % 8) * 4) + (c & 3);
+-            dst[0] = v.x; dst[4] = v.y; dst[8] = v.z; dst[12] = v.w;
+-        }
+-        for (int i = tid; i < 8 * Tiles * nw; i += 256) {
+-            const int tok = i / nw, gi = i - tok * nw, t = tok >> 1, v = tok & 1;
+-            const size_t o = ((size_t) min(tok, K - 1) * G + x0 + gi) * 4;
+-            const float4 d = *(const float4*) (d8 + o); const int4 s4 = *(const int4*) (sa + o);
+-            float* dst = (float*) (sX + (size_t) (gi * Tiles + tok / 8) * MMA_GB + 64 + (t % 4));
+-            dst[v * 2] = d.x; dst[v * 2 + 1] = d.y; dst[32 + v * 2] = d.z; dst[32 + v * 2 + 1] = d.w;
+-            int* dm = (int*) dst + 16;
+-            dm[v * 2] = F_MAGIC_I - s4.x; dm[v * 2 + 1] = F_MAGIC_I - s4.y; dm[32 + v * 2] = F_MAGIC_I - s4.z; dm[32 + v * 2 + 1] = F_MAGIC_I - s4.w;
+-        }
++        for (int i=tid;i<Tiles*nw*MMA_GB;i+=256)
++            cp_async16(sX+i,((const uint4*)A)+(size_t)x0*Tiles*MMA_GB+i);
++        cp_async_commit();
++        cp_async_wait<0>();
+@@ -3171 +3171,0 @@
+-            __syncwarp();
+@@ -3173,7 +3173 @@
+-            for (int j=0;j<RT;++j)
+-                stg[j][0][lane>>4][lane&15]=make_uint4(w[j][0],w[j][1],w[j][2],w[j][3]);
+-            __syncwarp();
+-#pragma unroll
+-            for (int j=0;j<RT;++j) {
+-                u32 v[4];
+-                ldsm_x4(v,&stg[j][0][lane>>4][lane&15]);
++            for (int j = 0; j < RT; ++j)
+@@ -3181,2 +3175 @@
+-                for (int r=0;r<4;++r) { lo[j][r]=v[r]&0x00FF00FFu; hi[j][r]=(v[r]>>8)&0x00FF00FFu; }
+-            }
++                for (int q = 0; q < 4; ++q) { lo[j][q] = w[j][q] & 0x00FF00FFu; hi[j][q] = (w[j][q] >> 8) & 0x00FF00FFu; }
+@@ -3208,2 +3201 @@
+-                if (q==3) __syncwarp();
+-                u32 upper[RT][4];
++                __syncwarp();                                   // the previous sub-block's fragments have been read
+@@ -3211,3 +3203,7 @@
+-                for (int j=0;j<RT;++j) {
+-                    uint4 v0,v1;
+-                    if (q==2) {
++                for (int j = 0; j < RT; ++j) {
++                    uint4 v0, v1;
++                    if (q < 2) {                                // steps 2q, 2q + 1 of bytes 0..15: record words 8q .. 8q + 7
++                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
++                        DIGIT_STEP(lo[j][0], hi[j][0], v1.x) DIGIT_STEP(lo[j][1], hi[j][1], v1.y) DIGIT_STEP(lo[j][2], hi[j][2], v1.z) DIGIT_STEP(lo[j][3], hi[j][3], v1.w)
++                    } else if (q == 2) {                        // step 4 of bytes 0..15 (words 16..19); steps 0, 1 of bytes 16..23 (words 20..23)
++                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
+@@ -3215 +3211 @@
+-                    } else if (q==3) {                         // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
++                    } else {                                    // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
+@@ -3222,11 +3218,2 @@
+-                    if (q==2) stg[j][1][lane>>4][lane&15]=v1;
+-                    if (q==3) {
+-                        stg[j][lane>>4][0][lane&15]=v0;
+-                        stg[j][lane>>4][1][lane&15]=v1;
+-                    }
+-                }
+-                if (q>=2) __syncwarp();
+-                if (q==2) {
+-#pragma unroll
+-                    for (int j=0;j<RT;++j)
+-                        ldsm_x4(upper[j],&stg[j][1][lane>>4][lane&15]);
++                    stg[j][lane >> 4][0][lane & 15] = v0;
++                    stg[j][lane >> 4][1][lane & 15] = v1;
+@@ -3233,0 +3221 @@
++                __syncwarp();
+@@ -3248,10 +3236 @@
+-                        if (q==3) ldsm_x4(Af, &stg[j][f][lane>>4][lane&15]);
+-                        else {
+-#pragma unroll
+-                            for(int r=0;r<2;++r) {
+-                                const int idx=2*f+r;
+-                                DIGIT_STEP(lo[j][idx],hi[j][idx],Af[r])
+-                                if(q<2) { DIGIT_STEP(lo[j][idx],hi[j][idx],Af[r+2]) }
+-                                else Af[r+2]=upper[j][idx];
+-                            }
+-                        }
++                        ldsm_x4(Af, &stg[j][f][lane >> 4][lane & 15]);
+@@ -3295 +3274 @@
+-cudaFuncSetAttribute(prep_kernel<4>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
++cudaFuncSetAttribute(prep_kernel<4,1>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
+@@ -3297 +3276 @@
+-cudaFuncSetAttribute(prep_kernel<4>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
++cudaFuncSetAttribute(prep_kernel<4,2>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
+@@ -3299 +3278 @@
+-cudaFuncSetAttribute(prep_kernel<4>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
++cudaFuncSetAttribute(prep_kernel<4,4>,cudaFuncAttributeMaxDynamicSharedMemorySize,0);
