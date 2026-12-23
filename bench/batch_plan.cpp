@@ -2,7 +2,28 @@
 #include <cassert>
 #include <numeric>
 
+static void check_attention_rows() {
+    for (int width = 16; width <= 128; ++width) {
+        for (int cap = 1; cap <= 128; ++cap) {
+            for (bool exact : {false, true}) {
+                int tile = exact ? width : 8;
+                int decode = batch_attention_rows(cap, width, false, exact, false);
+                int verify = batch_attention_rows(cap, width, false, exact, true);
+                assert(decode == std::min(cap, tile));
+                assert(verify == std::min(4 * cap, tile));
+                for (int depth = 1; depth <= 3; ++depth) {
+                    int group = depth + 1;
+                    assert(group * std::min(cap, 8 / group) <= verify);
+                }
+                for (bool draft : {false, true})
+                    assert(batch_attention_rows(cap, width, true, exact, draft) == width);
+            }
+        }
+    }
+}
+
 int main() {
+    check_attention_rows();
     std::vector<int> lengths(128);
     int tokens[128] = {}, slots[128], positions[128] = {};
     std::iota(slots, slots+128, 0);

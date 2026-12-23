@@ -3417,7 +3417,7 @@ struct Engine {
     // TR_SPEC_RANK=1 (measurement): per draft position, rank of the verified token among the draft logits and its relation to the top-2 margin
     const bool rank_on = getenv("TR_SPEC_RANK") != nullptr; float* rank_buf = nullptr; double rank_st[KREC][48] = {};
 
-    bool exact_grid = false;
+    bool exact_grid = false, batch_wide = false;
     bool grid_decode() const { return exact_grid && batch_max_len; }
     int kmax = KMAX;                                 // widest step (prefill width); below KMAX in the low-VRAM mode
     KvVm kvm;                                        // growable KV caches (see KvVm)
@@ -3620,7 +3620,8 @@ struct Engine {
         { MemTag t_("work:act8"); CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 144)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16)); }
         const char* exact = getenv("TR_BATCH_EXACT");
         const char* wide = getenv("TR_BATCH_WIDE");
-        exact_grid = exact && atoi(exact) == 1 && !(wide && atoi(wide) == 1) && mma_ok(8);
+        batch_wide = wide && atoi(wide) == 1;
+        exact_grid = exact && atoi(exact) == 1 && !batch_wide && mma_ok(8);
         wide_cap = 0; for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) wide_cap = std::max(wide_cap, m->yrows);
         { MemTag t_("work:attn_ml"); attn_setup(); }
         { MemTag t_("work:ybuf"); size_t mx = attn_part_floats();                  // also holds the split attention's partial outputs

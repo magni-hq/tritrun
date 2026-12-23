@@ -9,8 +9,9 @@ int batch_max_len = 0;
 int batch_init(int capacity) {
     if (capacity < 1 || capacity > KMAX || !lengths.empty()) return -1;
     const size_t conv = 3 * QKV, state = 48 * 128 * 128, kv = kv_bytes() / sizeof(float);
+    const int rows = batch_attention_rows(capacity, kmax, batch_wide, exact_grid, mtp.ok);
     const size_t words = capacity * (48 * (conv + state) + 32 * kv)
-                       + batch_attention_floats(kmax, ctx) + 2 * KMAX;
+                       + batch_attention_floats(rows, ctx) + 2 * KMAX;
     float* base;
     if (cudaMalloc(&base, words * sizeof(float)) != cudaSuccess) {
         cudaGetLastError();
@@ -44,8 +45,7 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
     // Validate the full request before advancing even the first tile. Wide
     // projections can round differently from isolated greedy generation.
     // Keep prompt-only prefill on the original path used by generate().
-    static const bool wide = getenv("TR_BATCH_WIDE") && atoi(getenv("TR_BATCH_WIDE")) == 1;
-    if (!wide && !last_only) {
+    if (!batch_wide && !last_only) {
         for (int i = 0; i < K; ) {
             const int n = stream_tile(slots + i, K - i, exact_grid ? KMAX : 8);
             const int limit = 1 + *std::max_element(positions + i, positions + i + n);
