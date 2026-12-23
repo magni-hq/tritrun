@@ -12,7 +12,7 @@ case "${TR_PAIR_PREFILL:-0}" in
 esac
 EXTRA=""
 read -r MAJ MIN <<< "$(nvcc --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\1 \2/p')"
-if [ "$MAJ" -gt 12 ] || { [ "$MAJ" -eq 12 ] && [ "$MIN" -ge 8 ]; }; then EXTRA="-gencode arch=compute_120,code=sm_120"; fi
+if [ "$MAJ" -gt 12 ] || { [ "$MAJ" -eq 12 ] && [ "$MIN" -ge 8 ]; }; then EXTRA="-gencode arch=compute_100,code=sm_100 -gencode arch=compute_120,code=sm_120"; fi
 nvcc "${PAIR[@]}" -O3 -std=c++17 --use_fast_math -shared -Xcompiler -fPIC \
   -gencode arch=compute_75,code=sm_75 \
   -gencode arch=compute_86,code=sm_86 \
