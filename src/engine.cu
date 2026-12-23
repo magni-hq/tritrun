@@ -906,6 +906,7 @@ __global__ __launch_bounds__(NT) void abl_kernel(const u32* W, const signed char
 #ifndef WIDE_NSTAGE
 #define WIDE_NSTAGE 3                                           // shared-memory stages (sm_80+; sm_75 uses 2)
 #endif
+#include "wide_offset.hpp"
 static const int WIDE_GB = 35 * KMAX / 4;                       // 16-byte pieces of a group's activation block
 #ifndef WIDE_NWX
 #define WIDE_NWX 1                                              // warps per block = NW x WIDE_NWX
@@ -1004,7 +1005,8 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
     const int w45 = 4 + (tig >> 1);                             // the word that holds bytes 16 + 2 tig, 17 + 2 tig
     // activation piece i (< PA) of a stage: offset in the group's block.  Tokens past K are staged too (whatever the buffer holds):
     // tokens are independent columns of the products, and their results are not stored
-    auto aoff = [&](const int i) -> int { return i < ACT ? (i / (2 * TOK)) * 2 * KMAX + i % (2 * TOK) : (i < ACT + TOK / 2 ? 8 * KMAX + (i - ACT) : 8 * KMAX + KMAX / 2 + (i - ACT - TOK / 2)); };
+    const int first = KMAX > 128 ? blockIdx.z * TOK : 0;
+    auto aoff = [&](const int i) -> int { return wide_offset<KMAX, TOK>(i, first); };
     u32 rw[RF][2][3];
 #if __CUDA_ARCH__ >= 800
 #define WIDE_STAGE(g_, s_) { uint4* d_ = wsm + (s_) * STG; _Pragma("unroll") for (int c = 0; c < NC; ++c) { const int i = tid + c * NT; \
@@ -1143,7 +1145,7 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
             for (int t = 0; t < TF; ++t)
 #pragma unroll
                 for (int v = 0; v < 2; ++v) {
-                    const int tok = tok0 + t * 8 + 2 * tig + v;
+                    const int tok = first + tok0 + t * 8 + 2 * tig + v;
                     if (tok < K) {
                         const float ir = ss ? ssq_rms_inv(ss[tok], D_MODEL) : 1.0f;
 #pragma unroll
@@ -1162,7 +1164,7 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
     for (int t = 0; t < TF; ++t)
 #pragma unroll
         for (int v = 0; v < 2; ++v) {
-            const int tok = tok0 + t * 8 + 2 * tig + v;
+            const int tok = first + tok0 + t * 8 + 2 * tig + v;
             if (tok < K) {
                 const float ir = ss ? ssq_rms_inv(ss[tok], D_MODEL) : 1.0f;
 #pragma unroll
@@ -3817,7 +3819,7 @@ struct Engine {
         else if (K <= 8) MVM_GO(8, MVM_K8_NT, MVM_K8_RPT, MVM_K8_PFD)
 #define WIDE_GO(TF, NW) { const size_t sm_ = wide_smem((TF) * 8, WIDE_ROWS(NW), cc_major); static bool set_ = false; \
         if (!set_) { CK(cudaFuncSetAttribute(mvm_wide_kernel<TF, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_)); set_ = true; } \
-        mvm_wide_kernel<TF, NW><<<dim3(glu ? glu / (WIDE_ROWS(NW) / 2) : (yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts), NW * WIDE_NWX * 32, sm_, st>>>(w, (const uint4*) A, y, G, yrows, K, ss, parts, glu); }
+        mvm_wide_kernel<TF, NW><<<dim3(glu ? glu / (WIDE_ROWS(NW) / 2) : (yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts, (K + TF * 8 - 1) / (TF * 8)), NW * WIDE_NWX * 32, sm_, st>>>(w, (const uint4*) A, y, G, yrows, K, ss, parts, glu); }
         else {
             int nw = 8; wide_cfg(yrows, G, &nw);
             if (nw == 4) { if (K <= 32) WIDE_GO(4, 4) else if (K <= 64) WIDE_GO(8, 4) else WIDE_GO(16, 4) }
