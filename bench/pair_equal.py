@@ -11,7 +11,7 @@ from tritrun.engine import Engine
 
 
 def prefill(engine, prompts, paired):
-    length = len(prompts[0])
+    length = len(prompts[0]) if len(prompts) else 0
     if length == 0 or length % 128 or any(len(p) != length for p in prompts):
         raise ValueError("expected equal prompt lengths in complete 128-token chunks")
     ids = []
