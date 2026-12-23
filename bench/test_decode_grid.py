@@ -3,7 +3,7 @@ import io
 import os
 import unittest
 from unittest.mock import patch
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 import numpy as np
 
@@ -29,7 +29,7 @@ class Recorder:
 
 
 class DecodeGridTest(unittest.TestCase):
-    @patch.dict(os.environ, TR_BATCH_EXACT="1", TR_BATCH_WIDE="0")
+    @patch.dict(os.environ, TR_BATCH_EXACT="1", TR_BATCH_WIDE="0", TR_MMA="5")
     @patch("bench.decode_grid.check")
     @patch("bench.decode_grid.Engine")
     def test_requested_allocation(self, engine, verify):
@@ -39,6 +39,15 @@ class DecodeGridTest(unittest.TestCase):
             main(["model"] + args)
             engine.return_value.batch_init.assert_called_once_with(expected)
             verify.assert_called_once_with(engine.return_value)
+
+    @patch.dict(os.environ, TR_BATCH_EXACT="1", TR_BATCH_WIDE="0", TR_MMA="5")
+    @patch("bench.decode_grid.Engine")
+    def test_disabled_mma(self, engine):
+        for threshold in ("0", "9", ""):
+            with patch.dict(os.environ, TR_MMA=threshold), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    main(["model"])
+        engine.assert_not_called()
 
     def test_coverage(self):
         for capacity, widths in (

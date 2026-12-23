@@ -42,6 +42,11 @@ def main(argv=None):
         parser.error("capacity must be in [8, 128]")
     if os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE") == "1":
         parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset")
+    # The engine silently falls back to serial tiles when mma_ok(8) is false.
+    if "TR_MMA" in os.environ and os.environ["TR_MMA"] not in {
+        "-1", "1", "2", "3", "4", "5", "6", "7", "8"
+    }:
+        parser.error("unset TR_MMA or choose a threshold from 1 to 8")
     engine = Engine(args.model, ctx=1536, mtp=False)
     engine.batch_init(args.capacity)
     check(engine)
