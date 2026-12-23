@@ -4029,8 +4029,7 @@ struct Engine {
                         return;
                     }
                 }
-                if ((K >= 9 && K <= 15) || (K >= 25 && K <= 31) || (K >= 33 && K <= 47) || (K >= 49 && K <= 63) ||
-                    (K >= 65 && K <= 79) || (K >= 81 && K <= 95)) {
+                if (K % 16 != 0 && ((K >= 9 && K <= 15) || (K >= 25 && K <= 127))) {
                     // Keep an odd final tile narrow. All offsets are in live rows.
                     const int prefix = K % 16 <= 8 ? K / 16 * 16 : K;
                     const int window = std::min(wg, mma_wg / 2);
