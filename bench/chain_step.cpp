@@ -62,6 +62,14 @@ struct Engine {
 #include "../src/chain_step.hpp"
 };
 
+// Low-VRAM engines lower kmax below KMAX. A verifier tile must fit it.
+struct LowVram {
+    static constexpr int KMAX=128, KLOG=8;
+    int kmax=32;
+    bool exact_grid=true;
+#include "../src/chain_grid.hpp"
+};
+
 int main() {
     Engine check;
     assert(check.configure_chain_grid(nullptr,128) && check.prefix_capacity==6);
@@ -76,6 +84,11 @@ int main() {
     assert(!check.configure_chain_grid("32",128,"8"));
     assert(!check.configure_chain_grid("16",128));
     check.exact_grid=true;
+    LowVram low;
+    assert(low.configure_chain_grid("32",128) && low.verify_rows==32);
+    assert(!low.configure_chain_grid("64",128) && low.verify_rows==32);
+    low.kmax=16;
+    assert(!low.configure_chain_grid("32",128) && low.configure_chain_grid("16",128,"8"));
     int tested=0;
     for(int tile=8;tile<=128;tile*=2) {
         for(int capacity=1;capacity<=128;++capacity) {
