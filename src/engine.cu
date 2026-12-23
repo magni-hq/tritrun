@@ -4383,7 +4383,7 @@ void tr_reset(void* p) { ((Engine*) p)->reset_state(); }
 void tr_rank_stats(void* p, double* out) { memcpy(out, ((Engine*) p)->rank_st, sizeof(((Engine*) p)->rank_st)); }
 void tr_spec_hist(void* p, double* out) { memcpy(out, ((Engine*) p)->spec_hist, sizeof(((Engine*) p)->spec_hist)); }
 
-// greedy generation.  prompt: n tokens; D drafts per round (0 = plain).  Returns number of generated tokens; stats: [rounds, accepted drafts, mtp calls]
+// greedy generation.  prompt: n tokens; D drafts per round (0 = plain).  Returns number of generated tokens; stats: [rounds, emitted draft matches, proposals, kept tokens, decode seconds]
 int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, int n_eos, int D, int* out, double* stats) {
     Engine* e = (Engine*) p;
     auto is_eos = [&](int t) { for (int i = 0; i < n_eos; ++i) if (eos[i] == t) return true; return false; };
@@ -4567,7 +4567,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
             }
         }
         // Reserve the verifier token, as in a bounded chain request.
-        dr = DraftStats::bounded(dr, max_new - out_n);
+        dr = DraftStats::bounded(dr, max_new - out_n, Engine::logit_rows);
         const bool timed = sprof;
         auto t0 = tnow();
         if (timed) e->sync();
@@ -4658,7 +4658,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
             if (is_eos(cur_tok)) break;
             continue;
         }
-        const int width = DraftStats::bounded(D, max_new - out_n);
+        const int width = DraftStats::bounded(D, max_new - out_n, Engine::logit_rows);
         // drafts: rows at kv positions pos (embed cur_tok, h_last), pos+1, ...
         int drafted[KREC]; int dn = 0; const float* hp = h_last;
         for (int d = 0; d < width; ++d) {
