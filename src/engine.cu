@@ -3816,8 +3816,12 @@ struct Engine {
             const signed char* A_ = A; const float* d8_ = d8; const int* sa_ = sa;
             // Reuse each decoded fragment for two full tiles. Keep the narrow
             // partitions, 32-element scales and total shared memory budget.
-            static const bool paired = getenv("TR_MMA_TILES") && atoi(getenv("TR_MMA_TILES")) == 2;
-            if (paired && grid_decode() && K % 16 == 0 && !ga.gy && g_mma_rt == 1 && cc == 90) {
+            static const int tiles = [] {
+                const char* value = getenv("TR_MMA_TILES");
+                return value ? (atoi(value) == 2 ? 2 : 1) : 0;
+            }();
+            const bool paired = tiles ? tiles == 2 : cc == 103;
+            if (paired && (cc == 90 || cc == 103) && grid_decode() && K % 16 == 0 && !ga.gy && g_mma_rt == 1) {
                 const int window = std::min(wg, mma_wg / 2);
                 klaunch(true, mvm_mma_kernel<1, false, 2>, dim3(nb, parts, K / 16), dim3(256),
                         (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, window, gr);

@@ -90,6 +90,10 @@ class GridTest(unittest.TestCase):
             engine.assert_called_once_with("model", ctx=1536, mtp=False)
             engine.return_value.batch_init.assert_called_once_with(128)
             run.assert_called_once_with(engine.return_value)
+            run.reset_mock()
+            with patch.dict(os.environ, {"TR_BATCH_EXACT": "1"}, clear=True):
+                main(["model"])
+            run.assert_called_once_with(engine.return_value)
 
     def test_corrupt_last_tile(self):
         for fault in ('alias', 'sign', 'truncated'):

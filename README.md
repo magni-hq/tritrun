@@ -264,3 +264,17 @@ python -m tritrun.cli Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf "Write a haiku abou
 ---
 
 <div align="center"><sub>Built at Magni.</sub></div>
+
+### Exact batched decode
+
+With `TR_BATCH_EXACT=1` on B300 (SM 10.3), independent decode rows in
+multiples of 16 share a weight decode across two eight-row tiles at the
+default row tiling. This preserves 32-element activation scales and the
+partition reduction order. Single-stream prompt chunks use the original
+prefill path. Set `TR_MMA_TILES=1` before startup to disable pairing.
+SM 9.0 requires explicit opt-in with `TR_MMA_TILES=2`.
+
+To check the B300 default, run
+`PYTHONPATH=. TR_BATCH_EXACT=1 python3 bench/paired_grid.py MODEL`.
+The check compares logits and greedy IDs against individual streams and
+verifies that paired launches occurred at eligible widths.
