@@ -29,7 +29,11 @@ class Fixture:
         self.count = (self.count + delta) % (1 << 32)
         self.calls.append((list(tokens), list(slots), list(positions)))
         result = np.array([[t, s, p, 0] for t, s, p in zip(tokens, slots, positions)], dtype=np.float32)
+        if self.fault == 'double':
+            return result.astype(np.float64)
         if len(tokens) == 1:
+            if self.fault == 'surplus_ref':
+                return np.vstack((result, result))
             if self.fault == 'nan':
                 result[0, 0] = np.nan
             if self.fault == 'empty':
@@ -37,6 +41,10 @@ class Fixture:
             if self.fault == 'rank':
                 return result[:, None, :]
         if len(tokens) == self.width and positions[0] == 2:
+            if self.fault == 'surplus':
+                return np.vstack((result, result[-1]))
+            if self.fault == 'integer':
+                return result.view(np.uint32)
             if self.fault == 'alias':
                 result[-1] = result[0]
             if self.fault == 'sign':
@@ -77,7 +85,7 @@ class GridTest(unittest.TestCase):
                 check(Fixture(fault, width))
 
     def test_bad_references(self):
-        for fault in ('nan', 'empty', 'rank'):
+        for fault in ('nan', 'empty', 'rank', 'surplus_ref', 'double'):
             engine = Fixture(fault)
             with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, "invalid reference"):
                 check(engine)
@@ -103,6 +111,12 @@ class GridTest(unittest.TestCase):
             with patch.dict(os.environ, {"TR_BATCH_EXACT": "1"}, clear=True):
                 main(["model"])
             run.assert_called_once_with(engine.return_value)
+
+    def test_invalid_batch_layout(self):
+        for fault in ('surplus', 'integer'):
+            for width in (8, 15, 16, 128):
+                with self.subTest(fault=fault, width=width), self.assertRaisesRegex(AssertionError, "incomplete logits"):
+                    check(Fixture(fault, width))
 
     def test_corrupt_last_tile(self):
         for fault in ('alias', 'sign', 'truncated'):
