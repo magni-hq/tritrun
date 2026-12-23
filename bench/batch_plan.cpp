@@ -3,6 +3,10 @@
 #include <numeric>
 
 int main() {
+    for (int width = 16; width <= 256; ++width) {
+        for (int rows = 1; rows <= 256; ++rows)
+            assert((rows <= batch_row_limit(width)) == (rows <= width && rows <= 128));
+    }
     std::vector<int> lengths(128);
     int tokens[128] = {}, slots[128], positions[128] = {};
     std::iota(slots, slots+128, 0);
