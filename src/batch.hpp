@@ -47,7 +47,7 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
     static const bool wide = getenv("TR_BATCH_WIDE") && atoi(getenv("TR_BATCH_WIDE")) == 1;
     if (!wide && !last_only) {
         for (int i = 0; i < K; ) {
-            const int n = stream_tile(slots + i, K - i);
+            const int n = stream_tile(slots + i, K - i, exact_grid ? KMAX : 8);
             const int limit = 1 + *std::max_element(positions + i, positions + i + n);
             batch_forward(n, tokens + i, slots + i, positions + i, next + i,
                           logits ? logits + (size_t) i * n_vocab : nullptr,

@@ -24,10 +24,10 @@ inline int plan_rows(int n, const int* tokens, const int* slots, const int* posi
 
 // Called only after plan_rows. A prompt must keep the width used in isolation.
 // Group adjacent independent decode rows without splitting any prompt.
-inline int stream_tile(const int* slots, int n) {
+inline int stream_tile(const int* slots, int n, int decode_width = 8) {
     int k = 1;
     while (k < n && slots[k] == slots[0]) ++k;
     if (k > 1) return k;
-    while (k < n && k < 8 && (k + 1 == n || slots[k] != slots[k + 1])) ++k;
+    while (k < n && k < decode_width && (k + 1 == n || slots[k] != slots[k + 1])) ++k;
     return k;
 }

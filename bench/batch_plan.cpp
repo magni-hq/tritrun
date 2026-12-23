@@ -8,11 +8,13 @@ int main() {
     std::iota(slots, slots+128, 0);
     for (int n = 1; n <= 128; ++n) {
         assert(stream_tile(slots, n) == std::min(n, 8));
+        assert(stream_tile(slots, n, 128) == n);
         for (int start = 0; start + 1 < n; ++start) {
             int mixed[128];
             std::iota(mixed, mixed+n, 0);
             std::fill(mixed+start, mixed+n, start);
             assert(stream_tile(mixed, n) == (start ? std::min(start, 8) : n));
+            assert(stream_tile(mixed, n, 128) == (start ? start : n));
             assert(stream_tile(mixed+start, n-start) == n-start);
         }
     }

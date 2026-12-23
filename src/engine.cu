@@ -2876,7 +2876,16 @@ __device__ __forceinline__ void mma_s8c(int (&D)[4], const u32 (&Af)[4], const u
 }
 template <int RT, bool GT>
 __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
-                                                         const int G, const int parts, const int yrows, const int K, const ssq_t* ssq, const GateArgs ga, const int WG, const int GR) {
+                                                         const int G, const int parts, const int yrows, const int total, const ssq_t* ssq, const GateArgs ga, const int WG, const int GR) {
+    // Only unfused projections use multiple tiles. The gate has a separate
+    // launch for batches above eight rows. Each tile keeps the narrow scales.
+    const int start = 8 * blockIdx.z;
+    const int K = min(8, total - start);
+    A += start * G * 128;
+    d8 += start * G * 4;
+    sa += start * G * 4;
+    Y += (size_t) start * parts * yrows;
+    if (ssq) ssq += start;
     __shared__ __align__(16) uint4 sD[8][RT][2][2][16];         // [warp][row set][fragment][k half][row]: one sub-block of the warp's rows
     extern __shared__ __align__(16) uint4 sX[];                 // activation window: per group [pair of sub-blocks][token][lane t] B fragments,
                                                                 // then [pair][scales, M - sums][lane t] for tokens 2 t, 2 t + 1
@@ -3394,6 +3403,8 @@ struct Engine {
     // TR_SPEC_RANK=1 (measurement): per draft position, rank of the verified token among the draft logits and its relation to the top-2 margin
     const bool rank_on = getenv("TR_SPEC_RANK") != nullptr; float* rank_buf = nullptr; double rank_st[KREC][48] = {};
 
+    bool exact_grid = false;
+    bool grid_decode() const { return exact_grid && batch_max_len; }
     int kmax = KMAX;                                 // widest step (prefill width); below KMAX in the low-VRAM mode
     KvVm kvm;                                        // growable KV caches (see KvVm)
     const int kv_lead = getenv("TR_KV_LEAD") ? std::max(KMAX, atoi(getenv("TR_KV_LEAD"))) : KMAX;   // positions mapped ahead of a step
@@ -3593,10 +3604,20 @@ struct Engine {
         MemTag tw_("work:misc");
         rx = dalloc((size_t) kmax * D_MODEL); irms = dalloc(KMAX); CK(cudaMalloc(&ssq, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t)));
         { MemTag t_("work:act8"); CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 144)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16)); }
+        const char* exact = getenv("TR_BATCH_EXACT");
+        const char* wide = getenv("TR_BATCH_WIDE");
+        exact_grid = exact && atoi(exact) == 1 && !(wide && atoi(wide) == 1) && mma_ok(8);
         wide_cap = 0; for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) wide_cap = std::max(wide_cap, m->yrows);
         { MemTag t_("work:attn_ml"); attn_setup(); }
         { MemTag t_("work:ybuf"); size_t mx = attn_part_floats();                  // also holds the split attention's partial outputs
-          for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) for (int k : { 4, 8, kmax }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k); ybuf = dalloc(mx); aw2_smax = (int) std::max<size_t>(1, std::min<size_t>(8, mx / ((size_t) kmax * 24 * 258))); }
+          size_t decode = 0;
+          for (auto& y : L) for (Mvm* m : { &y.A, &y.B, &y.C, &y.D }) {
+              for (int k : { 4, 8, kmax }) mx = std::max(mx, (size_t) eff_parts(*m, k) * m->yrows * k);
+              if (exact_grid) decode = std::max(decode, (size_t) eff_parts(*m, 1) * m->yrows * kmax);
+          }
+          // Extra decode partials must not change the split order of a prompt.
+          ybuf = dalloc(std::max(mx, decode));
+          aw2_smax = (int) std::max<size_t>(1, std::min<size_t>(8, mx / ((size_t) kmax * 24 * 258))); }
         { MemTag t_("work:logits"); y_logits = dalloc((size_t) KLOG * out.yrows); }
         { MemTag t_("work:qkv_gout_gated"); qkv = dalloc((size_t) kmax * QKV); gout = dalloc((size_t) kmax * D_INNER); gated = dalloc((size_t) kmax * D_INNER); }
         zsum = dalloc((size_t) 8 * (QKV + D_INNER));
@@ -3705,7 +3726,7 @@ struct Engine {
     }
     // --- launches ---
     void prep(int mode, const float* src, int n, int ncols, int parts, int yrows, const float* sgn, const float* w, int upoff, const float* yp, int K, ssq_t* ss = nullptr, int grp = 1) {
-        PrepArgs a{}; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8; a.A = A; a.d8 = d8; a.sa = sa;
+        PrepArgs a{}; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8 && !grid_decode(); a.A = A; a.d8 = d8; a.sa = sa;
 #define PREP_GO(G_) klaunch(K <= 8, prep_kernel<G_>, dim3(n / 1024, K), dim3(256), 0, st, a, mode)
         GRP_SW(grp, PREP_GO)
 #undef PREP_GO
@@ -3740,7 +3761,7 @@ struct Engine {
     }
     int wide_parts(const Mvm& m, int K) const { (void) K; return wide_cfg(m.yrows, m.cols / 128); }
     int eff_parts(const Mvm& m, int K) const {
-        if (K > 8) return wide_parts(m, K);
+        if (K > 8) return grid_decode() ? eff_parts(m, 1) : wide_parts(m, K);
         if (mma_ok(K)) K = 1;                               // the tensor-core kernel stages activations in windows: K = 1 partitions (bit-identical sums)
         const int G = m.cols / 128; const int lim = K > 4 ? 20 : 40; return std::min(G, std::max(m.parts, (G + lim - 1) / lim));
     }
@@ -3755,20 +3776,20 @@ struct Engine {
     }
     // partial results a matmul of K tokens leaves for the next kernel, and the runs of them that the reader sums first
     int out_parts(const Mvm& m, int K) const { const int f = eff_fold(m, K); return (eff_parts(m, K) + f - 1) / f; }
-    int out_grp(const Mvm& m, int K) const { return K > 8 ? 1 : m.fold / eff_fold(m, K); }
+    int out_grp(const Mvm& m, int K) const { return K > 8 && !grid_decode() ? 1 : m.fold / eff_fold(m, K); }
     // logit rows evaluated for a step of K tokens (the last ones)
     static int logit_rows(int K) { return K <= (mma_ok(K) ? KLOG : 4) ? K : 1; }
     // F: fold of the narrow matmul's partitions (see mvm_vec_body); glu: wide steps form silu(gate) * up of D_FF rows (see glu_ok)
     void launch_mvm(const u32* w, float* y, int K, int G, int parts, int yrows, const ssq_t* ss, GateArgs ga = GateArgs{}, int F = 1, int glu = 0) {
         const int nq = (parts + F - 1) / F;                 // partial results written (fold F)
-        if (mma_ok(K)) {                                    // tensor-core kernel for steps of g_mma_min..8 tokens
+        if (mma_ok(K) || (grid_decode() && K > 8)) {       // one block depth per group of up to eight tokens
             const int nb = yrows / (256 * (g_mma_rt == 2 ? 2 : 1)), wg = std::min(mma_wg, (G + parts - 1) / parts);
             const size_t sm = (size_t) wg * MMA_GB * 16;
             static const int gr = getenv("TR_MMA_GR") ? std::max(1, atoi(getenv("TR_MMA_GR"))) : MMA_GR;
             ga.gy = ga.out ? ((GATE96 + gr - 1) / gr + nb - 1) / nb : 0;
             const signed char* A_ = A; const float* d8_ = d8; const int* sa_ = sa;
 #define MMA_GO(RT_) { if (ga.gy) klaunch(true, mvm_mma_kernel<RT_, true>, dim3(nb, parts + ga.gy), dim3(256), sm, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, wg, gr); \
-                      else klaunch(true, mvm_mma_kernel<RT_, false>, dim3(nb, parts), dim3(256), sm, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, wg, gr); }
+                      else klaunch(true, mvm_mma_kernel<RT_, false>, dim3(nb, parts, (K + 7) / 8), dim3(256), sm, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, wg, gr); }
             if (g_mma_rt == 2) MMA_GO(2) else MMA_GO(1)
 #undef MMA_GO
             return;
@@ -3922,7 +3943,7 @@ struct Engine {
         (this->*run)(rows, kc, vc, scratch, ml, K, splits, false);
         PrepArgs a{};
         a.signs = signs[1]; a.n = D_INNER; a.G = D_INNER / 128; a.A = A; a.d8 = d8; a.sa = sa;
-        a.wide = K > 8; a.apart = scratch; a.aml = ml; a.agate = gate; a.aposd = positions; a.asp = asp; a.asmax = splits;
+        a.wide = K > 8 && !grid_decode(); a.apart = scratch; a.aml = ml; a.agate = gate; a.aposd = positions; a.asp = asp; a.asmax = splits;
         prep_kernel<1><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
     }
     // Fixed for the engine context so all widths split a position alike.
@@ -4070,7 +4091,8 @@ struct Engine {
         prefetch_next(y.B, K, pf_frac[1]);
         if (y.recr) {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
-                P("gate", (gate_mma_kernel<GATE_NWG, GATE_MT><<<dim3((K + 7) / 8, 6 / GATE_MT), GATE_NWG * 32, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
+                if (grid_decode()) P("gate", (gate_kernel<<<dim3(96, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)))
+                else P("gate", (gate_mma_kernel<GATE_NWG, GATE_MT><<<dim3((K + 7) / 8, 6 / GATE_MT), GATE_NWG * 32, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
                 if (batch_max_len) P("batch_recurrent", batch_recurrent(batch_layers[il], K, batch_slots, batch_pos))
                 else {
                     P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
@@ -4082,7 +4104,7 @@ struct Engine {
                 else P("conv+gdn", conv_gdn(y, K, nullptr, K > KREC ? nullptr : y.rec_conv, true));
             }
             if (K <= 8) P("prep_ssm", prep(2, gout, D_INNER, D_INNER, 1, QKV + D_INNER, signs[1], y.ssm_norm, 0, zsum, K))   // z summed by conv
-            else P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K));
+            else P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K, nullptr, out_grp(y.A, K)));
         } else if (batch_max_len) {
             auto& b = batch_layers[il];
             P("batch_attention", batch_attention(il, K, batch_slots, batch_pos, b.kc, b.vc, batch_scratch, batch_max_len));
@@ -4101,7 +4123,7 @@ struct Engine {
         P("mvmB", mvm(y.B, K));
         prefetch_next(y.C, K, pf_frac[2]);
         P("prep_norm", prep_norm(&y.B, y.post_norm, K, sP));
-        const bool glu = glu_ok(K);
+        const bool glu = !grid_decode() && glu_ok(K);
         P("mvmC", glu ? launch_mvm(y.C.w, ybuf, K, y.C.cols / 128, 1, y.C.yrows, sP, GateArgs{}, 1, D_FF) : mvm(y.C, K, sP));
         prefetch_next(y.D, K, pf_frac[3]);
         P("prep_swiglu", prep(1, nullptr, D_FF, D_FF, out_parts(y.C, K), y.C.yrows, signs[2], nullptr, glu ? -1 : D_FF, ybuf, K, nullptr, out_grp(y.C, K)));
