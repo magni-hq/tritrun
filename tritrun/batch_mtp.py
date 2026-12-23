@@ -59,6 +59,8 @@ class BatchMTP:
             chain.argtypes = [ctypes.c_void_p, i, p, p, p, i, p, p]
             rc = chain(*args, depth, rows, counts)
         if rc:
+            if rc == -2:
+                raise MemoryError("MTP rollback allocation failed")
             raise ValueError("invalid or stale draft rows")
         if any(k < 1 or k > width for k in counts):
             raise RuntimeError("invalid verified count")

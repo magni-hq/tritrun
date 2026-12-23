@@ -5,11 +5,23 @@
 #include <cstdio>
 #include <vector>
 struct Engine {
-    static constexpr int KMAX=128, D_MODEL=1, pair_width=4, prefix_capacity=6;
+    static constexpr int KMAX=128, D_MODEL=1, pair_width=4;
     static constexpr int conv_words=1, state_words=1, ctx=400, n_vocab=10000;
+    static constexpr int cudaSuccess = 0;
+    size_t dev_bytes=0;
+    bool fail=false;
+    float grown[12];
+    int cudaMalloc(float** p, size_t bytes) {
+        assert(bytes==sizeof(grown) && !dev_bytes);
+        if (fail) return 1;
+        *p=grown;
+        return 0;
+    }
+    void cudaGetLastError() {}
+#include "../src/chain_storage.hpp"
     int verify_width=0, calls=0;
     bool verifying_pairs=false;
-    float hidden[128], *pair_hidden=hidden, hlast[8], saved[12];
+    float hidden[128], *pair_hidden=hidden, hlast[8], saved[8];
     struct Layer { float conv[1][128], gdn[1][128]; };
     std::vector<Layer> batch_layers{Layer{}};
     std::vector<float*> pair_backup{saved};
@@ -41,9 +53,9 @@ struct Engine {
                 batch_layers[0].conv[0][s]=pos[i];
                 batch_layers[0].gdn[0][s]=-pos[i];
             } else {
-                assert(prefix<6);
-                saved[prefix]=pos[i];
-                saved[6+prefix++]=-pos[i];
+                assert(prefix<prefix_capacity);
+                pair_backup[0][prefix]=pos[i];
+                pair_backup[0][prefix_capacity+prefix++]=-pos[i];
             }
         }
     }
@@ -75,7 +87,14 @@ int main() {
         e.pair_lengths=e.lengths;
         ++p[n-1];
         assert(e.pair_step(n,ids,slots,p,rows,counts,depth)==-1 && !e.calls);
+        assert(!e.dev_bytes);
         --p[n-1];
+        if (depth==3 && n>=2) {
+            e.fail=true;
+            assert(e.pair_step(n,ids,slots,p,rows,counts,depth)==-2);
+            assert(!e.calls && !e.dev_bytes && e.prefix_capacity==4 && e.pair_backup[0]==e.saved);
+            e.fail=false;
+        }
         assert(!e.pair_step(n,ids,slots,p,rows,counts,depth));
         for(int i=0;i<n;++i) {
             int s=slots[i], a=e.match[s], last=p[i]+a;

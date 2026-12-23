@@ -1,6 +1,4 @@
-// Verify at most eight target rows per tile. With two four-row chains
-// each layer needs six intermediate states. Last rows write the live state.
-static constexpr int prefix_capacity = 6;
+#include "chain_storage.hpp"
 int verify_width = 2;
 static constexpr int pair_width = 4;
 static constexpr size_t conv_words = 3 * QKV, state_words = 48 * 128 * 128;

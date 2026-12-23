@@ -32,6 +32,10 @@ class TestChain(unittest.TestCase):
             with self.assertRaises(ValueError):
                 batch.step_chain(slots, slots, slots[:-1]+[-1], depth)
             self.assertEqual((batch.drafted, batch.accepted), (proposed, accepted))
+        lib.tr_batch_mtp_chain = lambda *args: -2
+        with self.assertRaises(MemoryError):
+            batch.step_chain(slots, slots, slots, 3)
+        self.assertEqual((batch.drafted, batch.accepted), (proposed, accepted))
         for depth in (0, 4, 1.0, True):
             with self.assertRaises(ValueError):
                 batch.step_chain(slots, slots, slots, depth)
