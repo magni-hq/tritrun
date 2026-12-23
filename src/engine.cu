@@ -4084,6 +4084,7 @@ struct Engine {
         else attn_wide_kernel<<<dim3(24, (K + AW_T - 1) / AW_T), 128, 0, st>>>(q_, g_, kc, vc, ctx, pos, o_, K);
     }
 #include "batch.hpp"
+#include "mtp_cache.hpp"
 #include "batch_mtp.hpp"
     void layer(int il, int K, int pos) {
         Layer& y = L[il];
@@ -4241,9 +4242,8 @@ struct Engine {
         else q4mv_kernel<4><<<dim3((nr + 63) / 64, (K + 3) / 4), 512, 0, st>>>(m.nib, m.sc, x, y, m.rows, r0, m.nblk, ystride, K);
     }
     // MTP K/V rows for K consecutive tokens: (embedding of toks[k], h[k]) at positions pos..pos+K-1.  Uses trunk scratch, no extra VRAM
-    void mtp_catchup(const float* h, const int* toks, int K, int pos, const unsigned char* rows = nullptr) {
-        if (K <= 0) return;
-        kv_ensure(pos + K);
+    void mtp_catchup_into(const float* h, const int* toks, int K, int pos, const unsigned char* rows,
+                          half* kc, half* vc) {
         Mtp& m = mtp;
         float* be = rx; float* cat = qkv; float* y0 = gout; float* yn = gated; float* ykv = Q;
         if (rows) embed_kernel<<<dim3(5, K), 256, 0, st>>>(rows, signs[0], be);     // rows already on the device (GPU drafts)
@@ -4253,7 +4253,7 @@ struct Engine {
         q4mv(m.eh, cat, y0, D_MODEL, K);
         norm(y0, nullptr, nullptr, m.attn_norm, yn, D_MODEL, K);
         q4mv(m.qkv, yn, ykv, 2048, K, 12288, 2048);
-        attn_prep_kernel<1><<<dim3(8, K), 256, 0, st>>>(ykv - 12288, 1, 2048, m.qnorm, m.knorm, m.Q, m.gateb, m.kc, m.vc, ctx, pos, rope_base, 24, nullptr, 1 << 30, (int) kv8);
+        attn_prep_kernel<1><<<dim3(8, K), 256, 0, st>>>(ykv - 12288, 1, 2048, m.qnorm, m.knorm, m.Q, m.gateb, kc, vc, ctx, pos, rope_base, 24, nullptr, 1 << 30, (int) kv8);
     }
     int mtp_row(const float* h, int tok, int pos, bool draft) {
         Mtp& m = mtp;

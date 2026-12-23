@@ -34,14 +34,6 @@ int pair_init() {
     return 0;
 }
 
-void pair_fill(int s, const float* h, const int* ids, int n, int pos) {
-    const size_t off = s * kv_bytes() / sizeof(half);
-    half *k = pair_k + off, *v = pair_v + off;
-    std::swap(k, mtp.kc); std::swap(v, mtp.vc);
-    mtp_catchup(h, ids, n, pos);
-    std::swap(k, mtp.kc); std::swap(v, mtp.vc);
-}
-
 void pair_copy(float* dst, const float* src, size_t words = D_MODEL) {
     CK(cudaMemcpyAsync(dst, src, words * sizeof(float), cudaMemcpyDeviceToDevice, st));
 }
