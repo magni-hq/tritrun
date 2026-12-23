@@ -3,7 +3,7 @@ import ctypes, json, os, subprocess, sys
 import modal
 from modal_common import VOL, GGUF, image
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
-app = modal.App("bonsai25-engine-e2e", image=image.pip_install("tokenizers").add_local_python_source("modal_common")
+app = modal.App("bonsai25-engine-e2e", image=image.pip_install("tokenizers>=0.22.2,<1").add_local_python_source("modal_common")
                 .add_local_dir(os.path.join(ROOT, "src"), "/src").add_local_dir(os.path.join(ROOT, "tritrun"), "/opt/tritrun_pkg/tritrun"))
 W = f"/w/{GGUF}"
 TEXTS = ["Hello, world! 12345 don't 日本語テスト", "def f(x):\n    return x ** 2  # square\n", "   spaces\tand\nnewlines\n\n  x=1;y=2", "The year 2026, I'm thinking…",
