@@ -4135,7 +4135,7 @@ struct Engine {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
                 if (grid_decode()) P("gate", (gate_kernel<<<dim3(96, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)))
                 else P("gate", (gate_mma_kernel<GATE_NWG, GATE_MT><<<dim3((K + 7) / 8, 6 / GATE_MT), GATE_NWG * 32, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
-                if (pair_slots[0] >= 0) pair_recurrent(batch_layers[il], pos);
+                if (pair_slots[0] >= 0) pair_recurrent(batch_layers[il]);
                 else if (batch_max_len) P("batch_recurrent", batch_recurrent(batch_layers[il], K, batch_slots, batch_pos))
                 else {
                     P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
@@ -4509,6 +4509,9 @@ int tr_batch_init(void* p, int capacity) {
 }
 int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next, float* logits) {
     return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;
+}
+int tr_batch_prefill_at(void* p, const int* tokens, const int* slots, const int* positions, int count, int* next) {
+    return p ? ((Engine*) p)->prefill_at(tokens, slots, positions, count, next) : -1;
 }
 int tr_batch_prefill_pair(void* p, const int* tokens, int a, int b, int pos, int* next) {
     const int slots[] = {a, b};

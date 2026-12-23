@@ -15,6 +15,32 @@ class PairTest(unittest.TestCase):
         self.e.lib = SimpleNamespace(tr_batch_prefill_pair=self.fn)
         self.p = [list(range(128)), list(range(128, 256))]
 
+    def test_independent_positions(self):
+        self.e.ctx = 32768
+        self.assertFalse(self.e.supports_prefill_at)
+        with self.assertRaises(ValueError):
+            self.e.batch_prefill_at(self.p, [1, 2], [128, 0])
+
+        def run(_, tokens, slots, positions, count, out):
+            self.assertEqual(list(tokens), list(range(256)))
+            self.assertEqual(list(slots), [121, 3])
+            self.assertEqual(list(positions), [32640, 0])
+            self.assertEqual(count, 2)
+            if out is not None:
+                out[:] = [71, 13]
+            return 0
+
+        fn = self.e.lib.tr_batch_prefill_at = Mock(side_effect=run)
+        submit = self.e.batch_prefill_at
+        for bad in ([], [0], [0, -1], [0, 32641], [0, 2**32]):
+            with self.assertRaises(ValueError):
+                submit(self.p, [121, 3], bad)
+        with self.assertRaises(ValueError):
+            submit(self.p, [121, 121], [0, 0])
+        fn.assert_not_called()
+        self.assertEqual(submit(self.p, [121, 3], [32640, 0]), [71, 13])
+        self.assertIsNone(submit(self.p, [121, 3], [32640, 0], False))
+
     def test_group_capacity(self):
         # Method presence alone cannot distinguish a default build.
         self.assertEqual(self.e.batch_prefill_groups, 1)

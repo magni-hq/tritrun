@@ -142,6 +142,30 @@ class Engine:
             raise ValueError("invalid batch token, slot, position, width or run order")
         return scores if logits else list(out)
 
+    @property
+    def supports_prefill_at(self) -> bool:
+        return hasattr(self.lib, "tr_batch_prefill_at")
+
+    def batch_prefill_at(self, prompts, slots, positions, emit=True):
+        """Ingest two or four complete chunks with independent starting positions."""
+        n = len(slots)
+        if n not in (2, 4) or len(prompts) != n or any(len(p) != 128 for p in prompts):
+            raise ValueError("expected two or four 128-token chunks")
+        if len(set(slots)) != n or any(not 0 <= s < self.capacity for s in slots):
+            raise ValueError("expected distinct allocated slots")
+        if len(positions) != n or any(not 0 <= p <= self.ctx - 128 for p in positions):
+            raise ValueError("expected one valid position per chunk")
+        if not self.supports_prefill_at:
+            raise ValueError("library lacks independent prompt positions")
+        ip = ctypes.POINTER(ctypes.c_int)
+        fn = self.lib.tr_batch_prefill_at
+        fn.argtypes = [ctypes.c_void_p, ip, ip, ip, ctypes.c_int, ip]
+        out = (ctypes.c_int * n)() if emit else None
+        tokens = self._batch_array([token for prompt in prompts for token in prompt])
+        if fn(self.h, tokens, self._batch_array(slots), self._batch_array(positions), n, out):
+            raise ValueError("invalid prompt group or unsupported width")
+        return list(out) if emit else None
+
     def batch_prefill_pair(self, prompts, slots, position=0, emit=True):
         """Two 128-token chunks at one position. Requires -DTR_PAIR_PREFILL."""
         if len(prompts) != 2 or any(len(p) != 128 for p in prompts):
