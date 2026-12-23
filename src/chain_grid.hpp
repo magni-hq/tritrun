@@ -15,6 +15,8 @@ bool configure_chain_grid(const char* setting, int capacity, const char* proposa
     if (setting) {
         for (; rows <= KMAX; rows *= 2)
             if (!std::strcmp(setting, std::to_string(rows).c_str())) break;
+        // Grouped prefill can raise KMAX, but verification uses mixed batch scratch.
+        if (rows > 128) return false;
         if (rows > KMAX || rows > kmax || (rows > 8 && !exact_grid)) return false;
     }
     // The narrow logits buffer holds eight rows. Only change proposal

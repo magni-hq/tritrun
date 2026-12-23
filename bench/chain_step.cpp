@@ -6,8 +6,8 @@
 #include <vector>
 #include <cstring>
 #include <string>
-struct Engine {
-    static constexpr int KMAX=128, D_MODEL=1, KLOG=8, kmax=KMAX;
+template<int MaxRows> struct TestEngine {
+    static constexpr int KMAX=MaxRows, D_MODEL=1, KLOG=8, kmax=KMAX;
     bool exact_grid=true;
     int targets=0;
 #include "../src/chain_grid.hpp"
@@ -62,10 +62,11 @@ struct Engine {
 #include "../src/chain_step.hpp"
 };
 
-int main() {
+template<int MaxRows> void test() {
+    using Engine = TestEngine<MaxRows>;
     Engine check;
     assert(check.configure_chain_grid(nullptr,128) && check.prefix_capacity==6);
-    for(auto bad:{"","0","16x","-32","24","256"})
+    for(auto bad:{"","0","16x","-32","24","256","512"})
         assert(!check.configure_chain_grid(bad,128));
     for(auto bad:{"","0","4","08","8x","16"})
         assert(!check.configure_chain_grid("32",128,bad));
@@ -122,4 +123,10 @@ int main() {
         }
     }
     printf("%d verified slot transitions\n",tested);
+}
+
+int main() {
+    test<128>();
+    test<256>();
+    test<512>();
 }
