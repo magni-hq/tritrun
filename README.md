@@ -267,17 +267,18 @@ python -m tritrun.cli Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf "Write a haiku abou
 
 ### Exact batched decode
 
-With `TR_BATCH_EXACT=1` on B300 (SM 10.3), independent decode rows in
-multiples of 16 share a weight decode across two eight-row tiles at the
-default row tiling. The default also pairs 15 and 31 rows, masking the
-last store. At 8 rows and multiples of 16 the feed-forward projection
-uses a fixed window of ten groups per partition when it fits. These
-paths preserve 32-element activation scales and the
-partition reduction order. Single-stream prompt chunks use the original
-prefill path. Set `TR_MMA_TILES=1` before startup to disable both optimizations.
-`TR_MMA_TILES=2` selects aligned pairing alone on SM 9.0 or 10.3.
+With `TR_BATCH_EXACT=1` on B300 (SM 10.3), default row tiling pairs
+eight-row tiles at multiples of 16 and widths 9–15 and 25–63. At widths
+8, 16, 32, 64 and 128 the engine also packs activations directly into
+MMA windows. These paths preserve 32-element scales and partition
+reduction order. Single-stream prompt chunks use the original prefill path.
+Set `TR_MMA_TILES=1` to disable pairing and packing or `TR_MMA_TILES=2`
+for aligned pairing alone on SM 9.0 or 10.3. Experimental builds with
+`-DTR_PACK_TEST` also enable testing on SM 7.5, 8.6, 8.9 and 12.0.
 
-To check the B300 default, run
-`PYTHONPATH=. TR_BATCH_EXACT=1 python3 bench/paired_grid.py MODEL`.
-The check compares logits and greedy IDs against individual streams and
-verifies that paired launches occurred at eligible widths.
+Run `PYTHONPATH=. TR_BATCH_EXACT=1 python3 bench/paired_grid.py MODEL`
+with `TR_MMA_TILES` unset to check both launch counters, native greedy IDs
+and bitwise logits against individual streams at widths 8–128. The check
+uses positions 0–2 with 1,536 context slots per stream by default.
+Append `--slots 32 --ctx 128` for a smaller allocation covering widths
+8–32. Neither run verifies long-context generation.
