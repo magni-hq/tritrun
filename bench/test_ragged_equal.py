@@ -85,8 +85,34 @@ class Scheduling(unittest.TestCase):
 
         Forged.__name__ = Forged.__qualname__ = "int"
         Forged.__module__ = "builtins"
+        forward = False
+
+        class IntOrder(type):
+            def mro(cls):
+                return int.mro() if forward else type.mro(cls)
+
+        class Reordered(int, metaclass=IntOrder):
+            pass
+
+        reordered = Reordered(8)
+        # Recompute the stored MRO after normal class construction.
+        forward = True
+        Reordered.__bases__ = (int,)
+
+        class Proxy:
+            @property
+            def __class__(self):
+                return int
+
+            def __ge__(self, other):
+                return 8 >= other
+
+            def __le__(self, other):
+                return 8 <= other
+
         for mixed in (False, True):
-            for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), Disguised(8), Forged(500), Forged(8), "8", None):
+            for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), Disguised(8), Forged(500), Forged(8),
+                      reordered, Proxy(), "8", None):
                 with self.subTest(users=n, mixed=mixed), self.assertRaisesRegex(ValueError, "users"):
                     check(None, n, mixed=mixed)
 
