@@ -141,6 +141,32 @@ class RecycleTest(unittest.TestCase):
             with self.subTest(slot=slot), self.assertRaisesRegex(AssertionError, "continuation"):
                 check(Fixture(("chunk", slot)), 7)
 
+    def test_permuted_returns(self):
+        # Only swap returned values. The stored state and feedback stay correct.
+        class Swapped(Fixture):
+            def batch_prefill(self, chunk, slot, pos):
+                value = super().batch_prefill(chunk, slot, pos)
+                if pos and self.fault == ("prefill", len(self.calls)):
+                    # At width seven swap the second and third predictions.
+                    completed = sum(bool(p) for _, p, _ in self.prefills)
+                    cycle, row = divmod(completed - 1, 7)
+                    if row in (1, 2):
+                        return sum(self.prompts[1 + 7 * cycle + (3 - row)])
+                return value
+
+            def batch_step(self, tokens, slots, positions):
+                result = super().batch_step(tokens, slots, positions)
+                if self.fault == ("decode", len(self.calls) - 1):
+                    result[1], result[2] = result[2], result[1]
+                return result
+
+        for start in (0, 8, 16):
+            with self.subTest(start=start), self.assertRaisesRegex(AssertionError, "continuation"):
+                check(Swapped(("prefill", start)), 7)
+            for tick in range(start, start + 7):
+                with self.subTest(tick=tick), self.assertRaisesRegex(AssertionError, "decode"):
+                    check(Swapped(("decode", tick)), 7)
+
     def test_cli(self):
         script = str(Path(__file__).with_name("recycle_slots.py"))
         for options, width in (([], 7), (["--width", "4"], 4)):
