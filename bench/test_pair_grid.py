@@ -103,7 +103,13 @@ class ReportTest(unittest.TestCase):
 
     def test_report(self):
         engine = Mock()
-        engine.tok.encode.side_effect = [[0, 2, 3], [1, 3, 4]] * 2
+        class Tokens(list):
+            def __mul__(self, count):
+                if count > 2:
+                    raise AssertionError("excess prompt allocation")
+                return super().__mul__(count)
+
+        engine.tok.encode.side_effect = [Tokens([0, 2, 3]), Tokens([1, 3, 4])] * 2
         prompts = [[0, 2, 3, 0], [1, 3, 4, 1]]
         refs = [[2]*256, [3]*256]
         cache = {tuple(prompts[0]): refs[0]}
@@ -143,10 +149,11 @@ class ReportTest(unittest.TestCase):
         for ids in ([], [0, 1]):
             with patch.object(pair_equal, "prefill", return_value=(ids, [1])), self.assertRaisesRegex(RuntimeError, "prompt"):
                 pair_equal.check(engine, 1, 128, {})
-        with patch.object(pair_equal, "prefill", return_value=([0], [1])), \
-                patch.object(pair_equal, "decode", return_value=[[8]*256]), redirect_stdout(io.StringIO()), \
-                self.assertRaisesRegex(SystemExit, "greedy mismatch"):
-            pair_equal.check(engine, 1, 128, {})
+        for token in (0, 8):
+            with patch.object(pair_equal, "prefill", return_value=([0], [1])), \
+                    patch.object(pair_equal, "decode", return_value=[[token]*256]), redirect_stdout(io.StringIO()), \
+                    self.assertRaisesRegex(SystemExit, "greedy mismatch"):
+                pair_equal.check(engine, 1, 128, {})
 
     def test_cli(self):
         for length in (None, 1024, 8192, 32768):

@@ -2,7 +2,7 @@
 import ctypes
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from bench.pair_equal import prefill
 from tritrun.engine import Engine
@@ -20,7 +20,8 @@ class PairTest(unittest.TestCase):
     def test_groups(self):
         self.assertEqual(self.e.batch_prefill_groups, 1)
         for width in (1, 2):
-            query = Mock(return_value=width)
+            query = MagicMock(return_value=width)
+            query.__bool__.return_value = False
             self.e.lib.tr_batch_prefill_groups = query
             self.assertEqual(self.e.batch_prefill_groups, width)
             query.assert_called_once_with(self.e.h)
