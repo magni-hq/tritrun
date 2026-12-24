@@ -222,3 +222,62 @@ class Scheduling(unittest.TestCase):
                 return tokens
         with self.assertRaisesRegex(AssertionError, "output_index"):
             check(Broken(), 8, mixed=True)
+
+    def test_invalid_cli_before_loading(self):
+        cases = {"--users": set(range(0, 130)) - {8, 16, 32, 64, 128} | {256, -1},
+                 "--prefix": (-128, -1, 0, 1, 64, 127, 129, 192, 255, 257)}
+        for flag, values in cases.items():
+            for value in values:
+                with self.subTest(flag=flag, value=value), patch("bench.ragged_equal.Engine") as engine:
+                    with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as exc:
+                        main(["model", flag, str(value)])
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn(flag[2:], errors.getvalue())
+                    engine.assert_not_called()
+
+    def test_output_counts(self):
+        for delta in (-1, 1):
+            def resize(ids):
+                return ids[:-1] if delta < 0 else ids + [0]
+
+            class WrongSolo(Recorder):
+                def generate(self, *args):
+                    ids, stats = super().generate(*args)
+                    return resize(ids), stats
+
+            class WrongBatch(Recorder):
+                def batch_step(self, *args):
+                    return resize(super().batch_step(*args))
+
+            for mixed in (False, True):
+                with self.subTest(delta=delta, mixed=mixed):
+                    with self.assertRaisesRegex(ValueError, "short reference"):
+                        check(WrongSolo(), 8, mixed=mixed)
+                    with self.assertRaisesRegex(ValueError, "wrong number of predictions"):
+                        check(WrongBatch(), 8, mixed=mixed)
+
+    def test_prefill_mismatch(self):
+        for delta in (-1, 1):
+            class WrongFirst(Recorder):
+                def batch_prefill(self, *args):
+                    return super().batch_prefill(*args) + delta
+
+            with self.subTest(delta=delta), self.assertRaises(AssertionError) as exc:
+                check(WrongFirst(), 8)
+            expected = ord("0")
+            self.assertEqual(exc.exception.args[0], dict(users=8, mixed=False, slot=7,
+                             position=0, output_index=0, expected=expected, actual=expected + delta))
+
+    def test_prefill_ranges(self):
+        engine = Recorder()
+        with patch.object(engine, "batch_prefill", wraps=engine.batch_prefill) as prefill:
+            check(engine, 9, mixed=True, prefix=384)
+        calls = [(slot, pos, len(tokens)) for (tokens, slot, pos), _ in prefill.call_args_list]
+        self.assertEqual(calls[:11], [(8-i, 0, n) for i, n in enumerate(
+            (1, 31, 32, 33, 63, 64, 127, 128))] + [(0, p, 128) for p in (0, 128, 256)])
+        # Direct callers can end with a partial chunk before the mixed step.
+        engine = Recorder()
+        with patch.object(engine, "batch_prefill", wraps=engine.batch_prefill) as prefill:
+            check(engine, 1, mixed=True, prefix=129)
+        self.assertEqual([(s, p, len(t)) for (t, s, p), _ in prefill.call_args_list[:2]],
+                         [(0, 0, 128), (0, 128, 1)])
