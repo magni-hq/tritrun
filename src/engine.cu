@@ -2528,7 +2528,7 @@ __global__ void l2pf_kernel(const L2Pf f) {
 __global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out,
                               const __grid_constant__ LogitMasks masks) {
     const int k = blockIdx.y;
-    float bv = -1e38f; int bi = 0x7fffffff;
+    float bv = -INFINITY; int bi = 0x7fffffff;
     pdl_launch();
     pdl_wait();
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
@@ -2542,7 +2542,8 @@ __global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out,
         if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
     }
     if ((threadIdx.x & 31) == 0) {
-        const u32 b = (u32) __float_as_int(bv);
+        // Both signs of zero tie. Let the lower token ID decide across warps.
+        const u32 b = bv == 0.f ? 0u : (u32) __float_as_int(bv);
         const u32 ord = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
         const ssq_t key = ((ssq_t) ord << 32) | (ssq_t) (u32) (~(u32) bi);
         atomicMax(out + k, key);
@@ -3265,7 +3266,7 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
 // step, so a whole round of drafts runs without the host.  Drafts need no bit-identity: verification decides what is kept.
 // ---------------------------------------------------------------------------------------------
 __global__ void argmax_parts_kernel(const float* y, int parts, int yrows, int n, ssq_t* out) {
-    float bv = -1e38f; int bi = 0x7fffffff;
+    float bv = -INFINITY; int bi = 0x7fffffff;
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
         float v = 0;
         for (int p = 0; p < parts; ++p) v += y[(size_t) p * yrows + i];
@@ -3276,7 +3277,8 @@ __global__ void argmax_parts_kernel(const float* y, int parts, int yrows, int n,
         if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
     }
     if ((threadIdx.x & 31) == 0) {
-        const u32 b = (u32) __float_as_int(bv);
+        // Both signs of zero tie. Let the lower token ID decide across warps.
+        const u32 b = bv == 0.f ? 0u : (u32) __float_as_int(bv);
         const u32 ord = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
         atomicMax(out, ((ssq_t) ord << 32) | (ssq_t) (u32) (~(u32) bi));
     }
@@ -3284,7 +3286,7 @@ __global__ void argmax_parts_kernel(const float* y, int parts, int yrows, int n,
 // draft trees: the runner-up of a draft row (the best id other than the top-1 in key[0]) into key[1]
 __global__ void argmax2_parts_kernel(const float* y, int parts, int yrows, int n, ssq_t* key) {
     const int ex = (int) (u32) ~(u32) (key[0] & 0xFFFFFFFFu);
-    float bv = -1e38f; int bi = 0x7fffffff;
+    float bv = -INFINITY; int bi = 0x7fffffff;
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
         if (i == ex) continue;
         float v = 0;
@@ -3296,7 +3298,8 @@ __global__ void argmax2_parts_kernel(const float* y, int parts, int yrows, int n
         if (v2 > bv || (v2 == bv && i2 < bi)) { bv = v2; bi = i2; }
     }
     if ((threadIdx.x & 31) == 0 && bi != 0x7fffffff) {
-        const u32 b = (u32) __float_as_int(bv);
+        // Both signs of zero tie. Let the lower token ID decide across warps.
+        const u32 b = bv == 0.f ? 0u : (u32) __float_as_int(bv);
         const u32 ord = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
         atomicMax(key + 1, ((ssq_t) ord << 32) | (ssq_t) (u32) (~(u32) bi));
     }
