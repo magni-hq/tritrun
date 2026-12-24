@@ -106,7 +106,8 @@ class RecycleTest(unittest.TestCase):
             def __le__(self, other):
                 return True
 
-        Forged.__name__ = "int"
+        Forged.__name__ = Forged.__qualname__ = "int"
+        Forged.__module__ = "builtins"
         for width in (-1, 0, 128, 129, True, False, 1.0, "7", None, Forged(7), Forged(500)):
             with self.subTest(width=width), self.assertRaisesRegex(ValueError, "width"):
                 check(None, width)
@@ -261,7 +262,8 @@ class RecycleTest(unittest.TestCase):
             def __ne__(self, other):
                 return False
 
-        LyingList.__name__ = "list"
+        LyingList.__name__ = LyingList.__qualname__ = "list"
+        LyingList.__module__ = "builtins"
 
         class Changed(Fixture):
             def batch_prefill(self, chunk, slot, pos):
@@ -319,7 +321,8 @@ class RecycleTest(unittest.TestCase):
         class Alias(int):
             pass
 
-        Alias.__name__ = "int"
+        Alias.__name__ = Alias.__qualname__ = "int"
+        Alias.__module__ = "builtins"
 
         class BadReturn(Fixture):
             def generate(self, *args):
@@ -374,7 +377,7 @@ class RecycleTest(unittest.TestCase):
         script = str(Path(__file__).with_name("recycle_slots.py"))
         module = ModuleType("tritrun.engine")
         module.Engine = Mock()
-        for width in ("0", "-1", "128", "129", "7.0"):
+        for width in ("0", "-1", "128", "129", "7.0", "0x7"):
             with self.subTest(width=width), patch.dict(sys.modules, {"tritrun.engine": module}), \
                     patch.object(sys, "argv", [script, "weights", "--width", width]), \
                     patch.object(sys, "stderr", io.StringIO()) as err:
