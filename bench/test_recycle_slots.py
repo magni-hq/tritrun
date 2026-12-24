@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from bench.recycle_slots import _valid_ids, check
 
 
-def lookalike(base):
+def alias_meta(base):
     """Forward public type metadata and equality while retaining a distinct type."""
     class Metaclass(type):
         def __eq__(cls, other):
@@ -41,7 +41,11 @@ def lookalike(base):
                 return type.mro(cls)
             return base.mro()
 
-    class Alias(base, metaclass=Metaclass):
+    return Metaclass
+
+
+def lookalike(base):
+    class Alias(base, metaclass=alias_meta(base)):
         @property
         def __class__(self):
             return base
@@ -110,6 +114,56 @@ class Fixture:
         return result
 
 
+def reordered(value):
+    """Change the stored method resolution order after constructing the value."""
+    base = type(value)
+    ready = False
+
+    class Meta(type):
+        def mro(cls):
+            return base.mro() if ready else type.mro(cls)
+
+    class Alias(base, metaclass=Meta):
+        pass
+
+    result = Alias(value)
+    ready = True
+    Alias.__bases__ = (base,)
+    return result
+
+
+def proxy(value):
+    """Keep object as the direct base, while reporting the wrapped type."""
+    base = type(value)
+
+    class Proxy(metaclass=alias_meta(base)):
+        @property
+        def __class__(self):
+            return base
+
+        def __ge__(self, other):
+            return value >= other
+
+        def __le__(self, other):
+            return value <= other
+
+        def __eq__(self, other):
+            return value == other
+
+        def __iter__(self):
+            return iter(value)
+
+        def __len__(self):
+            return len(value)
+
+        def __getitem__(self, key):
+            return value[key]
+
+    Proxy.__name__ = Proxy.__qualname__ = base.__name__
+    Proxy.__module__ = base.__module__
+    return Proxy()
+
+
 class RecycleTest(unittest.TestCase):
     def test_invalid_chunks(self):
         for slot, pos, size in ((127, 256, 0), (127, 128, 0), (127, 256, 1),
@@ -137,7 +191,8 @@ class RecycleTest(unittest.TestCase):
 
         Forged.__name__ = Forged.__qualname__ = "int"
         Forged.__module__ = "builtins"
-        for width in (-1, 0, 128, 129, True, False, 1.0, "7", None, Forged(7), Forged(500)):
+        for width in (-1, 0, 128, 129, True, False, 1.0, "7", None, Forged(7), Forged(500),
+                      reordered(7), proxy(7)):
             with self.subTest(width=width), self.assertRaisesRegex(ValueError, "width"):
                 check(None, width)
 
@@ -376,9 +431,9 @@ class RecycleTest(unittest.TestCase):
         for stage, message in (("reference", "isolated"), ("container", "isolated"),
                                ("guard", "guard prefill"), ("first", "continuation"),
                                ("decode", "decode"), ("missing", "decode")):
-            conversions = (float, token_alias, lambda x: -1, lambda x: None)
+            conversions = (float, token_alias, reordered, proxy, lambda x: -1, lambda x: None)
             if stage == "container":
-                conversions = (tuple, list_alias, lambda x: None)
+                conversions = (tuple, list_alias, reordered, proxy, lambda x: None)
             elif stage == "missing":
                 conversions = (None,)
             for convert in conversions:
