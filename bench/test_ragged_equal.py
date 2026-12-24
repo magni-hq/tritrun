@@ -50,6 +50,12 @@ class Scheduling(unittest.TestCase):
             pass
 
         class LooksLikeInt(type):
+            def __subclasscheck__(cls, candidate):
+                return candidate is int
+
+            def __instancecheck__(cls, value):
+                return type(value) is int
+
             def __eq__(cls, other):
                 return other is int
 
@@ -115,6 +121,23 @@ class Scheduling(unittest.TestCase):
                       reordered, Proxy(), "8", None):
                 with self.subTest(users=n, mixed=mixed), self.assertRaisesRegex(ValueError, "users"):
                     check(None, n, mixed=mixed)
+
+    def test_reject_user_count_before_invoking_user_hooks(self):
+        def unexpected(*args, **kwargs):
+            raise AssertionError("untrusted count hook called")
+
+        class CountMeta(type):
+            __subclasscheck__ = __instancecheck__ = unexpected
+            __eq__ = __ne__ = __hash__ = unexpected
+            __getattribute__ = __repr__ = __str__ = unexpected
+
+        class Count(int, metaclass=CountMeta):
+            __getattribute__ = __int__ = __index__ = unexpected
+            __eq__ = __le__ = __ge__ = __lt__ = __gt__ = unexpected
+
+        for mixed in (False, True):
+            with self.assertRaisesRegex(ValueError, "users"):
+                check(None, Count(8), mixed=mixed)
 
     def test_first_call_per_pool_size(self):
         lengths = [1, 31, 32, 33, 63, 64, 127] + list(range(128, 249))
