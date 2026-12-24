@@ -3794,6 +3794,11 @@ struct Engine {
     // logit rows evaluated for a step of K tokens (the last ones)
     static int logit_rows(int K) { return K <= (mma_ok(K) ? KLOG : 4) ? K : 1; }
     // F: fold of the narrow matmul's partitions (see mvm_vec_body); glu: wide steps form silu(gate) * up of D_FF rows (see glu_ok)
+    // Each shared object registers its own CUDA kernels. Keep the function-local
+    // shared memory opt-in flags with those kernels when loading multiple builds.
+#if defined(__ELF__) && defined(__GNUC__)
+    __attribute__((visibility("hidden")))
+#endif
     void launch_mvm(const u32* w, float* y, int K, int G, int parts, int yrows, const ssq_t* ss, GateArgs ga = GateArgs{}, int F = 1, int glu = 0) {
         const int nq = (parts + F - 1) / F;                 // partial results written (fold F)
         if (mma_ok(K) || (grid_decode() && K > 8)) {       // one block depth per group of up to eight tokens
