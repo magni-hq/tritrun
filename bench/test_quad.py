@@ -117,3 +117,23 @@ class QuadTest(unittest.TestCase):
         del self.e.lib.tr_batch_prefill_quad
         with self.assertRaises(ValueError):
             _ = self.e.batch_prefill_groups
+
+    def test_first_excess_prompt_is_never_opened(self):
+        class Extra:
+            def __iter__(self):
+                raise AssertionError("read fifth prompt")
+        self.reject(self.rows + [Extra()], self.slots)
+
+    def test_duplicate_extra_slot_and_first_slot_bounds(self):
+        self.reject(self.rows, self.slots + [self.slots[-1]])
+        self.reject(self.rows, [128, 1, 2, 3])
+
+    def test_default_position_and_width_query(self):
+        self.e.batch_prefill_quad(self.rows, self.slots)
+        self.assertEqual(self.fn.call_args.args[3], 0)
+        del self.e.lib.tr_batch_prefill_quad
+        for width in (1, 2):
+            query = Mock(return_value=width)
+            self.e.lib.tr_batch_prefill_groups = query
+            self.assertEqual(self.e.batch_prefill_groups, width)
+            query.assert_called_once_with(self.e.h)

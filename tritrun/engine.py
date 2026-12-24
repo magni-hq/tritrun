@@ -190,7 +190,7 @@ class Engine:
         # Bound reads and validate the same snapshot that backs the native call.
         try:
             rows = []
-            for row in islice(prompts, 5):
+            for row in prompts:
                 if len(rows) == 4:
                     raise ValueError("expected four prompts")
                 rows.append([integer(t) for t in islice(row, 129)])
