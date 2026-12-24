@@ -136,22 +136,32 @@ class Engine:
             raise ValueError("expected nonnegative int32 values")
         return (ctypes.c_int * len(values))(*values)
 
-    def batch_step(self, tokens, slots, positions) -> List[int]:
-        """One contiguous run per slot. Position zero starts a fresh sequence."""
-        return self._batch_step(tokens, slots, positions, False)
+    def batch_step(self, tokens, slots, positions, *, tokenwise=False) -> List[int]:
+        """One contiguous run per slot. Position zero starts a fresh sequence.
 
-    def batch_step_logits(self, tokens, slots, positions):
+        Set tokenwise=True to treat repeated rows as consecutive decode
+        tokens instead of a prompt chunk. Requires the exact decode grid.
+        """
+        return self._batch_step(tokens, slots, positions, False, tokenwise=tokenwise)
+
+    def batch_step_logits(self, tokens, slots, positions, *, tokenwise=False):
         """Advance the same state as batch_step and return a NumPy float32 matrix."""
-        return self._batch_step(tokens, slots, positions, True)
+        return self._batch_step(tokens, slots, positions, True, tokenwise=tokenwise)
 
-    def batch_step_with_logits(self, tokens, slots, positions):
+    def batch_step_with_logits(self, tokens, slots, positions, *, tokenwise=False):
         """Advance once and return both native greedy IDs and float32 logits."""
-        return self._batch_step(tokens, slots, positions, True, return_ids=True)
+        return self._batch_step(tokens, slots, positions, True, return_ids=True, tokenwise=tokenwise)
 
-    def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False):
+    def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False, tokenwise=False):
         n = len(tokens)
         if not hasattr(self, "capacity") or not 1 <= n <= 128 or n != len(slots) or n != len(positions):
             raise ValueError("initialize batch and supply 1..128 aligned rows")
+        step = self.lib.tr_batch_step
+        if tokenwise:
+            step = getattr(self.lib, "tr_batch_step_tokenwise", None)
+            if step is None:
+                raise RuntimeError("rebuild libtritrun for tokenwise steps")
+            step.argtypes = self.lib.tr_batch_step.argtypes
         out = (ctypes.c_int * n)()
         ptr = None
         if logits:
@@ -159,8 +169,11 @@ class Engine:
             self.lib.tr_vocab.argtypes = [ctypes.c_void_p]
             scores = np.empty((n, self.lib.tr_vocab(self.h)), dtype=np.float32)
             ptr = scores.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        if self.lib.tr_batch_step(self.h, n, self._batch_array(tokens), self._batch_array(slots),
-                                  self._batch_array(positions), out, ptr):
+        rc = step(self.h, n, self._batch_array(tokens), self._batch_array(slots),
+                  self._batch_array(positions), out, ptr)
+        if rc == -2 and tokenwise:
+            raise RuntimeError("tokenwise steps require TR_BATCH_EXACT=1 and a supported decode grid")
+        if rc:
             raise ValueError("invalid batch token, slot, position, width or run order")
         if not logits:
             return list(out)

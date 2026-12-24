@@ -41,7 +41,8 @@ int batch_init(int capacity) {
 }
 
 int batch_step(int K, const int* tokens, const int* slots, const int* positions,
-               int* next, float* logits, bool last_only = false) {
+               int* next, float* logits, bool last_only = false, bool tokenwise = false) {
+    if (tokenwise && (!exact_grid || last_only)) return -2;
     if (!tokens || !slots || !positions || !next || K < 1 || K > 128 || K > kmax) return -1;
     auto updated = lengths;
     const int end = plan_rows(K, tokens, slots, positions, n_vocab, ctx, updated);
@@ -50,7 +51,8 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
     // projections can round differently from isolated greedy generation.
     // Keep prompt-only prefill on the original path used by generate().
     static const bool wide = getenv("TR_BATCH_WIDE") && atoi(getenv("TR_BATCH_WIDE")) == 1;
-    if (!wide && !last_only) {
+    // In tokenwise mode even repeated slots use the decode partitions.
+    if (!wide && !last_only && !tokenwise) {
         for (int i = 0; i < K; ) {
             const int n = stream_tile(slots + i, K - i, exact_grid ? KMAX : 8);
             const int limit = 1 + *std::max_element(positions + i, positions + i + n);
