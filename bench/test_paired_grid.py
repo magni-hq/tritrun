@@ -139,7 +139,7 @@ class GridTest(unittest.TestCase):
                         return ids, convert(scores) if len(ids) == target else scores
 
                     engine.batch_step_with_logits = corrupt
-                    with self.assertRaisesRegex(AssertionError, "invalid logit array"):
+                    with self.assertRaisesRegex(AssertionError, "invalid reference" if target == 1 else "incomplete logits"):
                         check(engine, 16)
 
     def test_capacity_and_counter_types(self):
