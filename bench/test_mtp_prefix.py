@@ -1,9 +1,6 @@
 """Check the draft prefix ABI without a GPU."""
+import ctypes
 import unittest
-from contextlib import redirect_stdout
-from io import StringIO
-
-from bench.batch_mtp_equal import check
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -35,36 +32,6 @@ class DraftPrefix(unittest.TestCase):
         self.assertEqual(batch.prefill([9], 127, 256), 42)
         self.assertEqual(fn.call_count, 128)
 
-    def test_ragged_depth_three(self):
-        prompts = [[i] * n for i, n in enumerate((128, 129, 256, 257, 384, 511, 512, 513))]
-        e = engine()
-        e.generate = lambda *args: ([42, 43, 44, 45, 46], None)
-        e.device_bytes = lambda: 0
-
-        def chain(h, n, ids, slots, positions, depth, rows, counts):
-            self.assertEqual(depth, 3)
-            self.assertEqual(slots, tuple(range(8)))
-            if positions != tuple(map(len, prompts)):
-                return -1
-            for i in range(n):
-                counts[i] = 4
-                for j in range(4):
-                    rows[4*i+j] = 43+j
-            return 0
-
-        e.lib.tr_batch_mtp_chain = Mock(side_effect=chain)
-        with redirect_stdout(StringIO()):
-            check(e, prompts, 5, 3, prefix=True)
-        self.assertEqual(e.lib.tr_batch_mtp_chain.call_count, 2)
-        prefix = e.lib.tr_batch_mtp_prefill_prefix
-        final = e.lib.tr_batch_mtp_prefill
-        self.assertEqual([c.args[1:] for c in prefix.call_args_list], [
-            (128, tuple(p[j:j+128]), i, j)
-            for i, p in enumerate(prompts) for j in range(0, len(p)-128, 128)])
-        self.assertEqual([c.args[1:-1] for c in final.call_args_list], [
-            (len(p)-j, tuple(p[j:]), i, j)
-            for i, p in enumerate(prompts) for j in [(len(p)-1)//128*128]])
-
     def test_fallback(self):
         e = engine(False)
         batch = BatchMTP(e)
@@ -76,7 +43,7 @@ class DraftPrefix(unittest.TestCase):
         e = engine()
         batch = BatchMTP(e)
         fn = e.lib.tr_batch_mtp_prefill_prefix
-        for width, slot, pos in [(0, 0, 0), (129, 0, 0), (1, 128, 0), (2, 0, e.ctx-1)]:
+        for width, slot, pos in [(1, -1, 0), (1, 0, -1), (0, 0, 0), (129, 0, 0), (1, 128, 0), (2, 0, e.ctx-1)]:
             with self.assertRaises(ValueError):
                 batch.prefill_prefix([1]*width, slot, pos)
         fn.assert_not_called()
@@ -84,3 +51,15 @@ class DraftPrefix(unittest.TestCase):
             fn.return_value = rc
             with self.assertRaises(error):
                 batch.prefill_prefix([1], 0)
+
+    def test_exact_boundaries(self):
+        e = engine()
+        batch = BatchMTP(e)
+        fn = e.lib.tr_batch_mtp_prefill_prefix
+        i = ctypes.c_int
+        self.assertEqual(fn.argtypes, [ctypes.c_void_p, i, ctypes.POINTER(i), i, i])
+        for n, slot, pos in [(1, 0, 0), (128, 127, e.ctx-128)]:
+            self.assertIsNone(batch.prefill_prefix([2]*n, slot, pos))
+            fn.assert_called_with(1, n, (2,)*n, slot, pos)
+        self.assertEqual(fn.call_count, 2)
+        e.lib.tr_batch_mtp_prefill.assert_not_called()

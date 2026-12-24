@@ -1,12 +1,9 @@
 """Check non-final chunk selection and the native prefix interface on CPU."""
-import io
+import ctypes
 import unittest
-from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from bench.batch_equal import check
-from bench.test_ragged_equal import Recorder
 from tritrun.engine import Engine
 
 
@@ -63,17 +60,13 @@ class PrefixTest(unittest.TestCase):
         self.assertIsNone(e.batch_prefill_prefix([1], 7))
         e.lib.tr_batch_prefill.assert_called_once()
 
-    def test_last_chunk_always_predicts(self):
-        for length in (128, 129, 161, 1024, 8192, 32768):
-            e = Recorder()
-            e.device_bytes = lambda: 0
-            e.predict = lambda history: sum(history[-8:]) % 65521
-            e.batch_prefill_prefix = Mock(side_effect=e.batch_prefill)
-            e.batch_prefill = Mock(wraps=e.batch_prefill)
-            with redirect_stdout(io.StringIO()):
-                check(e, 8, length, 1, prefix=True)
-            self.assertEqual(e.batch_prefill_prefix.call_count, 8*((length-1)//128))
-            self.assertEqual(e.batch_prefill.call_count, 8)
-            for slot, call in enumerate(e.batch_prefill.call_args_list):
-                tokens, user, pos = call.args
-                self.assertEqual((user, pos+len(tokens)), (slot, length))
+    def test_exact_boundaries(self):
+        e = self.engine()
+        fn = e.lib.tr_batch_prefill_prefix
+        i = ctypes.c_int
+        self.assertEqual(fn.argtypes, [ctypes.c_void_p, i, ctypes.POINTER(i), i, i])
+        for n, slot, pos in [(1, 0, 0), (128, 127, e.ctx-128)]:
+            self.assertIsNone(e.batch_prefill_prefix([2]*n, slot, pos))
+            h, count, ids, s, offset = fn.call_args.args
+            self.assertEqual((h, count, list(ids), s, offset), (123, n, [2]*n, slot, pos))
+        self.assertEqual(fn.call_count, 2)

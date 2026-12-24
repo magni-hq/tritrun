@@ -6,7 +6,7 @@ from time import perf_counter
 from tritrun.engine import Engine
 
 
-def check(engine, count, prompt_len, output_len, references=None, prefix=False):
+def check(engine, count, prompt_len, output_len, references=None):
     prompts = [engine.tok.encode("Write a short story about a lighthouse on island %d. " % i)
                for i in range(count)]
     prompts = [(x * (1 + prompt_len // len(x)))[:prompt_len] for x in prompts]
@@ -30,10 +30,7 @@ def check(engine, count, prompt_len, output_len, references=None, prefix=False):
     ttft = []
     for slot, prompt in enumerate(prompts):
         for pos in range(0, prompt_len, 128):
-            if prefix and pos + 128 < prompt_len:
-                engine.batch_prefill_prefix(prompt[pos:pos+128], slot, pos)
-            else:
-                first = engine.batch_prefill(prompt[pos:pos+128], slot, pos)
+            first = engine.batch_prefill(prompt[pos:pos+128], slot, pos)
         streams.append([first])
         ttft.append(perf_counter() - start)
     decode = perf_counter()
@@ -46,7 +43,7 @@ def check(engine, count, prompt_len, output_len, references=None, prefix=False):
         slots.reverse()
     end = perf_counter()
     equal = streams == refs
-    print(json.dumps(dict(users=count, prompt_len=prompt_len, prefix=prefix, equal=equal, reference=refs,
+    print(json.dumps(dict(users=count, prompt_len=prompt_len, equal=equal, reference=refs,
                           actual=streams, ttft=ttft, device_bytes=engine.device_bytes(),
                           decode_seconds=end-decode, elapsed=end-start,
                           total_tok_s=count*output_len/(end-start))), flush=True)
@@ -96,19 +93,16 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("--users", type=int, choices=(8, 32, 64, 128), default=8)
     parser.add_argument("--prompt-len", type=int, choices=(1024, 8192, 32768), default=1024)
-    parser.add_argument("--prefix", action="store_true", help="skip intermediate prompt predictions")
     args = parser.parse_args()
     e = Engine(args.model, ctx=args.prompt_len + 256, mtp=False)
     e.batch_init(args.users)
-    if args.prefix and e._prefix is None:
-        parser.error("rebuild the library with prefix support")
-    check(e, 8, 16, 8, prefix=args.prefix)
+    check(e, 8, 16, 8)
     check_mixed(e)
     # The second chunk spans multiple convolution tiles and reads prior history.
-    check(e, 8, 161, 2, prefix=args.prefix)
+    check(e, 8, 161, 2)
     references = {}
     for b in (8, 32, 64, 128):
         if b <= args.users:
             if b > 8:
                 check_tiles(e, b - 1)
-            check(e, b, args.prompt_len, 256, references, prefix=args.prefix)
+            check(e, b, args.prompt_len, 256, references)
