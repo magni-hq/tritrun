@@ -10,6 +10,13 @@ void configure_batch_route() {
     exact_grid = exact && atoi(exact) == 1 && !batch_wide && mma_ok(8);
 }
 
+// Prompt runs use the single-sequence workspace. Only wide steps and
+// exact grids (including larger chain verification) can exceed eight rows
+// in the batched attention kernels.
+int batch_attention_rows() const {
+    return batch_wide || exact_grid ? kmax : 8;
+}
+
 int batch_step(int K, const int* tokens, const int* slots, const int* positions,
                int* next, float* logits, bool last_only = false) {
     if (!tokens || !slots || !positions || !next || K < 1 || K > 128 || K > kmax) return -1;
@@ -21,7 +28,7 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
     // Keep prompt-only prefill on the original path used by generate().
     if (!batch_wide && !last_only) {
         for (int i = 0; i < K; ) {
-            const int n = stream_tile(slots + i, K - i, exact_grid ? KMAX : 8);
+            const int n = stream_tile(slots + i, K - i, batch_attention_rows());
             const int limit = 1 + *std::max_element(positions + i, positions + i + n);
             batch_forward(n, tokens + i, slots + i, positions + i, next + i,
                           logits ? logits + (size_t) i * n_vocab : nullptr,

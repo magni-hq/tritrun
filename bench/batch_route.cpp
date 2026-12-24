@@ -2,6 +2,8 @@
 #include "../src/batch_plan.hpp"
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
+#include <string>
 
 struct Stub {
     static constexpr int KMAX = 128, ctx = 1024, n_vocab = 100;
@@ -15,10 +17,43 @@ struct Stub {
     void batch_forward(int k, const int*, const int*, const int*, int*, float*,
                        int, bool prompt, bool last) {
         assert(last == expect_last);
+        assert(prompt || k <= batch_attention_rows());
         calls.push_back(prompt ? -k : k);
     }
 
 #include "../src/batch_route.hpp"
+
+#include "../src/chain_grid.hpp"
+
+    void check_storage(bool full, bool exact) {
+        for (kmax = 16; kmax <= KMAX; ++kmax) {
+            const int bound = full ? kmax : 8;
+            assert(batch_attention_rows() == bound);
+            for (int rows = 8; rows <= KMAX; rows *= 2) {
+                bool ok = configure_chain_grid(std::to_string(rows).c_str(), KMAX);
+                assert(ok == (rows == 8 || (exact && rows <= kmax)));
+                if (ok) {
+                    for (int width = 2; width <= 4; ++width)
+                        assert(width * chain_streams(width) <= bound);
+                }
+            }
+            int tokens[KMAX] = {}, next[KMAX], slots[KMAX], pos[KMAX] = {};
+            lengths.assign(KMAX, 0);
+            pair_lengths.clear();
+            for (int i = 0; i < kmax; ++i) slots[i] = i;
+            calls.clear();
+            assert(batch_step(kmax, tokens, slots, pos, next, nullptr) == 0);
+            assert(*std::max_element(calls.begin(), calls.end()) == bound);
+            for (int i = 0; i < kmax; ++i) {
+                slots[i] = 0;
+                pos[i] = i;
+            }
+            calls.clear();
+            assert(batch_step(kmax, tokens, slots, pos, next, nullptr) == 0);
+            assert(calls == std::vector<int>{batch_wide ? kmax : -kmax});
+        }
+        kmax = KMAX;
+    }
 
     void check(std::vector<int> expected) {
         int tokens[12] = {}, next[12];
@@ -84,6 +119,7 @@ int main() {
                 for (int m = 0; m < 2; ++m) {
                     int w = pass ? 2 - i : i;
                     Stub& engine = engines[e][w][m];
+                    engine.check_storage(w == 2 || (e == 2 && m), e == 2 && w != 2 && m);
                     if (w == 2) engine.check({12});
                     else if (e == 2 && m) engine.check({9,-2,1});
                     else engine.check({8,1,-2,1});
