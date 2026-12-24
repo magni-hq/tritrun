@@ -95,6 +95,38 @@ class Fixture:
 
 
 class GridTest(unittest.TestCase):
+    def test_native_greedy_ids(self):
+        # A consistent bad ID can match its own isolated reference. Even
+        # batch-only corruption can compare equal to a native integer.
+        for target in (1, 8):
+            for bad in (False, True, 0.0, 0.5, 5e-324, float("nan"), "0", None, np.int32(0)):
+                with self.subTest(width=target, bad=bad):
+                    engine = Fixture(None)
+                    step = engine.batch_step_with_logits
+
+                    def corrupt(tokens, slots, positions):
+                        ids, scores = step(tokens, slots, positions)
+                        if len(ids) == target:
+                            ids[-1] = bad
+                        return ids, scores
+
+                    engine.batch_step_with_logits = corrupt
+                    with self.assertRaisesRegex(AssertionError, "invalid greedy IDs"):
+                        check(engine, 16)
+
+        for container in (bytes, tuple, np.array):
+            with self.subTest(container=container):
+                engine = Fixture(None)
+                step = engine.batch_step_with_logits
+
+                def convert(tokens, slots, positions):
+                    ids, scores = step(tokens, slots, positions)
+                    return container(ids), scores
+
+                engine.batch_step_with_logits = convert
+                with self.assertRaisesRegex(AssertionError, "invalid greedy IDs"):
+                    check(engine, 16)
+
     def test_capacity_and_counter_types(self):
         for capacity in (15, 129):
             with self.assertRaisesRegex(ValueError, "16..128"):

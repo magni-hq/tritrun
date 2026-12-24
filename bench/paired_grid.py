@@ -45,7 +45,7 @@ def check(engine, capacity=128):
             vocab = scores.shape[1]
         if scores.dtype != np.float32 or scores.shape != (width, vocab):
             raise AssertionError("incomplete logits")
-        if len(ids) != width or any(i < 0 or i >= vocab for i in ids):
+        if type(ids) is not list or len(ids) != width or any(type(i) is not int or i < 0 or i >= vocab for i in ids):
             raise AssertionError("invalid greedy IDs")
         return ids, scores
 
