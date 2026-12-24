@@ -4788,7 +4788,10 @@ void* tr_load(const char* path, int ctx, int with_mtp) {
     return e;
 }
 int tr_batch_mtp_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
-    return p ? ((Engine*) p)->pair_prefill(K, tokens, slot, pos, next) : -1;
+    return p && next ? ((Engine*) p)->pair_prefill(K, tokens, slot, pos, next) : -1;
+}
+int tr_batch_mtp_prefill_prefix(void* p, int K, const int* tokens, int slot, int pos) {
+    return p ? ((Engine*) p)->pair_prefill(K, tokens, slot, pos, nullptr) : -1;
 }
 int tr_batch_mtp_step(void* p, int B, const int* tokens, const int* slots, const int* positions,
                       int* pairs, int* counts) {
@@ -4814,11 +4817,18 @@ int tr_batch_prefill_pair(void* p, const int* tokens, int a, int b, int pos, int
     return -1;
 #endif
 }
-int tr_batch_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
+// A null output is reserved for non-final chunks of a single prompt.
+static int prefill_chunk(void* p, int K, const int* tokens, int slot, int pos, int* next) {
     if (!p || K < 1 || K > 128 || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;
     int slots[KMAX], positions[KMAX];
     for (int i = 0; i < K; ++i) { slots[i] = slot; positions[i] = pos + i; }
     return ((Engine*) p)->batch_step(K, tokens, slots, positions, next, nullptr, true);
+}
+int tr_batch_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
+    return next ? prefill_chunk(p, K, tokens, slot, pos, next) : -1;
+}
+int tr_batch_prefill_prefix(void* p, int K, const int* tokens, int slot, int pos) {
+    return prefill_chunk(p, K, tokens, slot, pos, nullptr);
 }
 int tr_vocab(void* p) { return ((Engine*) p)->n_vocab; }
 long long tr_device_bytes(void* p) { return (long long) ((Engine*) p)->dev_bytes; }

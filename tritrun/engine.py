@@ -104,6 +104,9 @@ class Engine:
         lib.tr_batch_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ip, ip, ip,
                                       ctypes.POINTER(ctypes.c_float)]
         lib.tr_batch_prefill.argtypes = [ctypes.c_void_p, ctypes.c_int, ip, ctypes.c_int, ctypes.c_int, ip]
+        self._prefix = getattr(lib, "tr_batch_prefill_prefix", None)
+        if self._prefix is not None:
+            self._prefix.argtypes = lib.tr_batch_prefill.argtypes[:-1]
         rc = lib.tr_batch_init(self.h, capacity)
         if rc == -2:
             raise MemoryError("batch allocation failed")
@@ -185,6 +188,16 @@ class Engine:
         if self.lib.tr_batch_prefill(self.h, len(tokens), self._batch_array(tokens), slot, position, ctypes.byref(out)):
             raise ValueError("invalid prompt token, position or width")
         return out.value
+
+    def batch_prefill_prefix(self, tokens, slot: int, position: int = 0) -> None:
+        """Advance a non-final prompt chunk without requesting a prediction."""
+        if getattr(self, "_prefix", None) is None:
+            self.batch_prefill(tokens, slot, position)
+            return
+        if not 0 <= slot < self.capacity or not 1 <= len(tokens) <= 128 or not 0 <= position <= self.ctx - len(tokens):
+            raise ValueError("invalid prompt chunk")
+        if self._prefix(self.h, len(tokens), self._batch_array(tokens), slot, position):
+            raise ValueError("invalid prompt token, position or width")
 
     def device_bytes(self) -> int:
         return int(self.lib.tr_device_bytes(self.h))

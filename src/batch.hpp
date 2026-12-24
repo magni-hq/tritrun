@@ -37,7 +37,7 @@ int batch_init(int capacity) {
 
 int batch_step(int K, const int* tokens, const int* slots, const int* positions,
                int* next, float* logits, bool last_only = false) {
-    if (!tokens || !slots || !positions || !next || K < 1 || K > 128 || K > kmax) return -1;
+    if (!tokens || !slots || !positions || (!next && !last_only) || K < 1 || K > 128 || K > kmax) return -1;
     auto updated = lengths;
     const int end = plan_rows(K, tokens, slots, positions, n_vocab, ctx, updated);
     if (end < 0) return -1;
@@ -86,11 +86,11 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         }
         embed_upload(tokens, K, positions[0]);
         L.swap(prompt);
-        step_body(K, positions[0], last_only ? 2 : 0);
+        step_body(K, positions[0], last_only && next ? 2 : 0);
         L.swap(prompt);
         if (last_only) {
             sync();
-            next[0] = argmax_tok(am_host[logit_rows(K)-1]);
+            if (next) next[0] = argmax_tok(am_host[logit_rows(K)-1]);
             return;
         }
     } else {

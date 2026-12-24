@@ -11,15 +11,29 @@ class BatchMTP:
         p = ctypes.POINTER(i)
         lib.tr_batch_mtp_prefill.argtypes = [h, i, p, i, i, p]
         lib.tr_batch_mtp_step.argtypes = [h, i, p, p, p, p, p]
+        self._prefix = getattr(lib, "tr_batch_mtp_prefill_prefix", None)
+        if self._prefix is not None:
+            self._prefix.argtypes = [h, i, p, i, i]
         self.drafted = self.accepted = 0
 
     def prefill(self, tokens, slot, position=0):
         """Fill one chunk and retain hidden states for the next proposal."""
+        return self._fill(tokens, slot, position, True)
+
+    def prefill_prefix(self, tokens, slot, position=0):
+        """Advance target and draft history without sampling an intermediate chunk."""
+        self._fill(tokens, slot, position, False)
+
+    def _fill(self, tokens, slot, position, emit):
         e = self.engine
-        if not 0 <= slot < self.capacity or not 0 <= position < e.ctx or not 1 <= len(tokens) <= 128:
+        if not 0 <= slot < self.capacity or not 0 <= position <= e.ctx - len(tokens) or not 1 <= len(tokens) <= 128:
             raise ValueError("invalid chunk")
         out = ctypes.c_int()
-        rc = e.lib.tr_batch_mtp_prefill(e.h, len(tokens), e._batch_array(tokens), slot, position, ctypes.byref(out))
+        args = (e.h, len(tokens), e._batch_array(tokens), slot, position)
+        if emit or self._prefix is None:
+            rc = e.lib.tr_batch_mtp_prefill(*args, ctypes.byref(out))
+        else:
+            rc = self._prefix(*args)
         if rc == -2:
             raise MemoryError("MTP batch allocation failed")
         if rc:
