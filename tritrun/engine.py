@@ -1,4 +1,5 @@
 """ctypes wrapper around libtritrun.so plus a tokenizer built from the GGUF vocabulary."""
+from array import array
 import ctypes
 import os
 from itertools import islice
@@ -151,13 +152,25 @@ class Engine:
                     and 0 <= position <= self.ctx - n):
                 raise ValueError("invalid prompt chunk")
             # Keep width and native data tied to one bounded traversal.
-            chunk = [integer(t) for t in islice(tokens, n + 1)]
+            if type(tokens) is list:
+                chunk = tokens[:n + 1]
+            else:
+                chunk = [integer(t) for t in islice(tokens, n + 1)]
+            if len(chunk) != n:
+                raise ValueError("inconsistent prompt width")
+            for token in chunk:
+                if type(token) is not int:
+                    # Normalize indexable scalars without modifying the caller's list.
+                    data = self._batch_array([integer(t) for t in chunk])
+                    break
+                if token < 0 or token > 2147483647:
+                    raise ValueError("expected nonnegative int32 values")
+            else:
+                data = (ctypes.c_int * n).from_buffer(array("i", chunk))
         except TypeError as exc:
             raise ValueError("expected integer tokens, slot and position") from exc
-        if len(chunk) != n:
-            raise ValueError("inconsistent prompt width")
         out = ctypes.c_int()
-        if self.lib.tr_batch_prefill(self.h, n, self._batch_array(chunk), slot, position, ctypes.byref(out)):
+        if self.lib.tr_batch_prefill(self.h, n, data, slot, position, ctypes.byref(out)):
             raise ValueError("invalid prompt token, position or width")
         return out.value
 
