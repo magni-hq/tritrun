@@ -52,6 +52,20 @@ class PairTest(unittest.TestCase):
                     self.e.batch_prefill_pair(rows, [0, 1])
         self.fn.assert_not_called()
 
+    def test_stop_after_first_excess_item(self):
+        def limited(items):
+            yield from items
+            self.fail("read beyond first excess item")
+
+        for prompts, slots in (
+            (limited(self.p + [self.p[0]]), [0, 1]),
+            ([limited(self.p[0] + [0]), self.p[1]], [0, 1]),
+            (self.p, limited([0, 1, 2])),
+        ):
+            with self.assertRaises(ValueError):
+                self.e.batch_prefill_pair(prompts, slots)
+        self.fn.assert_not_called()
+
     def test_integer_inputs(self):
         for bad in (False, True, 5e-324, None):
             for slots, pos in (([bad, 2], 0), ([2, bad], 0), ([0, 1], bad)):
