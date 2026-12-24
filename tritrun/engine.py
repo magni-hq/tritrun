@@ -92,7 +92,10 @@ class Engine:
             return 1
         query.argtypes = [ctypes.c_void_p]
         query.restype = ctypes.c_int
-        return query(self.h)
+        width = query(self.h)
+        if width == 4 and not callable(getattr(self.lib, "tr_batch_prefill_quad", None)):
+            raise ValueError("native library advertises four-row prefill without an entry point")
+        return width
 
     def batch_init(self, capacity: int):
         """Allocate independent slots once. Serialize all calls on this engine."""
@@ -175,6 +178,42 @@ class Engine:
         tokens = self._batch_array(rows[0] + rows[1])
         if fn(self.h, tokens, *slots, position, out):
             raise ValueError("invalid prompt pair or pair support disabled")
+        return list(out) if emit else None
+
+    def batch_prefill_quad(self, prompts, slots, position=0, emit=True):
+        """Four independent 128-token chunks at one position. Requires a native four-row prefill library."""
+        def integer(value):
+            if isinstance(value, bool):
+                raise ValueError("expected integer, got bool")
+            return index(value)
+
+        # Bound reads and validate the same snapshot that backs the native call.
+        try:
+            rows = []
+            for row in islice(prompts, 5):
+                if len(rows) == 4:
+                    raise ValueError("expected four prompts")
+                rows.append([integer(t) for t in islice(row, 129)])
+            slots = [integer(s) for s in islice(slots, 5)]
+            position = integer(position)
+        except TypeError as exc:
+            raise ValueError("expected integer tokens, slots and position") from exc
+        if len(rows) != 4 or any(len(row) != 128 for row in rows):
+            raise ValueError("expected four 128-token chunks")
+        capacity = getattr(self, "capacity", 0)
+        if len(slots) != 4 or len(set(slots)) != 4 or any(not 0 <= s < capacity for s in slots):
+            raise ValueError("expected four distinct allocated slots")
+        if not 0 <= position < 2**31:
+            raise ValueError("invalid position")
+        ip = ctypes.POINTER(ctypes.c_int)
+        fn = getattr(self.lib, "tr_batch_prefill_quad", None)
+        if not callable(fn):
+            raise ValueError("native library lacks four-row prefill support")
+        fn.argtypes = [ctypes.c_void_p, ip, ip, ctypes.c_int, ip]
+        out = (ctypes.c_int * 4)() if emit else None
+        tokens = self._batch_array([token for prompt in rows for token in prompt])
+        if fn(self.h, tokens, self._batch_array(slots), position, out):
+            raise ValueError("invalid prompt group or quad support disabled")
         return list(out) if emit else None
 
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
