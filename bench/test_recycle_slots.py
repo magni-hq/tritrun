@@ -158,6 +158,10 @@ class RecycleTest(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, message):
                 check(Fixture(fault), 7)
 
+    def test_single_continuation(self):
+        with self.assertRaisesRegex(AssertionError, "continuation"):
+            check(Fixture(("chunk", 127)), 1)
+
     def test_each_continuation(self):
         for slot in (127, 0, 91, 13, 1, 2, 3):
             with self.subTest(slot=slot), self.assertRaisesRegex(AssertionError, "continuation"):
@@ -235,6 +239,13 @@ class RecycleTest(unittest.TestCase):
                     check(Swapped(("decode", tick)), 7)
 
     def test_exact_returns(self):
+        class LyingList(list):
+            def __eq__(self, other):
+                return True
+
+            def __ne__(self, other):
+                return False
+
         class Changed(Fixture):
             def batch_prefill(self, chunk, slot, pos):
                 value = super().batch_prefill(chunk, slot, pos)
@@ -261,7 +272,8 @@ class RecycleTest(unittest.TestCase):
             changes = dict(reverse=lambda x: x[::-1], sorted=sorted, zeros=lambda x: [0] * len(x),
                            rotate=lambda x: x[1:] + x[:1], repeat=lambda x: [x[0]] * len(x))
             if stage == "decode":
-                changes.update(tuple=tuple, short=lambda x: x[:-1], long=lambda x: x + x[:1])
+                changes.update(lying=lambda x: LyingList([0] * len(x)),
+                               tuple=tuple, short=lambda x: x[:-1], long=lambda x: x + x[:1])
             for i in range(size):
                 for delta in (-1, 1):
                     def shift(x, i=i, delta=delta):
