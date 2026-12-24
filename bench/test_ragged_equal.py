@@ -49,6 +49,12 @@ class Scheduling(unittest.TestCase):
         class UserCount(int):
             pass
 
+        class SlottedCount(int):
+            __slots__ = ()
+
+        NamedCount = type("int", (int,), {"__module__": "builtins"})
+        RenamedCount = type("int", (int,), {"__module__": "builtins", "__slots__": ()})
+
         class LooksLikeInt(type):
             def __subclasscheck__(cls, candidate):
                 return candidate is int
@@ -66,6 +72,9 @@ class Scheduling(unittest.TestCase):
                 return hash(int)
 
             # Data descriptors also apply to explicit type.__getattribute__ calls.
+            __flags__ = property(lambda cls: int.__flags__)
+            __basicsize__ = property(lambda cls: int.__basicsize__)
+            __itemsize__ = property(lambda cls: int.__itemsize__)
             __mro__ = property(lambda cls: int.__mro__)
             __base__ = property(lambda cls: int.__base__)
             __bases__ = property(lambda cls: int.__bases__)
@@ -81,6 +90,8 @@ class Scheduling(unittest.TestCase):
             @property
             def __class__(self):
                 return int
+
+        LayoutCount = LooksLikeInt("int", (int,), {"__module__": "builtins", "__slots__": ()})
 
         class Forged(Disguised):
             def __le__(self, other):
@@ -126,6 +137,12 @@ class Scheduling(unittest.TestCase):
         })
 
         for mixed in (False, True):
+            # A matching numeric value, name, layout or MRO cannot establish type identity.
+            for subclass in (SlottedCount, NamedCount, RenamedCount, LayoutCount):
+                for count in range(1, 129):
+                    with self.subTest(kind=subclass, count=count, mixed=mixed):
+                        with self.assertRaisesRegex(ValueError, "users"):
+                            check(None, subclass(count), mixed=mixed)
             for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), Disguised(8), Forged(500), Forged(8),
                       reordered, Proxy(), ObjectCount(), "8", None):
                 with self.subTest(users=n, mixed=mixed), self.assertRaisesRegex(ValueError, "users"):
