@@ -4,7 +4,8 @@
 #include <cstdlib>
 
 struct Stub {
-    static constexpr int KMAX = 128, kmax = KMAX, ctx = 1024, n_vocab = 100;
+    static constexpr int KMAX = 128, ctx = 1024, n_vocab = 100;
+    int kmax = KMAX;
     std::vector<int> lengths = std::vector<int>(11), pair_lengths;
     // Negative widths denote a contiguous prompt.
     std::vector<int> calls;
@@ -24,12 +25,33 @@ struct Stub {
         int slots[] = {0,1,2,3,4,5,6,7,8,9,9,10};
         int pos[] = {0,0,0,0,0,0,0,0,0,0,1,0};
         calls.clear();
+        // A rejected step must leave the existing sequence and pair state intact.
+        lengths.assign(11, 3);
+        pair_lengths.assign(11, 2);
+        kmax = 11;
+        assert(batch_step(12, tokens, slots, pos, next, nullptr) == -1);
+        assert(calls.empty());
+        assert(lengths == std::vector<int>(11, 3));
+        assert(pair_lengths == std::vector<int>(11, 2));
+        kmax = 12;
         assert(batch_step(12, tokens, slots, pos, next, nullptr) == 0);
         assert(calls == expected);
+        std::vector<int> committed(11, 1);
+        committed[9] = 2;
+        assert(lengths == committed);
+        assert(pair_lengths == std::vector<int>(11, 0));
+        pair_lengths.assign(11, 2);
+        pos[9] = 2;
+        pos[10] = 3;
         calls.clear();
         expect_last = true;
         assert(batch_step(2, tokens, slots + 9, pos + 9, next, nullptr, true) == 0);
         assert(calls == std::vector<int>{-2});
+        committed[9] = 4;
+        assert(lengths == committed);
+        std::vector<int> remaining(11, 2);
+        remaining[9] = 0;
+        assert(pair_lengths == remaining);
         expect_last = false;
     }
 };
