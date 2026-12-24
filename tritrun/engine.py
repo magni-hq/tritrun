@@ -1,6 +1,8 @@
 """ctypes wrapper around libtritrun.so plus a tokenizer built from the GGUF vocabulary."""
 import ctypes
 import os
+from itertools import islice
+from operator import index
 from typing import List, Optional
 
 from .gguf_meta import read_meta
@@ -164,9 +166,26 @@ class Engine:
 
     def batch_prefill_quad(self, prompts, slots, position=0, emit=True):
         """Four independent 128-token chunks at one position. Requires -DTR_QUAD_PREFILL."""
-        if len(prompts) != 4 or any(len(p) != 128 for p in prompts):
+        def integer(value):
+            if isinstance(value, bool):
+                raise ValueError("expected integer, got bool")
+            return index(value)
+
+        # Bound reads and validate the same snapshot that backs the native call.
+        try:
+            rows = []
+            for row in islice(prompts, 5):
+                if len(rows) == 4:
+                    raise ValueError("expected four prompts")
+                rows.append([integer(t) for t in islice(row, 129)])
+            slots = [integer(s) for s in islice(slots, 5)]
+            position = integer(position)
+        except TypeError as exc:
+            raise ValueError("expected integer tokens, slots and position") from exc
+        if len(rows) != 4 or any(len(row) != 128 for row in rows):
             raise ValueError("expected four 128-token chunks")
-        if len(slots) != 4 or len(set(slots)) != 4 or any(not 0 <= s < self.capacity for s in slots):
+        capacity = getattr(self, "capacity", 0)
+        if len(slots) != 4 or len(set(slots)) != 4 or any(not 0 <= s < capacity for s in slots):
             raise ValueError("expected four distinct allocated slots")
         if not 0 <= position < 2**31:
             raise ValueError("invalid position")
@@ -174,7 +193,7 @@ class Engine:
         fn = self.lib.tr_batch_prefill_quad
         fn.argtypes = [ctypes.c_void_p, ip, ip, ctypes.c_int, ip]
         out = (ctypes.c_int * 4)() if emit else None
-        tokens = self._batch_array([token for prompt in prompts for token in prompt])
+        tokens = self._batch_array([token for prompt in rows for token in prompt])
         if fn(self.h, tokens, self._batch_array(slots), position, out):
             raise ValueError("invalid prompt group or quad support disabled")
         return list(out) if emit else None
