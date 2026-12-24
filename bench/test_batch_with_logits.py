@@ -86,3 +86,24 @@ def test_mask_boundaries_and_abi():
     del engine.capacity
     with pytest.raises(ValueError, match="initialize"):
         engine.batch_set_eog(0, ())
+
+
+@pytest.mark.parametrize("method", ["batch_step", "batch_step_logits", "batch_step_with_logits"])
+def test_tokenwise_requires_explicit_support(method):
+    default = Mock(return_value=0)
+    engine = binding(default)
+    advance = getattr(engine, method)
+    args = ([1, 1, 1], [0, 1, 1], [0, 0, 1])
+    with pytest.raises(RuntimeError, match="rebuild"):
+        advance(*args, tokenwise=True)
+    explicit = engine.lib.tr_batch_step_tokenwise = Mock(side_effect=[-2, -1, 0])
+    with pytest.raises(RuntimeError, match="TR_BATCH_EXACT"):
+        advance(*args, tokenwise=True)
+    with pytest.raises(ValueError, match="invalid batch"):
+        advance(*args, tokenwise=True)
+    advance(*args, tokenwise=True)
+    assert explicit.call_count == 3
+    assert explicit.argtypes == default.argtypes
+    default.assert_not_called()
+    advance(*args)
+    default.assert_called_once()

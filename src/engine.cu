@@ -4853,6 +4853,10 @@ int tr_batch_init(void* p, int capacity) {
 int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next, float* logits) {
     return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;
 }
+int tr_batch_step_tokenwise(void* p, int K, const int* tokens, const int* slots, const int* positions,
+                            int* next, float* logits) {
+    return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits, false, true) : -1;
+}
 int tr_batch_prefill_groups(void* p) {
     return p ? (((Engine*) p)->kmax >= 256 ? 2 : 1) : 0;
 }

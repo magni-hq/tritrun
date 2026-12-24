@@ -278,6 +278,18 @@ Set `TR_MMA_TILES=1` to disable pairing and packing or `TR_MMA_TILES=2`
 for aligned pairing alone on SM 9.0 or 10.3. Experimental builds with
 `-DTR_PACK_TEST` also enable testing on SM 7.5, 8.6, 8.9 and 12.0.
 
+When multiple rows belong to the same slot, the default step keeps them
+together as one prompt chunk. Chunk size can affect rounding and the next
+token. Keep the same chunk boundaries when comparing to isolated prefill.
+
+For consecutive decode tokens in one slot, pass `tokenwise=True` to
+`batch_step`, `batch_step_logits` or `batch_step_with_logits`. This uses
+the decode grid for the whole call, including repeated slots. It requires
+`TR_BATCH_EXACT=1` and an available decode grid. Leave `TR_BATCH_WIDE`
+unset. The option applies to one call and leaves `batch_prefill` unchanged.
+Run `PYTHONPATH=. TR_BATCH_EXACT=1 python3 bench/tokenwise.py MODEL`
+to compare greedy IDs and logit bits with one-token calls.
+
 Run `PYTHONPATH=. TR_BATCH_EXACT=1 python3 bench/paired_grid.py MODEL`
 with `TR_MMA_TILES` unset to check both launch counters, native greedy IDs
 and bitwise logits against individual streams at widths 8–128. The check
