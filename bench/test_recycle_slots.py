@@ -77,9 +77,27 @@ class RecycleTest(unittest.TestCase):
                 Fixture().batch_prefill([1] * size, slot, pos)
 
     def test_width(self):
-        for width in (0, 128):
-            with self.assertRaises(ValueError):
-                check(Fixture(), width)
+        class ForgedType(type):
+            def __eq__(cls, other):
+                return other is int
+
+            def __ne__(cls, other):
+                return other is not int
+
+        class Forged(int, metaclass=ForgedType):
+            @property
+            def __class__(self):
+                return int
+
+            def __ge__(self, other):
+                return True
+
+            def __le__(self, other):
+                return True
+
+        for width in (-1, 0, 128, 129, True, False, 1.0, "7", None, Forged(7), Forged(500)):
+            with self.subTest(width=width), self.assertRaisesRegex(ValueError, "width"):
+                check(None, width)
 
     def test_reuse(self):
         for width in (1, 2, 4, 7, 31, 63, 127):
@@ -114,6 +132,10 @@ class RecycleTest(unittest.TestCase):
         engine = Fixture()
         check(engine, 7)
         self.assertEqual(engine.references, [(128, 25, 0, [-1])] + [(256, 8, 0, [-1])] * 21)
+        for _, _, drafts, eos in engine.references:
+            self.assertIs(type(drafts), int)
+            self.assertIs(type(eos), list)
+            self.assertIs(type(eos[0]), int)
         rng = random.Random(37)
         # All isolated prompts draw from this stream before the first decode.
         for _ in range(128 + 3 * 7 * 256):
@@ -231,7 +253,7 @@ class RecycleTest(unittest.TestCase):
                 return change(ids) if stage == "decode" and len(self.calls) == 1 else ids
 
         # Every later prediction belongs to the live stream but is wrong at prefill.
-        for offset in range(1, 25):
+        for offset in (-1, *range(1, 25)):
             with self.subTest(offset=offset), self.assertRaisesRegex(AssertionError, "guard prefill"):
                 check(Changed(("guard", offset)), 7)
 
@@ -241,6 +263,11 @@ class RecycleTest(unittest.TestCase):
             if stage == "decode":
                 changes.update(tuple=tuple, short=lambda x: x[:-1], long=lambda x: x + x[:1])
             for i in range(size):
+                for delta in (-1, 1):
+                    def shift(x, i=i, delta=delta):
+                        x[i] += delta
+                        return x
+                    changes["shift", i, delta] = shift
                 for j in range(i + 1, size):
                     def swap(x, i=i, j=j):
                         x[i], x[j] = x[j], x[i]
@@ -249,6 +276,39 @@ class RecycleTest(unittest.TestCase):
             for name, change in changes.items():
                 with self.subTest(stage=stage, change=name), self.assertRaisesRegex(AssertionError, message):
                     check(Changed((stage, change)), 7)
+
+    def test_token_types(self):
+        class Alias(int):
+            pass
+
+        class BadReturn(Fixture):
+            def generate(self, *args):
+                ids, meta = super().generate(*args)
+                if stage == "reference":
+                    ids[-1] = convert(ids[-1])
+                if stage == "container":
+                    ids = tuple(ids)
+                return ids, meta
+
+            def batch_prefill(self, chunk, slot, pos):
+                value = super().batch_prefill(chunk, slot, pos)
+                if (stage == "guard" and slot == 64) or (stage == "first" and pos):
+                    return convert(value)
+                return value
+
+            def batch_step(self, *args):
+                ids = super().batch_step(*args)
+                if stage == "decode":
+                    ids[-1] = convert(ids[-1])
+                return ids
+
+        for stage, message in (("reference", "isolated"), ("container", "isolated"),
+                               ("guard", "guard prefill"), ("first", "continuation"),
+                               ("decode", "decode")):
+            for convert in (float, Alias, lambda x: -1):
+                with self.subTest(stage=stage, convert=convert), self.assertRaisesRegex(
+                        AssertionError, message):
+                    check(BadReturn(), 7)
 
     def test_cli(self):
         script = str(Path(__file__).with_name("recycle_slots.py"))

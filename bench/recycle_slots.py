@@ -7,10 +7,14 @@ import argparse
 import random
 
 
+def _valid_ids(ids):
+    return type(ids) is list and all(type(token) is int and token >= 0 for token in ids)
+
+
 def check(engine, width):
     rng = random.Random(37)
-    if not 1 <= width <= 127:
-        raise ValueError("reserve one slot for the live stream")
+    if type(width) is not int or not 1 <= width <= 127:
+        raise ValueError("width must be an integer from 1 to 127")
     guard = 64
     slots = [127, 0, 91, 13]
     slots.extend(i for i in range(128) if i != guard and i not in slots)
@@ -21,13 +25,14 @@ def check(engine, width):
     def reference(length, count):
         prompt = [rng.randrange(100, 65000) for _ in range(length)]
         ids = engine.generate(prompt, count, 0, [-1])[0]
-        if len(ids) != count:
+        if not _valid_ids(ids) or len(ids) != count:
             raise AssertionError("incomplete isolated generation")
         return prompt, ids
 
     guard_prompt, live = reference(128, 1 + rounds * steps)
     runs = [[reference(256, steps) for _ in slots] for _ in range(rounds)]
-    if engine.batch_prefill(guard_prompt, guard, 0) != live[0]:
+    guard_id = engine.batch_prefill(guard_prompt, guard, 0)
+    if type(guard_id) is not int or guard_id != live[0]:
         raise AssertionError("guard prefill")
     for cycle, streams in enumerate(runs):
         slots.reverse()
@@ -35,7 +40,7 @@ def check(engine, width):
             chunks = [p[pos:pos+128] for p, _ in streams]
             first = [engine.batch_prefill(chunk, slot, pos)
                      for chunk, slot in zip(chunks, slots)]
-        if first != [ids[0] for _, ids in streams]:
+        if not _valid_ids(first) or first != [ids[0] for _, ids in streams]:
             raise AssertionError(("reset or continuation", cycle, slots, first))
         for j in range(steps):
             k = cycle * steps + j
@@ -46,7 +51,7 @@ def check(engine, width):
             rng.shuffle(rows)
             indices, positions, tokens, expected = map(list, zip(*rows))
             got = engine.batch_step(tokens, indices, positions)
-            if got != expected:
+            if not _valid_ids(got) or got != expected:
                 raise AssertionError(("decode", cycle, j, indices, got, expected))
     return 1 + rounds * steps * (width + 1)
 
