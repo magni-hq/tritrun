@@ -55,6 +55,14 @@ class Scheduling(unittest.TestCase):
         NamedCount = type("int", (int,), {"__module__": "builtins"})
         RenamedCount = type("int", (int,), {"__module__": "builtins", "__slots__": ()})
 
+        # A dynamic subclass can copy the built-in documentation or omit
+        # module metadata entirely if its globals lack a module name.
+        metadata = {"__slots__": (), "__doc__": int.__doc__}
+        Documented = type("int", (int,), dict(metadata, __module__="builtins"))
+        namespace = {"metadata": metadata}
+        exec("Count = type('int', (int,), metadata)", namespace)
+        Unnamed = namespace["Count"]
+
         class LooksLikeInt(type):
             def __subclasscheck__(cls, candidate):
                 return candidate is int
@@ -138,7 +146,7 @@ class Scheduling(unittest.TestCase):
 
         for mixed in (False, True):
             # A matching numeric value, name, layout or MRO cannot establish type identity.
-            for subclass in (SlottedCount, NamedCount, RenamedCount, LayoutCount):
+            for subclass in (SlottedCount, NamedCount, RenamedCount, LayoutCount, Documented, Unnamed):
                 for count in range(1, 129):
                     with self.subTest(kind=subclass, count=count, mixed=mixed):
                         with self.assertRaisesRegex(ValueError, "users"):
@@ -253,10 +261,11 @@ class Scheduling(unittest.TestCase):
     def test_full_pool_cli(self):
         with patch("bench.ragged_equal.Engine") as engine:
             for users in (8, 16, 32, 64):
-                with self.subTest(users=users), redirect_stderr(io.StringIO()):
+                with self.subTest(users=users), redirect_stderr(io.StringIO()) as errors:
                     with self.assertRaises(SystemExit) as err:
                         main(["model", "--users", str(users), "--mixed-128"])
                     self.assertEqual(err.exception.code, 2)
+                    self.assertIn("--mixed-128 requires --users 128", errors.getvalue())
                     engine.assert_not_called()
 
     def test_cli_defaults(self):
