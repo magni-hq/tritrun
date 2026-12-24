@@ -11,6 +11,33 @@ from unittest.mock import Mock, patch
 from bench.recycle_slots import _valid_ids, check
 
 
+def lookalike(base):
+    """Forward public type metadata and equality while retaining a distinct type."""
+    class Metaclass(type):
+        def __eq__(cls, other):
+            return other is base or other is cls
+
+        def __ne__(cls, other):
+            return not cls == other
+
+        def __hash__(cls):
+            return hash(base)
+
+        def __getattribute__(cls, name):
+            if name in ("mro", "__mro__", "__base__", "__bases__", "__dict__"):
+                return getattr(base, name)
+            return super().__getattribute__(name)
+
+    class Alias(base, metaclass=Metaclass):
+        @property
+        def __class__(self):
+            return base
+
+    Alias.__name__ = Alias.__qualname__ = base.__name__
+    Alias.__module__ = base.__module__
+    return Alias
+
+
 class Fixture:
     def __init__(self, fault=None):
         self.state = {}
@@ -88,18 +115,7 @@ class RecycleTest(unittest.TestCase):
                     self.assertFalse(_valid_ids(ids))
 
     def test_width(self):
-        class ForgedType(type):
-            def __eq__(cls, other):
-                return other is int
-
-            def __ne__(cls, other):
-                return other is not int
-
-        class Forged(int, metaclass=ForgedType):
-            @property
-            def __class__(self):
-                return int
-
+        class Forged(lookalike(int)):
             def __ge__(self, other):
                 return True
 
@@ -318,25 +334,6 @@ class RecycleTest(unittest.TestCase):
         self.assertEqual(check(Consuming(), 7), 193)
 
     def test_token_types(self):
-        def lookalike(base):
-            class Metaclass(type):
-                def __eq__(cls, other):
-                    return other is base
-
-                def __ne__(cls, other):
-                    return other is not base
-
-                __hash__ = type.__hash__
-
-            class Alias(base, metaclass=Metaclass):
-                @property
-                def __class__(self):
-                    return base
-
-            Alias.__name__ = Alias.__qualname__ = base.__name__
-            Alias.__module__ = base.__module__
-            return Alias
-
         token_alias = lookalike(int)
         list_alias = lookalike(list)
 
