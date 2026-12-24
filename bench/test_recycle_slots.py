@@ -23,10 +23,17 @@ def lookalike(base):
         def __hash__(cls):
             return hash(base)
 
-        def __getattribute__(cls, name):
-            if name in ("mro", "__mro__", "__base__", "__bases__", "__dict__"):
-                return getattr(base, name)
-            return super().__getattribute__(name)
+        # Data descriptors also apply to explicit type.__getattribute__ calls.
+        __mro__ = property(lambda cls: base.__mro__)
+        __base__ = property(lambda cls: base.__base__)
+        __bases__ = property(lambda cls: base.__bases__)
+        __dict__ = property(lambda cls: base.__dict__)
+
+        def mro(cls):
+            # Preserve real inheritance while Python constructs the class.
+            if type.__dict__["__mro__"].__get__(cls) is None:
+                return type.mro(cls)
+            return base.mro()
 
     class Alias(base, metaclass=Metaclass):
         @property
