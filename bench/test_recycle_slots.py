@@ -212,6 +212,44 @@ class RecycleTest(unittest.TestCase):
                 with self.subTest(tick=tick), self.assertRaisesRegex(AssertionError, "decode"):
                     check(Swapped(("decode", tick)), 7)
 
+    def test_exact_returns(self):
+        class Changed(Fixture):
+            def batch_prefill(self, chunk, slot, pos):
+                value = super().batch_prefill(chunk, slot, pos)
+                stage, change = self.fault
+                if stage == "guard" and slot == 64:
+                    return value + change
+                if stage == "first" and pos and not self.calls:
+                    ids = [sum(prompt) for prompt in self.prompts[1:8]]
+                    index = ids.index(value)
+                    return change(ids)[index]
+                return value
+
+            def batch_step(self, tokens, slots, positions):
+                ids = super().batch_step(tokens, slots, positions)
+                stage, change = self.fault
+                return change(ids) if stage == "decode" and len(self.calls) == 1 else ids
+
+        # Every later prediction belongs to the live stream but is wrong at prefill.
+        for offset in range(1, 25):
+            with self.subTest(offset=offset), self.assertRaisesRegex(AssertionError, "guard prefill"):
+                check(Changed(("guard", offset)), 7)
+
+        for stage, message, size in (("first", "continuation", 7), ("decode", "decode", 8)):
+            changes = dict(reverse=lambda x: x[::-1], sorted=sorted, zeros=lambda x: [0] * len(x),
+                           rotate=lambda x: x[1:] + x[:1], repeat=lambda x: [x[0]] * len(x))
+            if stage == "decode":
+                changes.update(tuple=tuple, short=lambda x: x[:-1], long=lambda x: x + x[:1])
+            for i in range(size):
+                for j in range(i + 1, size):
+                    def swap(x, i=i, j=j):
+                        x[i], x[j] = x[j], x[i]
+                        return x
+                    changes[i, j] = swap
+            for name, change in changes.items():
+                with self.subTest(stage=stage, change=name), self.assertRaisesRegex(AssertionError, message):
+                    check(Changed((stage, change)), 7)
+
     def test_cli(self):
         script = str(Path(__file__).with_name("recycle_slots.py"))
         for options, width in (([], 7), (["--width", "4"], 4)):
