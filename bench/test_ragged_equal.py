@@ -116,9 +116,18 @@ class Scheduling(unittest.TestCase):
             def __le__(self, other):
                 return 8 <= other
 
+        # Like int, this type really has object as its sole direct base.
+        # Its reported MRO and name also match int, but its identity does not.
+        ObjectCount = LooksLikeInt("int", (object,), {
+            "__module__": "builtins", "__class__": vars(Proxy)["__class__"],
+            "__le__": Proxy.__le__, "__ge__": Proxy.__ge__,
+            "__index__": lambda self: 8, "__int__": lambda self: 8,
+            "__sub__": lambda self, n: 8 - n, "__radd__": lambda self, n: n + 8,
+        })
+
         for mixed in (False, True):
             for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), Disguised(8), Forged(500), Forged(8),
-                      reordered, Proxy(), "8", None):
+                      reordered, Proxy(), ObjectCount(), "8", None):
                 with self.subTest(users=n, mixed=mixed), self.assertRaisesRegex(ValueError, "users"):
                     check(None, n, mixed=mixed)
 
