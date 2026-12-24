@@ -77,6 +77,10 @@ struct GateArgs { int gy; };
 static const int MMA_GB = 80;
 template <int RT, bool GT, int Tiles = 1, bool Fixed = false, bool Pad = false, bool Packed = false, int S = 0, bool Partial = false>
 constexpr int mvm_mma_kernel = RT * 100000 + GT * 10000 + Tiles * 1000 + Fixed * 100 + Pad * 10 + Packed + 2 * S;
+constexpr int MVM_LP = 3;
+template <int K, int NT, int RPT, int PFD, int LP, bool Gate, int Fold>
+constexpr int mvm_vec_kernel = K == 1 && NT == 256 && RPT == 1 && PFD == 1 && LP == MVM_LP && !Gate && Fold == 1 ? -1 : -2;
+size_t MVM_SMEM(int K, int G, int parts) { return K * ((G + parts - 1) / parts) * 160; }
 struct Launch { int kernel; dim3 grid; size_t bytes; const signed char* A; const float* d8; const int* sa;
                 float* y; int total; const ssq_t* ss; int wg; };
 static signed char Abuf[128 * 64 * 160];
@@ -91,6 +95,12 @@ struct Engine {
     void klaunch(bool, int kernel, dim3 grid, dim3, size_t bytes, int, int, const signed char* A, const float* d8,
                  const int* sa, float* y, int, int, int, int total, const ssq_t* ss, GateArgs, int wg, int) {
         launches.push_back({kernel, grid, bytes, A, d8, sa, y, total, ss, wg});
+    }
+    void klaunch(bool, int kernel, dim3 grid, dim3 block, size_t bytes, int, int, const signed char* A,
+                 const float* d8, const int* sa, float* y, int G, int parts, int yrows, const ssq_t* ss, GateArgs) {
+        assert(block.x == 256 && block.y == 1 && block.z == 1);
+        assert(G == 64 && parts == 8 && yrows == 1024);
+        launches.push_back({kernel, grid, bytes, A, d8, sa, y, 1, ss, 0});
     }
     void run(int K, int G, int parts, int yrows, const ssq_t* ss, int wg) {
         const int nb = yrows / 256, st = 0, w = 0, gr = 1;
@@ -121,11 +131,13 @@ int main() {
         assert(a.wg == window && a.bytes == (size_t) window * 2 * MMA_GB * 16);
         if (rows == K) continue;
         const Launch& b = e.launches[1];
-        assert(b.kernel == single && b.total == K - rows && b.total <= 8);
+        const bool vector = K % 16 == 1;
+        assert(b.kernel == (vector ? -1 : single) && b.total == K - rows && b.total <= 8);
         assert(b.grid.x == 4 && b.grid.y == parts && b.grid.z == 1);
         assert(b.A == Abuf + (size_t) rows * G * 160 && b.d8 == d8buf + rows * G * 4 && b.sa == sabuf + rows * G * 4);
         assert(b.y == ybuf + (size_t) rows * parts * yrows && b.ss == (ss ? ssbuf + rows : nullptr));
-        assert(b.wg == wg && b.bytes == (size_t) wg * MMA_GB * 16);
+        if (vector) assert(b.wg == 0 && b.bytes == 8 * 160);
+        else assert(b.wg == wg && b.bytes == (size_t) wg * MMA_GB * 16);
     }
     // Every window at 31 rows passes the groups its shared buffer holds.
     struct Shape { int G, parts, yrows; bool ss; };
@@ -217,3 +229,48 @@ int main() {
 }
 """
         build(source, "prep")
+
+    def test_single_row_layout(self):
+        start = self.engine.index("if constexpr (Packed) {")
+        body = between(self.engine, "        if constexpr (Partial) {", "        // Write the MMA", start)
+        source = """
+#include <cassert>
+#include <cstddef>
+#include <vector>
+using u32 = unsigned;
+struct { int y; } gridDim;
+struct Args { int G; u32 *A; float *d8; int *sa; };
+bool store(Args a, int k, int gg, int wd) {
+    constexpr bool Partial = true;
+    const int tid = wd, el = wd * 4, sum = -7 - wd;
+    const float m = 127 * (2 + wd);
+    const u32 word = gg * 32 + wd + 1;
+""" + body.replace("return;", "return true;") + """
+    return false;
+}
+int main() {
+    for (int G : {40, 48, 136}) for (int n = 9; n < 128; ++n) {
+        if (n % 16 == 0 || (n >= 17 && n <= 24)) continue;
+        gridDim.y = n;
+        std::vector<u32> words(n * G * 40);
+        std::vector<float> scales(n * G * 4);
+        std::vector<int> sums(n * G * 4);
+        Args a{G, words.data(), scales.data(), sums.data()};
+        for (int k = 0; k < n; ++k) {
+            const bool last = n % 16 == 1 && k == n - 1;
+            for (int g = 0; g < G; ++g) for (int w = 0; w < 32; ++w)
+                assert(store(a, k, g, w) == last);
+        }
+        if (n % 16 != 1) continue;
+        const int base = (n - 1) * G * 40;
+        for (int i = 0; i < n * G * 40; ++i)
+            assert(words[i] == (i >= base && i < base + G * 32 ? i - base + 1u : 0u));
+        for (int i = 0; i < n * G * 4; ++i) {
+            const bool suffix = i >= (n - 1) * G * 4;
+            const int leader = 8 * (i % 4);
+            assert(scales[i] == (suffix ? 2 + leader : 0) && sums[i] == (suffix ? -7 - leader : 0));
+        }
+    }
+}
+"""
+        build(source, "single_row")

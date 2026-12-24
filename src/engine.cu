@@ -302,6 +302,18 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
     int wd = plane_slot(el) >> 2;
     const u32 word = (q[0] & 255) | ((q1 & 255) << 8) | ((q2 & 255) << 16) | ((u32) q[3] << 24);
     if constexpr (Packed) {
+        // A lone suffix row uses the unfolded single-token kernel.
+        if constexpr (Partial) {
+            if (gridDim.y % 16 == 1 && k + 1 == gridDim.y) {
+                ((u32*) a.A)[(size_t) k * a.G * 40 + gg * 32 + wd] = word;
+                if ((tid & 7) == 0) {
+                    const int i = (k * a.G + gg) * 4 + (el >> 5);
+                    a.d8[i] = m / 127.0f;
+                    a.sa[i] = sum;
+                }
+                return;
+            }
+        }
         // Write the MMA shared-memory layout directly. Each group holds one
         // or two tiles of 256 activation words followed by 64 metadata words.
         // A partial suffix of up to eight rows occupies one tile after all full pairs.
@@ -4035,7 +4047,11 @@ struct Engine {
 #undef PARTIAL_GO
                 if (prefix < K) {
                     const size_t offset = (size_t) prefix * G;
-                    klaunch(true, mvm_mma_kernel<1, false, 1, false, false, true>, dim3(nb, parts), dim3(256), sm, st, w,
+                    if (K - prefix == 1) {
+                        klaunch(true, mvm_vec_kernel<1, 256, 1, 1, MVM_LP, false, 1>, dim3(nb, parts), dim3(256), MVM_SMEM(1, G, parts), st, w,
+                                A_ + offset * 160, d8_ + offset * 4, sa_ + offset * 4, y + (size_t) prefix * parts * yrows,
+                                G, parts, yrows, ss ? ss + prefix : nullptr, ga);
+                    } else klaunch(true, mvm_mma_kernel<1, false, 1, false, false, true>, dim3(nb, parts), dim3(256), sm, st, w,
                             A_ + offset * 160, d8_ + offset * 4, sa_ + offset * 4, y + (size_t) prefix * parts * yrows,
                             G, parts, yrows, K - prefix, ss ? ss + prefix : nullptr, ga, wg, gr);
                 }
