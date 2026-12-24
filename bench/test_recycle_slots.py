@@ -318,11 +318,27 @@ class RecycleTest(unittest.TestCase):
         self.assertEqual(check(Consuming(), 7), 193)
 
     def test_token_types(self):
-        class Alias(int):
-            pass
+        def lookalike(base):
+            class Metaclass(type):
+                def __eq__(cls, other):
+                    return other is base
 
-        Alias.__name__ = Alias.__qualname__ = "int"
-        Alias.__module__ = "builtins"
+                def __ne__(cls, other):
+                    return other is not base
+
+                __hash__ = type.__hash__
+
+            class Alias(base, metaclass=Metaclass):
+                @property
+                def __class__(self):
+                    return base
+
+            Alias.__name__ = Alias.__qualname__ = base.__name__
+            Alias.__module__ = base.__module__
+            return Alias
+
+        token_alias = lookalike(int)
+        list_alias = lookalike(list)
 
         class BadReturn(Fixture):
             def generate(self, *args):
@@ -350,9 +366,9 @@ class RecycleTest(unittest.TestCase):
         for stage, message in (("reference", "isolated"), ("container", "isolated"),
                                ("guard", "guard prefill"), ("first", "continuation"),
                                ("decode", "decode"), ("missing", "decode")):
-            conversions = (float, Alias, lambda x: -1, lambda x: None)
+            conversions = (float, token_alias, lambda x: -1, lambda x: None)
             if stage == "container":
-                conversions = (tuple, lambda x: None)
+                conversions = (tuple, list_alias, lambda x: None)
             elif stage == "missing":
                 conversions = (None,)
             for convert in conversions:
