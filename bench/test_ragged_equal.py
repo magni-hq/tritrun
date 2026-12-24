@@ -59,11 +59,17 @@ class Scheduling(unittest.TestCase):
             def __hash__(cls):
                 return hash(int)
 
-            def __getattribute__(cls, name):
-                # Public type metadata can be forwarded to the builtin.
-                if name in ("__mro__", "__base__", "__bases__", "mro", "__dict__"):
-                    return getattr(int, name)
-                return super().__getattribute__(name)
+            # Data descriptors also apply to explicit type.__getattribute__ calls.
+            __mro__ = property(lambda cls: int.__mro__)
+            __base__ = property(lambda cls: int.__base__)
+            __bases__ = property(lambda cls: int.__bases__)
+            __dict__ = property(lambda cls: int.__dict__)
+
+            def mro(cls):
+                # Preserve real inheritance while Python constructs the class.
+                if type.__dict__["__mro__"].__get__(cls) is None:
+                    return type.mro(cls)
+                return int.mro()
 
         class Disguised(int, metaclass=LooksLikeInt):
             @property
