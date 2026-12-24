@@ -46,18 +46,36 @@ class Recorder:
 
 class Scheduling(unittest.TestCase):
     def test_pool_bounds(self):
+        class UserCount(int):
+            pass
+
         for mixed in (False, True):
-            for n in (-1, 0, 129, 130, True, 8.0):
+            for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), "8", None):
                 with self.subTest(users=n, mixed=mixed), self.assertRaisesRegex(ValueError, "users"):
                     check(None, n, mixed=mixed)
-            for n in (1, 7, 9, 127):
+
+    def test_first_call_per_pool_size(self):
+        lengths = [1, 31, 32, 33, 63, 64, 127] + list(range(128, 249))
+        for n in range(1, 129):
+            slots = list(reversed(range(n)))
+            for mixed in (False, True):
                 with self.subTest(users=n, mixed=mixed):
-                    row = check(Recorder(), n, mixed=mixed)
-                    self.assertTrue(row["equal"])
-                    self.assertEqual(len(row["lengths"]), n)
+                    engine = Recorder()
+                    row = check(engine, n, mixed=mixed, steps=2)
+                    expected = lengths[:n]
+                    owners = slots.copy()
+                    positions = expected.copy()
+                    if mixed:
+                        tail = 64 if n == 128 else 129 - n
+                        expected[-1] = 128 + tail
+                        owners = slots[:128-tail] + [0]*tail
+                        positions = lengths[:128-tail] + list(range(128, 128 + tail))
+                    self.assertEqual(row["lengths"], expected)
+                    self.assertEqual(row["slots"], slots)
+                    self.assertEqual(engine.calls[0], (owners, positions))
                     self.assertEqual(len(row["reference"]), n)
-                    self.assertEqual(row["slots"], list(reversed(range(n))))
                     self.assertEqual(row["step_widths"][0], 128 if mixed else n)
+                    self.assertTrue(row["equal"])
 
     def test_decode_and_recycle(self):
         e = Recorder()
