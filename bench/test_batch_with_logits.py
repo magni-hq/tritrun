@@ -66,3 +66,23 @@ def test_slot_end_tokens():
     update.return_value = -1
     with pytest.raises(ValueError, match="vocabulary"):
         engine.batch_set_eog(1, [3])
+
+
+def test_mask_boundaries_and_abi():
+    import ctypes
+    engine = binding(None)
+    update = engine.lib.tr_batch_set_eog = Mock(return_value=0)
+    with pytest.raises(TypeError):
+        engine.batch_set_eog(0.0, ())
+    remaining = iter(range(10))
+    with pytest.raises(ValueError, match="eight"):
+        engine.batch_set_eog(0, remaining)
+    assert next(remaining) == 9
+    update.assert_not_called()
+    engine.batch_set_eog(0, range(8))
+    assert update.argtypes == [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+    handle, slot, tokens, count = update.call_args.args
+    assert (handle, slot, list(tokens), count) == (1, 0, list(range(8)), 8)
+    del engine.capacity
+    with pytest.raises(ValueError, match="initialize"):
+        engine.batch_set_eog(0, ())
