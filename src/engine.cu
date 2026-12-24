@@ -41,7 +41,11 @@ static const int CH = 1024;            // rows per chunk
 #define MVM_TRIG 1                     // where a narrow matmul lets its successor launch: 0 at the start, 1 after its main loop
 #endif
 static const int KREC = 8;             // tokens per step that can be rolled back
-static const int KMAX = 128;         // tokens per step (prefill width)
+#ifdef TR_PAIR_PREFILL
+static const int KMAX = 256;
+#else
+static const int KMAX = 128;
+#endif         // tokens per step (prefill width)
 static const int KLOG = 8;           // tokens per step whose logits are evaluated (wider steps: the last token only)
 static const int KHOST = 4;          // tokens per step whose logits can be copied to the host by tr_eval (wider steps: the last token only)
 static const int D_MODEL = 5120, D_INNER = 6144, D_FF = 17408;
@@ -166,7 +170,7 @@ __device__ __forceinline__ int plane_slot(int e) {
     return 30 * 4 + (e - 120);                      // last 8 elements in natural order (words 30, 31)
 }
 
-template <int GRP>                                              // GRP: see part_sum
+template <int GRP, bool Packed = false, bool Partial = false>                                              // GRP: see part_sum
 __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int mode) {
     __shared__ float s[1024];
     const int k = blockIdx.y, seg = blockIdx.x, tid = threadIdx.x;
@@ -273,7 +277,9 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
         if (sh) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) s[b + (i << sh)] = v[i];
-            __syncthreads();
+            // From shift four onward each warp owns the same 128 elements.
+            if (Packed && sh <= 4) __syncwarp();
+            else __syncthreads();
         }
     }
     // elements 4 tid .. 4 tid + 3; 8 threads share one 32-element quantisation block
@@ -295,6 +301,32 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
     const int q1 = el < 120 ? q[2] : q[1], q2 = el < 120 ? q[1] : q[2];
     int wd = plane_slot(el) >> 2;
     const u32 word = (q[0] & 255) | ((q1 & 255) << 8) | ((q2 & 255) << 16) | ((u32) q[3] << 24);
+    if constexpr (Packed) {
+        // Write the MMA shared-memory layout directly. Each group holds one
+        // or two tiles of 256 activation words followed by 64 metadata words.
+        // A partial suffix of up to eight rows occupies one tile after all full pairs.
+        const int tiles = Partial ? (gridDim.y - (k & ~15) <= 8 ? 1 : 2) : (gridDim.y == 8 ? 1 : 2);
+        const int t = k & 7, c = wd >> 2;
+        u32* buf = (u32*) a.A + (((size_t) (k / (8 * tiles)) * a.G + gg) * tiles + (k / 8) % tiles) * 320;
+        const int at = ((c >> 2) * 32 + t * 4 + (wd & 3)) * 4 + (c & 3);
+        const int live = min(8, int(gridDim.y) - (k & ~7));
+        buf[at] = word;
+        // Each live row initializes a distinct residue class of unused rows.
+        if constexpr (Partial)
+            for (int u = t + live; u < 8; u += live) buf[at + 16 * (u - t)] = 0;
+        if ((tid & 7) == 0) {
+            const int sub = el >> 5;
+            const int i = 256 + (sub >> 1) * 32 + (t >> 1) * 4 + (t & 1) * 2 + (sub & 1);
+            buf[i] = __float_as_uint(m / 127.0f);
+            buf[i + 16] = F_MAGIC_I - sum;
+            if constexpr (Partial)
+                for (int u = t + live; u < 8; u += live) {
+                    buf[i + 2 * (u - t)] = 0;
+                    buf[i + 16 + 2 * (u - t)] = F_MAGIC_I;
+                }
+        }
+        return;
+    }
     if (a.wide == 1) {                                          // the group's block of mvm_wide_kernel: copied verbatim into shared memory
         u32* gb = (u32*) a.A + (size_t) gg * KMAX * 35;
         if (el < 80) {                                          // records [sub-block][token][k & 3][k >> 2]
@@ -902,6 +934,7 @@ __global__ __launch_bounds__(NT) void abl_kernel(const u32* W, const signed char
 #ifndef WIDE_NSTAGE
 #define WIDE_NSTAGE 3                                           // shared-memory stages (sm_80+; sm_75 uses 2)
 #endif
+#include "wide_offset.hpp"
 static const int WIDE_GB = 35 * KMAX / 4;                       // 16-byte pieces of a group's activation block
 #ifndef WIDE_NWX
 #define WIDE_NWX 1                                              // warps per block = NW x WIDE_NWX
@@ -1000,7 +1033,8 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
     const int w45 = 4 + (tig >> 1);                             // the word that holds bytes 16 + 2 tig, 17 + 2 tig
     // activation piece i (< PA) of a stage: offset in the group's block.  Tokens past K are staged too (whatever the buffer holds):
     // tokens are independent columns of the products, and their results are not stored
-    auto aoff = [&](const int i) -> int { return i < ACT ? (i / (2 * TOK)) * 2 * KMAX + i % (2 * TOK) : (i < ACT + TOK / 2 ? 8 * KMAX + (i - ACT) : 8 * KMAX + KMAX / 2 + (i - ACT - TOK / 2)); };
+    const int first = KMAX > 128 ? blockIdx.z * TOK : 0;
+    auto aoff = [&](const int i) -> int { return wide_offset<KMAX, TOK>(i, first); };
     u32 rw[RF][2][3];
 #if __CUDA_ARCH__ >= 800
 #define WIDE_STAGE(g_, s_) { uint4* d_ = wsm + (s_) * STG; _Pragma("unroll") for (int c = 0; c < NC; ++c) { const int i = tid + c * NT; \
@@ -1139,7 +1173,7 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
             for (int t = 0; t < TF; ++t)
 #pragma unroll
                 for (int v = 0; v < 2; ++v) {
-                    const int tok = tok0 + t * 8 + 2 * tig + v;
+                    const int tok = first + tok0 + t * 8 + 2 * tig + v;
                     if (tok < K) {
                         const float ir = ss ? ssq_rms_inv(ss[tok], D_MODEL) : 1.0f;
 #pragma unroll
@@ -1158,7 +1192,7 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
     for (int t = 0; t < TF; ++t)
 #pragma unroll
         for (int v = 0; v < 2; ++v) {
-            const int tok = tok0 + t * 8 + 2 * tig + v;
+            const int tok = first + tok0 + t * 8 + 2 * tig + v;
             if (tok < K) {
                 const float ir = ss ? ssq_rms_inv(ss[tok], D_MODEL) : 1.0f;
 #pragma unroll
@@ -1593,9 +1627,18 @@ __global__ __launch_bounds__(128) void convqk_wide_kernel(const float* yA, int p
 #ifndef GDN_CPT
 #define GDN_CPT 4                                               // columns per thread (sharing its keys and queries)
 #endif
-template <int TT, int NTH>
+template <int TT, int NTH, bool Pair = false>
 __global__ __launch_bounds__(NTH) void gdn_wide_kernel(const float* qkv, const float* g_raw, const float* dt_bias, const float* ssm_a,
-                                                       const float* S_in, float* S_out, float* out, int K) {
+                                                       const float* S_in, float* S_out, float* out, int K, int a = 0, int b = 0) {
+    if constexpr (Pair) {
+        int row = blockIdx.z * K;
+        size_t off = (size_t) (blockIdx.z ? b : a) * 48 * 128 * 128;
+        qkv += row * QKV;
+        g_raw += row * GATE96;
+        out += row * D_INNER;
+        S_in += off;
+        S_out += off;
+    }
     // block: NC columns of one head.  L lanes per column group; lane j holds rows 4 j + 4 L i + (0..3), i < NR / 4, of CPT columns
     // (cl + NTH / L * cc), which share the lane's keys and queries (loaded from shared memory once for all of them)
     constexpr int L = GDN_L, CPT = GDN_CPT, NR = 128 / L, NG = NTH / L, NC = NG * CPT;
@@ -2888,14 +2931,30 @@ __device__ __forceinline__ void mma_s8c(int (&D)[4], const u32 (&Af)[4], const u
     asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0, %1}, {%2}, {%3}, {%0, %1};" : "+r"(D[2]), "+r"(D[3]) : "r"(Af[3]), "r"(b1));
 #endif
 }
-template <int RT, bool GT>
+template <int RT, bool GT, int Tiles = 1, bool Fixed = false, bool Pad = false, bool Packed = false, int Shape = 0, bool Partial = false>
 __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const signed char* A, const float* d8, const int* sa, float* Y,
-                                                         const int G, const int parts, const int yrows, const int total, const ssq_t* ssq, const GateArgs ga, const int WG, const int GR) {
+                                                         const int in_G, const int in_parts, const int in_yrows, const int total, const ssq_t* ssq, const GateArgs ga, const int in_WG, const int GR) {
+    // A full feed-forward window covers ten groups per partition.
+    static_assert(!Fixed || (!Pad && RT == 1 && !GT));
+    static_assert(!Pad || Tiles == 2);
+    // Packed input, gate, output and down projections retain their original
+    // partition boundaries, including uneven down partitions.
+    // Shape 5 uses the fixed feed-forward partition with transposed fragments.
+    constexpr bool Shaped = Shape != 0 && Shape != 5;
+    static_assert(Shape != 5 || (Fixed && Packed));
+    static_assert(!Shaped || (Packed && !Fixed && !Pad && RT == 1 && Shape >= 1 && Shape <= 4));
+    const int G = Fixed ? 40 : !Shaped ? in_G : Shape == 4 ? 136 : Shape == 3 ? 48 : 40;
+    const int parts = Fixed ? 4 : !Shaped ? in_parts : Shape >= 3 ? 24 : 8;
+    const int yrows = Fixed ? 34816 : !Shaped ? in_yrows : Shape >= 3 ? 5120 : Shape == 2 ? 16384 : 14336;
+    const int WG = Fixed ? 10 : !Shaped ? in_WG : (G + parts - 1) / parts;
+    if constexpr (Shape == 3 || Shape == 4) ssq = nullptr;
     // Only unfused projections use multiple tiles. The gate has a separate
     // launch for batches above eight rows. Each tile keeps the narrow scales.
-    const int start = 8 * blockIdx.z;
-    const int K = min(8, total - start);
-    A += start * G * 128;
+    static_assert(Tiles == 1 || (Tiles == 2 && !GT && RT == 1));
+    const int start = 8 * Tiles * blockIdx.z;
+    static_assert(!Partial || (Packed && Shape != 0 && Tiles == 2));
+    const int K = !Partial && (Fixed || Shaped) ? 8 * Tiles : min(8 * Tiles, total - start);
+    A += start * G * (Packed ? 160 : 128);
     d8 += start * G * 4;
     sa += start * G * 4;
     Y += (size_t) start * parts * yrows;
@@ -2945,54 +3004,100 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
             for (int q = 0; q < 7; ++q) w[j][q] = Wg_[q * CH + 32 * j];
     }
     pdl_wait();                                                 // the first weights are requested before the previous kernel is done
-    float ir[2];
+    // A nested unrolled loop changes the narrow scale loads on Blackwell.
+    constexpr bool Transpose = (Shaped && Tiles == 1) || Shape == 5;
+    // Defer the inverse on specialized packed projections to keep it out of the fragment loop.
+    float early[Tiles][2];
+    if constexpr (Shape == 0) {
+        if constexpr (Tiles == 1) {
 #pragma unroll
-    for (int v = 0; v < 2; ++v) ir[v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
-    float acc[RT][2][4];
+            for (int v = 0; v < 2; ++v) early[0][v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
+        } else {
 #pragma unroll
-    for (int j = 0; j < RT; ++j)
+            for (int tile = 0; tile < Tiles; ++tile)
 #pragma unroll
-        for (int f = 0; f < 2; ++f)
-#pragma unroll
-            for (int p = 0; p < 4; ++p) acc[j][f][p] = 0.0f;
-    uint4 (*stg)[2][2][16] = sD[wp];
-    for (int x0 = g0; x0 < g1; x0 += WG) {
-        const int nw = min(WG, g1 - x0);
-        if (x0 != g0) __syncthreads();                          // the previous window has been read
-        for (int i = tid; i < K * nw * 8; i += 256) {           // 16-byte piece c of a record = sub-block c >> 1, slots 4 (c & 1) + t
-            const int tok = i / (nw * 8), r = i - tok * nw * 8, gi = r >> 3, c = r & 7;
-            const uint4 v = ((const uint4*) A)[((size_t) tok * G + x0 + gi) * 8 + c];
-            u32* dst = (u32*) (sX + (size_t) gi * MMA_GB + (c >> 2) * 32 + tok * 4) + (c & 3);
-            dst[0] = v.x; dst[4] = v.y; dst[8] = v.z; dst[12] = v.w;
+                for (int v = 0; v < 2; ++v) early[tile][v] = (ssq && tile * 8 + 2 * tq + v < K) ? ssq_rms_inv(ssq[tile * 8 + 2 * tq + v], D_MODEL) : 1.0f;
         }
-        for (int i = tid; i < K * nw; i += 256) {
-            const int tok = i / nw, gi = i - tok * nw, t = tok >> 1, v = tok & 1;
-            const size_t o = ((size_t) tok * G + x0 + gi) * 4;
-            const float4 d = *(const float4*) (d8 + o); const int4 s4 = *(const int4*) (sa + o);
-            float* dst = (float*) (sX + (size_t) gi * MMA_GB + 64 + t);
-            dst[v * 2] = d.x; dst[v * 2 + 1] = d.y; dst[32 + v * 2] = d.z; dst[32 + v * 2 + 1] = d.w;
-            int* dm = (int*) dst + 16;
-            dm[v * 2] = F_MAGIC_I - s4.x; dm[v * 2 + 1] = F_MAGIC_I - s4.y; dm[32 + v * 2] = F_MAGIC_I - s4.z; dm[32 + v * 2 + 1] = F_MAGIC_I - s4.w;
+    }
+    float acc[Tiles][RT][2][4];
+#pragma unroll
+    for (int tile = 0; tile < Tiles; ++tile)
+#pragma unroll
+        for (int j = 0; j < RT; ++j)
+#pragma unroll
+            for (int f = 0; f < 2; ++f)
+#pragma unroll
+                for (int p = 0; p < 4; ++p) acc[tile][j][f][p] = 0.0f;
+    uint4 (*stg)[2][2][16] = sD[wp];
+    // The single-tile down projection fits all five or six groups at once.
+    constexpr bool SingleWindow = Shape == 4 && Tiles == 1;
+    for (int x0 = g0; SingleWindow || x0 < g1; x0 += WG) {
+        const int nw = SingleWindow ? g1 - g0 : min(WG, g1 - x0);
+        if (x0 != g0) __syncthreads();                          // the previous window has been read
+        if constexpr (Packed) {
+            for (int i = tid; i < Tiles * nw * MMA_GB; i += 256)
+#if __CUDA_ARCH__ >= 800
+                cp_async16(sX + i, ((const uint4*) A) + (size_t) x0 * Tiles * MMA_GB + i);
+#else
+                sX[i] = ((const uint4*) A)[(size_t) x0 * Tiles * MMA_GB + i];
+#endif
+            cp_async_commit();
+            cp_async_wait<0>();
+        } else {
+            // Keep the one-tile address arithmetic identical to the narrow kernel.
+            for (int i = tid; i < K * nw * 8; i += 256) {           // 16-byte piece c of a record = sub-block c >> 1, slots 4 (c & 1) + t
+                const int tok = i / (nw * 8), r = i - tok * nw * 8, gi = r >> 3, c = r & 7;
+                const uint4 v = ((const uint4*) A)[((size_t) tok * G + x0 + gi) * 8 + c];
+                u32* dst = (u32*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + (c >> 2) * 32 + (Tiles == 1 ? tok : tok % 8) * 4) + (c & 3);
+                dst[0] = v.x; dst[4] = v.y; dst[8] = v.z; dst[12] = v.w;
+            }
+            // Fill the final scale pair even when only the first row is live.
+            for (int i = tid; i < (Pad ? 8 * Tiles : K) * nw; i += 256) {
+                const int tok = i / nw, gi = i - tok * nw, t = tok >> 1, v = tok & 1;
+                const size_t o = ((size_t) (Pad ? min(tok, K - 1) : tok) * G + x0 + gi) * 4;
+                const float4 d = *(const float4*) (d8 + o); const int4 s4 = *(const int4*) (sa + o);
+                float* dst = (float*) (sX + (size_t) (Tiles == 1 ? gi : gi * Tiles + tok / 8) * MMA_GB + 64 + (Tiles == 1 ? t : t % 4));
+                dst[v * 2] = d.x; dst[v * 2 + 1] = d.y; dst[32 + v * 2] = d.z; dst[32 + v * 2 + 1] = d.w;
+                int* dm = (int*) dst + 16;
+                dm[v * 2] = F_MAGIC_I - s4.x; dm[v * 2 + 1] = F_MAGIC_I - s4.y; dm[32 + v * 2] = F_MAGIC_I - s4.z; dm[32 + v * 2 + 1] = F_MAGIC_I - s4.w;
+            }
         }
         __syncthreads();
+#pragma unroll 1
         for (int g = x0; g < x0 + nw; ++g) {
-            const uint4* X = sX + (size_t) (g - x0) * MMA_GB;
+            const uint4* group = sX + (size_t) (g - x0) * Tiles * MMA_GB;
             const u32* Wn = Wc + (size_t) (g + 1) * 7 * CH;
             const bool more = g + 1 < g1;
             u32 lo[RT][4], hi[RT][4], l2[RT][4], c6[RT];
             float dhv[RT];
+            if constexpr (Transpose) {
+                // Exchange bytes 0..15 once before decoding five planes in fragment order.
+                __syncwarp();
 #pragma unroll
-            for (int j = 0; j < RT; ++j)
+                for (int j = 0; j < RT; ++j)
+                    stg[j][0][lane >> 4][lane & 15] = make_uint4(w[j][0], w[j][1], w[j][2], w[j][3]);
+                __syncwarp();
 #pragma unroll
-                for (int q = 0; q < 4; ++q) { lo[j][q] = w[j][q] & 0x00FF00FFu; hi[j][q] = (w[j][q] >> 8) & 0x00FF00FFu; }
+                for (int j = 0; j < RT; ++j) {
+                    u32 v[4];
+                    ldsm_x4(v, &stg[j][0][lane >> 4][lane & 15]);
+#pragma unroll
+                    for (int r = 0; r < 4; ++r) { lo[j][r] = v[r] & 0x00FF00FFu; hi[j][r] = (v[r] >> 8) & 0x00FF00FFu; }
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < RT; ++j)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) { lo[j][q] = w[j][q] & 0x00FF00FFu; hi[j][q] = (w[j][q] >> 8) & 0x00FF00FFu; }
+            }
             if (more) {                                         // next group's bytes 0..15 (the ones of this group are in lo / hi now)
 #pragma unroll
                 for (int j = 0; j < RT; ++j)
 #pragma unroll
                     for (int q = 0; q < 4; ++q) w[j][q] = Wn[q * CH + 32 * j];
             }
-            float fp[RT][2][4];
-            uint4 bv; float4 dv; int4 mv;
+            float fp[Tiles][RT][2][4];
+            uint4 bv[Tiles]; float4 dv[Tiles]; int4 mv[Tiles];
 #pragma unroll
             for (int q = 0; q < 4; ++q) {                       // sub-block q
                 if (q == 2) {
@@ -3010,67 +3115,133 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
                             for (int q2 = 4; q2 < 7; ++q2) w[j][q2] = Wn[q2 * CH + 32 * j];
                     }
                 }
-                __syncwarp();                                   // the previous sub-block's fragments have been read
+                u32 upper[RT][4];
+                if constexpr (Transpose) {
+                    // q=2 uses the untouched half of staging. q=3 reuses both halves.
+                    if (q == 3) __syncwarp();
 #pragma unroll
-                for (int j = 0; j < RT; ++j) {
-                    uint4 v0, v1;
-                    if (q < 2) {                                // steps 2q, 2q + 1 of bytes 0..15: record words 8q .. 8q + 7
-                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
-                        DIGIT_STEP(lo[j][0], hi[j][0], v1.x) DIGIT_STEP(lo[j][1], hi[j][1], v1.y) DIGIT_STEP(lo[j][2], hi[j][2], v1.z) DIGIT_STEP(lo[j][3], hi[j][3], v1.w)
-                    } else if (q == 2) {                        // step 4 of bytes 0..15 (words 16..19); steps 0, 1 of bytes 16..23 (words 20..23)
-                        DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
-                        DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y) DIGIT_STEP(l2[j][0], l2[j][1], v1.z) DIGIT_STEP(l2[j][2], l2[j][3], v1.w)
-                    } else {                                    // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
-                        DIGIT_STEP(l2[j][0], l2[j][1], v0.x) DIGIT_STEP(l2[j][2], l2[j][3], v0.y) DIGIT_STEP(l2[j][0], l2[j][1], v0.z) DIGIT_STEP(l2[j][2], l2[j][3], v0.w)
-                        DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y)
-                        u32 c = c6[j];
-                        const u32 t0 = c * 3u; c = t0 & 0x00FF00FFu; const u32 t1 = c * 3u; c = t1 & 0x00FF00FFu; const u32 t2 = c * 3u; c = t2 & 0x00FF00FFu; const u32 t3 = c * 3u;
-                        v1.z = __byte_perm(t0, t1, 0x7531); v1.w = __byte_perm(t2, t3, 0x7531);   // elements 120..127 in natural order
+                    for (int j = 0; j < RT; ++j) {
+                        uint4 v0, v1;
+                        if (q == 2) {
+                            DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y) DIGIT_STEP(l2[j][0], l2[j][1], v1.z) DIGIT_STEP(l2[j][2], l2[j][3], v1.w)
+                        } else if (q == 3) {                         // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v0.x) DIGIT_STEP(l2[j][2], l2[j][3], v0.y) DIGIT_STEP(l2[j][0], l2[j][1], v0.z) DIGIT_STEP(l2[j][2], l2[j][3], v0.w)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y)
+                            u32 c = c6[j];
+                            const u32 t0 = c * 3u; c = t0 & 0x00FF00FFu; const u32 t1 = c * 3u; c = t1 & 0x00FF00FFu; const u32 t2 = c * 3u; c = t2 & 0x00FF00FFu; const u32 t3 = c * 3u;
+                            v1.z = __byte_perm(t0, t1, 0x7531); v1.w = __byte_perm(t2, t3, 0x7531);   // elements 120..127 in natural order
+                        }
+                        if (q == 2) stg[j][1][lane >> 4][lane & 15] = v1;
+                        if (q == 3) {
+                            stg[j][lane >> 4][0][lane & 15] = v0;
+                            stg[j][lane >> 4][1][lane & 15] = v1;
+                        }
                     }
-                    stg[j][lane >> 4][0][lane & 15] = v0;
-                    stg[j][lane >> 4][1][lane & 15] = v1;
+                    if (q >= 2) __syncwarp();
+                    if (q == 2) {
+#pragma unroll
+                        for (int j = 0; j < RT; ++j)
+                            ldsm_x4(upper[j], &stg[j][1][lane >> 4][lane & 15]);
+                    }
+                } else {
+                    __syncwarp();                                   // the previous sub-block's fragments have been read
+#pragma unroll
+                    for (int j = 0; j < RT; ++j) {
+                        uint4 v0, v1;
+                        if (q < 2) {                                // steps 2q, 2q + 1 of bytes 0..15: record words 8q .. 8q + 7
+                            DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
+                            DIGIT_STEP(lo[j][0], hi[j][0], v1.x) DIGIT_STEP(lo[j][1], hi[j][1], v1.y) DIGIT_STEP(lo[j][2], hi[j][2], v1.z) DIGIT_STEP(lo[j][3], hi[j][3], v1.w)
+                        } else if (q == 2) {                        // step 4 of bytes 0..15 (words 16..19); steps 0, 1 of bytes 16..23 (words 20..23)
+                            DIGIT_STEP(lo[j][0], hi[j][0], v0.x) DIGIT_STEP(lo[j][1], hi[j][1], v0.y) DIGIT_STEP(lo[j][2], hi[j][2], v0.z) DIGIT_STEP(lo[j][3], hi[j][3], v0.w)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y) DIGIT_STEP(l2[j][0], l2[j][1], v1.z) DIGIT_STEP(l2[j][2], l2[j][3], v1.w)
+                        } else {                                    // steps 2, 3 (words 24..27), step 4 and bytes 24, 25 (words 28..31)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v0.x) DIGIT_STEP(l2[j][2], l2[j][3], v0.y) DIGIT_STEP(l2[j][0], l2[j][1], v0.z) DIGIT_STEP(l2[j][2], l2[j][3], v0.w)
+                            DIGIT_STEP(l2[j][0], l2[j][1], v1.x) DIGIT_STEP(l2[j][2], l2[j][3], v1.y)
+                            u32 c = c6[j];
+                            const u32 t0 = c * 3u; c = t0 & 0x00FF00FFu; const u32 t1 = c * 3u; c = t1 & 0x00FF00FFu; const u32 t2 = c * 3u; c = t2 & 0x00FF00FFu; const u32 t3 = c * 3u;
+                            v1.z = __byte_perm(t0, t1, 0x7531); v1.w = __byte_perm(t2, t3, 0x7531);   // elements 120..127 in natural order
+                        }
+                        stg[j][lane >> 4][0][lane & 15] = v0;
+                        stg[j][lane >> 4][1][lane & 15] = v1;
+                    }
+                    __syncwarp();
                 }
-                __syncwarp();
-                if ((q & 1) == 0) {                             // B fragments of sub-blocks q, q + 1 (token gq), scales and M - sums (tokens 2 tq, 2 tq + 1)
-                    bv = gq < K ? X[(q >> 1) * 32 + gq * 4 + tq] : make_uint4(0u, 0u, 0u, 0u);
-                    dv = ((const float4*) X)[64 + (q >> 1) * 8 + tq];
-                    mv = ((const int4*) X)[64 + (q >> 1) * 8 + 4 + tq];
+                if ((q & 1) == 0) {
+#pragma unroll
+                    for (int tile = 0; tile < Tiles; ++tile) {
+                        const uint4* X = group + tile * MMA_GB;
+                        bv[tile] = tile * 8 + gq < K ? X[(q >> 1) * 32 + gq * 4 + tq] : make_uint4(0u, 0u, 0u, 0u);
+                        dv[tile] = ((const float4*) X)[64 + (q >> 1) * 8 + tq];
+                        mv[tile] = ((const int4*) X)[64 + (q >> 1) * 8 + 4 + tq];
+                    }
                 }
-                const u32 b0 = (q & 1) ? bv.z : bv.x, b1 = (q & 1) ? bv.w : bv.y;
-                const int c0 = (q & 1) ? mv.y : mv.x, c1 = (q & 1) ? mv.w : mv.z;
-                const float s0 = (q & 1) ? dv.y : dv.x, s1 = (q & 1) ? dv.w : dv.z;
 #pragma unroll
                 for (int j = 0; j < RT; ++j)
 #pragma unroll
                     for (int f = 0; f < 2; ++f) {
                         u32 Af[4]; int D[4];
-                        ldsm_x4(Af, &stg[j][f][lane >> 4][lane & 15]);
-                        mma_s8c(D, Af, b0, b1, c0, c1);
+                        if constexpr (Transpose) {
+                            if (q == 3) ldsm_x4(Af, &stg[j][f][lane >> 4][lane & 15]);
+                            else {
 #pragma unroll
-                        for (int p = 0; p < 4; ++p) {
-                            const float x = __int_as_float(D[p]) - F_MAGIC_F;                // = (float) (isum - ss), exactly
-                            if (q == 0) fp[j][f][p] = 0.0f;
-                            fp[j][f][p] += ((p & 1) ? s1 : s0) * x;
+                                for (int r = 0; r < 2; ++r) {
+                                    const int idx = 2 * f + r;
+                                    DIGIT_STEP(lo[j][idx], hi[j][idx], Af[r])
+                                    if (q < 2) { DIGIT_STEP(lo[j][idx], hi[j][idx], Af[r + 2]) }
+                                    else Af[r + 2] = upper[j][idx];
+                                }
+                            }
+                        } else {
+                            ldsm_x4(Af, &stg[j][f][lane >> 4][lane & 15]);
                         }
-                        if (q == 3) {
-                            const float dh0 = __shfl_sync(0xFFFFFFFFu, dhv[j], 16 * f + gq), dh1 = __shfl_sync(0xFFFFFFFFu, dhv[j], 16 * f + gq + 8);
 #pragma unroll
-                            for (int p = 0; p < 4; ++p) acc[j][f][p] += (p < 2 ? dh0 : dh1) * fp[j][f][p];
+                        for (int tile = 0; tile < Tiles; ++tile) {
+                            const u32 b0 = (q & 1) ? bv[tile].z : bv[tile].x, b1 = (q & 1) ? bv[tile].w : bv[tile].y;
+                            const int c0 = (q & 1) ? mv[tile].y : mv[tile].x, c1 = (q & 1) ? mv[tile].w : mv[tile].z;
+                            const float s0 = (q & 1) ? dv[tile].y : dv[tile].x, s1 = (q & 1) ? dv[tile].w : dv[tile].z;
+                            mma_s8c(D, Af, b0, b1, c0, c1);
+#pragma unroll
+                            for (int p = 0; p < 4; ++p) {
+                                const float x = __int_as_float(D[p]) - F_MAGIC_F;                // = (float) (isum - ss), exactly
+                                if (q == 0) fp[tile][j][f][p] = 0.0f;
+                                fp[tile][j][f][p] += ((p & 1) ? s1 : s0) * x;
+                            }
+                            if (q == 3) {
+                                const float dh0 = __shfl_sync(0xFFFFFFFFu, dhv[j], 16 * f + gq), dh1 = __shfl_sync(0xFFFFFFFFu, dhv[j], 16 * f + gq + 8);
+#pragma unroll
+                                for (int p = 0; p < 4; ++p) acc[tile][j][f][p] += (p < 2 ? dh0 : dh1) * fp[tile][j][f][p];
+                            }
                         }
                     }
             }
         }
+        if constexpr (SingleWindow) break;
     }
+    float late[Tiles][2];
+    if constexpr (Shape != 0) {
+        if constexpr (Tiles == 1) {
+#pragma unroll
+            for (int v = 0; v < 2; ++v) late[0][v] = (ssq && 2 * tq + v < K) ? ssq_rms_inv(ssq[2 * tq + v], D_MODEL) : 1.0f;
+        } else {
+#pragma unroll
+            for (int tile = 0; tile < Tiles; ++tile)
+#pragma unroll
+                for (int v = 0; v < 2; ++v) late[tile][v] = (ssq && tile * 8 + 2 * tq + v < K) ? ssq_rms_inv(ssq[tile * 8 + 2 * tq + v], D_MODEL) : 1.0f;
+        }
+    }
+    const auto& inverse = Shape != 0 ? late : early;
     if (MVM_TRIG) pdl_launch();                                    // the successor may launch while the results are stored
 #pragma unroll
-    for (int j = 0; j < RT; ++j)
+    for (int tile = 0; tile < Tiles; ++tile)
 #pragma unroll
-        for (int f = 0; f < 2; ++f)
+        for (int j = 0; j < RT; ++j)
 #pragma unroll
-            for (int p = 0; p < 4; ++p) {
-                const int tok = 2 * tq + (p & 1);
-                if (tok < K) Y[((size_t) tok * parts + part) * yrows + wrow + 32 * j + 16 * f + gq + 8 * (p >> 1)] = acc[j][f][p] * ir[p & 1];
-            }
+            for (int f = 0; f < 2; ++f)
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int tok = tile * 8 + 2 * tq + (p & 1);
+                    if (tok < K) Y[((size_t) tok * parts + part) * yrows + wrow + 32 * j + 16 * f + gq + 8 * (p >> 1)] = acc[tile][j][f][p] * inverse[tile][p & 1];
+                }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3417,6 +3588,8 @@ struct Engine {
     // TR_SPEC_RANK=1 (measurement): per draft position, rank of the verified token among the draft logits and its relation to the top-2 margin
     const bool rank_on = getenv("TR_SPEC_RANK") != nullptr; float* rank_buf = nullptr; double rank_st[KREC][48] = {};
 
+    unsigned packed_launches = 0;
+    unsigned paired_launches = 0;  // host dispatch count for the parity benchmark
     bool exact_grid = false;
     bool grid_decode() const { return exact_grid && batch_max_len; }
     int kmax = KMAX;                                 // widest step (prefill width); below KMAX in the low-VRAM mode
@@ -3617,7 +3790,7 @@ struct Engine {
         n_vocab = out.rows;
         MemTag tw_("work:misc");
         rx = dalloc((size_t) kmax * D_MODEL); irms = dalloc(KMAX); CK(cudaMalloc(&ssq, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t)));
-        { MemTag t_("work:act8"); CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 144)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16)); }
+        { MemTag t_("work:act8"); CK(cudaMalloc(&A, (size_t) KMAX * (D_FF / 128) * 160)); CK(cudaMalloc(&d8, (size_t) KMAX * (D_FF / 128) * 16)); CK(cudaMalloc(&sa, (size_t) KMAX * (D_FF / 128) * 16)); }
         const char* exact = getenv("TR_BATCH_EXACT");
         const char* wide = getenv("TR_BATCH_WIDE");
         exact_grid = exact && atoi(exact) == 1 && !(wide && atoi(wide) == 1) && mma_ok(8);
@@ -3738,9 +3911,43 @@ struct Engine {
         embed_upload(toks, K, -1);
         embed_kernel<<<dim3(5, K), 256, 0, st>>>(tok_rows, signs[0], dst);
     }
+    static int tile_override() {
+        static const int tiles = [] {
+            const char* value = getenv("TR_MMA_TILES");
+            return value ? (atoi(value) == 2 ? 2 : 1) : 0;
+        }();
+        return tiles;
+    }
+    bool small_test() const {
+#ifdef TR_PACK_TEST
+        return cc == 75 || cc == 86 || cc == 89 || cc == 120;
+#else
+        return false;
+#endif
+    }
+    bool packed_grid(int K) const {
+        return grid_decode() && ((cc == 103 && mma_wg >= 20) || small_test()) && g_mma_rt == 1 && !tile_override()
+            && (K == 8 || (K >= 16 && K <= 128 && K % 16 == 0));
+    }
+    bool partial_grid(int K) const {
+        return grid_decode() && cc == 103 && mma_wg >= 20 && g_mma_rt == 1 && !tile_override()
+            && K % 16 != 0 && ((K >= 9 && K <= 15) || (K >= 25 && K <= 127));
+    }
     // --- launches ---
     void prep(int mode, const float* src, int n, int ncols, int parts, int yrows, const float* sgn, const float* w, int upoff, const float* yp, int K, ssq_t* ss = nullptr, int grp = 1) {
         PrepArgs a{}; a.src = (float*) src; a.ssq = ss; a.w = w; a.signs = sgn; a.yp = yp; a.parts = parts; a.yrows = yrows; a.upoff = upoff; a.n = n; a.G = ncols / 128; a.wide = K > 8 && !grid_decode(); a.A = A; a.d8 = d8; a.sa = sa;
+        if (partial_grid(K)) {
+#define PACK_GO(G_) klaunch(K <= 8, prep_kernel<G_, true, true>, dim3(n / 1024, K), dim3(256), 0, st, a, mode)
+            GRP_SW(grp, PACK_GO)
+#undef PACK_GO
+            return;
+        }
+        if (packed_grid(K)) {
+#define PACK_GO(G_) klaunch(K <= 8, prep_kernel<G_, true>, dim3(n / 1024, K), dim3(256), 0, st, a, mode)
+            GRP_SW(grp, PACK_GO)
+#undef PACK_GO
+            return;
+        }
 #define PREP_GO(G_) klaunch(K <= 8, prep_kernel<G_>, dim3(n / 1024, K), dim3(256), 0, st, a, mode)
         GRP_SW(grp, PREP_GO)
 #undef PREP_GO
@@ -3802,6 +4009,113 @@ struct Engine {
             static const int gr = getenv("TR_MMA_GR") ? std::max(1, atoi(getenv("TR_MMA_GR"))) : MMA_GR;
             ga.gy = ga.out ? ((GATE96 + gr - 1) / gr + nb - 1) / nb : 0;
             const signed char* A_ = A; const float* d8_ = d8; const int* sa_ = sa;
+            // Reuse each decoded fragment for two full tiles. Keep the narrow
+            // partitions, 32-element scales and total shared memory budget.
+            const int tiles = tile_override();
+            if (partial_grid(K)) {
+                const int prefix = K % 16 <= 8 ? K / 16 * 16 : K;
+                const int window = std::min(wg, mma_wg / 2);
+                // Two packed windows at 31 rows. Bound the second window's
+                // loads and stores to its fifteen live rows.
+#define PARTIAL_GO(FIX_, WG_, S_) klaunch(true, mvm_mma_kernel<1, false, 2, FIX_, false, true, S_, (S_ != 0)>, \
+                    dim3(nb, parts, (prefix + 15) / 16), dim3(256), WG_ * 2 * MMA_GB * 16, \
+                    st, w, A_, d8_, sa_, y, G, parts, yrows, prefix, ss, ga, WG_, gr)
+                const bool specialize = K == 31 && cc == 103 && mma_wg >= 20 && !ga.gy;
+                if (specialize && G == 40 && parts == 8 && ss && yrows == 14336)
+                    PARTIAL_GO(false, 5, 1);
+                else if (specialize && G == 40 && parts == 8 && ss && yrows == 16384)
+                    PARTIAL_GO(false, 5, 2);
+                else if (specialize && G == 48 && parts == 24 && !ss && yrows == 5120)
+                    PARTIAL_GO(false, 2, 3);
+                else if (specialize && G == 136 && parts == 24 && !ss && yrows == 5120)
+                    PARTIAL_GO(false, 6, 4);
+                else if (specialize && G == 40 && parts == 4 && yrows == 34816)
+                    PARTIAL_GO(true, 10, 5);
+                else PARTIAL_GO(false, window, 0);
+#undef PARTIAL_GO
+                if (prefix < K) {
+                    const size_t offset = (size_t) prefix * G;
+                    klaunch(true, mvm_mma_kernel<1, false, 1, false, false, true>, dim3(nb, parts), dim3(256), sm, st, w,
+                            A_ + offset * 160, d8_ + offset * 4, sa_ + offset * 4, y + (size_t) prefix * parts * yrows,
+                            G, parts, yrows, K - prefix, ss ? ss + prefix : nullptr, ga, wg, gr);
+                }
+                ++paired_launches;
+                ++packed_launches;
+                return;
+            }
+            if (packed_grid(K)) {
+                const bool fixed = mma_wg >= (K == 8 ? 10 : 20) && G == 40 && parts == 4 && yrows == 34816;
+                const int window = std::min(wg, mma_wg / 2);
+#define PACKED_GO(GT_, T_, FIX_, WG_, S_) klaunch(true, mvm_mma_kernel<1, GT_, T_, FIX_, false, true, S_>, \
+                    dim3(nb, parts + ga.gy, K / (8 * T_)), dim3(256), T_ * WG_ * MMA_GB * 16, \
+                    st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, WG_, gr)
+                // A shape uses the entire partition in a single shared window.
+                const bool specialize = (cc == 103 || small_test()) &&
+                    (G + parts - 1) / parts <= mma_wg / (K == 8 ? 1 : 2) && (cc == 103 ? K != 16 : (K == 8 || K == 32 || K == 64 || K == 128));
+                if (specialize && G == 40 && parts == 8 && ss && !ga.gy && yrows == 14336) {
+                    if (K == 8) PACKED_GO(false, 1, false, 5, 1);
+                    else PACKED_GO(false, 2, false, 5, 1);
+                } else if (specialize && G == 40 && parts == 8 && ss && bool(ga.gy) == (K == 8) && yrows == 16384) {
+                    if (K == 8) PACKED_GO(true, 1, false, 5, 2);
+                    else PACKED_GO(false, 2, false, 5, 2);
+                } else if (specialize && G == 48 && parts == 24 && !ss && !ga.gy && yrows == 5120) {
+                    if (K == 8) PACKED_GO(false, 1, false, 2, 3);
+                    else PACKED_GO(false, 2, false, 2, 3);
+                } else if (specialize && G == 136 && parts == 24 && !ss && !ga.gy && yrows == 5120) {
+                    if (K == 8) PACKED_GO(false, 1, false, 6, 4);
+                    else PACKED_GO(false, 2, false, 6, 4);
+                } else if (ga.gy) PACKED_GO(true, 1, false, wg, 0);
+                else if (fixed && cc == 103 && K == 8) PACKED_GO(false, 1, true, 10, 5);
+                else if (fixed && cc == 103)
+                    PACKED_GO(false, 2, true, 10, 5);
+                else if (fixed && K == 8) PACKED_GO(false, 1, true, 10, 0);
+                else if (fixed) PACKED_GO(false, 2, true, 10, 0);
+                else if (K == 8) PACKED_GO(false, 1, false, wg, 0);
+                else PACKED_GO(false, 2, false, window, 0);
+#undef PACKED_GO
+                if (K > 8) ++paired_launches;
+                ++packed_launches;
+                return;
+            }
+            const bool paired = tiles ? tiles == 2 : cc == 103 || small_test();
+            if (!tiles && (cc == 103 || small_test()) && grid_decode() && !ga.gy && g_mma_rt == 1) {
+                if (G == 40 && parts == 4 && yrows == 34816) {
+                    if (K == 8 && mma_wg >= 10) {
+                        klaunch(true, mvm_mma_kernel<1, false, 1, true>, dim3(nb, parts), dim3(256),
+                                10 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, 10, gr);
+                        return;
+                    }
+                    if (K % 16 == 0 && mma_wg >= 20) {
+                        klaunch(true, mvm_mma_kernel<1, false, 2, true>, dim3(nb, parts, K / 16), dim3(256),
+                                20 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, 10, gr);
+                        ++paired_launches;
+                        return;
+                    }
+                }
+                if (K % 16 != 0 && ((K >= 9 && K <= 15) || (K >= 25 && K <= 127))) {
+                    // Keep an odd final tile narrow. All offsets are in live rows.
+                    const int prefix = K % 16 <= 8 ? K / 16 * 16 : K;
+                    const int window = std::min(wg, mma_wg / 2);
+                    klaunch(true, mvm_mma_kernel<1, false, 2, false, true>, dim3(nb, parts, (prefix + 15) / 16),
+                            dim3(256), (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts,
+                            yrows, prefix, ss, ga, window, gr);
+                    if (prefix < K) {
+                        const size_t offset = (size_t) prefix * G;
+                        klaunch(true, mvm_mma_kernel<1, false>, dim3(nb, parts), dim3(256), sm, st, w,
+                                A_ + offset * 128, d8_ + offset * 4, sa_ + offset * 4, y + (size_t) prefix * parts * yrows,
+                                G, parts, yrows, K - prefix, ss ? ss + prefix : nullptr, ga, wg, gr);
+                    }
+                    ++paired_launches;
+                    return;
+                }
+            }
+            if (paired && (cc == 90 || cc == 103 || small_test()) && grid_decode() && K % 16 == 0 && !ga.gy && g_mma_rt == 1) {
+                const int window = std::min(wg, mma_wg / 2);
+                klaunch(true, mvm_mma_kernel<1, false, 2>, dim3(nb, parts, K / 16), dim3(256),
+                        (size_t) window * 2 * MMA_GB * 16, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, window, gr);
+                ++paired_launches;
+                return;
+            }
 #define MMA_GO(RT_) { if (ga.gy) klaunch(true, mvm_mma_kernel<RT_, true>, dim3(nb, parts + ga.gy), dim3(256), sm, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, wg, gr); \
                       else klaunch(true, mvm_mma_kernel<RT_, false>, dim3(nb, parts, (K + 7) / 8), dim3(256), sm, st, w, A_, d8_, sa_, y, G, parts, yrows, K, ss, ga, wg, gr); }
             if (g_mma_rt == 2) MMA_GO(2) else MMA_GO(1)
@@ -3839,7 +4153,7 @@ struct Engine {
         else if (K <= 8) MVM_GO(8, MVM_K8_NT, MVM_K8_RPT, MVM_K8_PFD)
 #define WIDE_GO(TF, NW) { const size_t sm_ = wide_smem((TF) * 8, WIDE_ROWS(NW), cc_major); static bool set_ = false; \
         if (!set_) { CK(cudaFuncSetAttribute(mvm_wide_kernel<TF, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_)); set_ = true; } \
-        mvm_wide_kernel<TF, NW><<<dim3(glu ? glu / (WIDE_ROWS(NW) / 2) : (yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts), NW * WIDE_NWX * 32, sm_, st>>>(w, (const uint4*) A, y, G, yrows, K, ss, parts, glu); }
+        mvm_wide_kernel<TF, NW><<<dim3(glu ? glu / (WIDE_ROWS(NW) / 2) : (yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts, (K + TF * 8 - 1) / (TF * 8)), NW * WIDE_NWX * 32, sm_, st>>>(w, (const uint4*) A, y, G, yrows, K, ss, parts, glu); }
         else {
             int nw = 8; wide_cfg(yrows, G, &nw);
             if (nw == 4) { if (K <= 32) WIDE_GO(4, 4) else if (K <= 64) WIDE_GO(8, 4) else WIDE_GO(16, 4) }
@@ -3959,7 +4273,9 @@ struct Engine {
         PrepArgs a{};
         a.signs = signs[1]; a.n = D_INNER; a.G = D_INNER / 128; a.A = A; a.d8 = d8; a.sa = sa;
         a.wide = K > 8 && !grid_decode(); a.apart = scratch; a.aml = ml; a.agate = gate; a.aposd = positions; a.asp = asp; a.asmax = splits;
-        prep_kernel<1><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
+        if (partial_grid(K)) prep_kernel<1, true, true><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
+        else if (packed_grid(K)) prep_kernel<1, true><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
+        else prep_kernel<1><<<dim3(D_INNER / 1024, K), 256, 0, st>>>(a, 4);
     }
     // Fixed for the engine context so all widths split a position alike.
     void attn_setup() {
@@ -4095,6 +4411,9 @@ struct Engine {
     }
 #include "batch.hpp"
 #include "batch_mtp.hpp"
+#ifdef TR_PAIR_PREFILL
+#include "pair.hpp"
+#endif
     void layer(int il, int K, int pos) {
         Layer& y = L[il];
         ssq_t* sA = slot(2 * il); ssq_t* sP = slot(2 * il + 1);
@@ -4109,6 +4428,10 @@ struct Engine {
             if (K > 8) {                                        // wide steps: kernels that work across tokens (never rolled back)
                 if (grid_decode()) P("gate", (gate_kernel<<<dim3(96, (K + 7) / 8), 256, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)))
                 else P("gate", (gate_mma_kernel<GATE_NWG, GATE_MT><<<dim3((K + 7) / 8, 6 / GATE_MT), GATE_NWG * 32, 0, st>>>(rx, sA, y.attn_norm, y.wb, y.wa, y.g_raw, K)));
+#ifdef TR_PAIR_PREFILL
+                if (pair_slots[0] >= 0) pair_recurrent(batch_layers[il], pos);
+                else
+#endif
                 if (batch_max_len) P("batch_recurrent", batch_recurrent(batch_layers[il], K, batch_slots, batch_pos))
                 else {
                     P("conv", (convqk_wide_kernel<16><<<dim3(80, (K + 15) / 16), 128, 0, st>>>(ybuf, eff_parts(y.A, K), y.A.yrows, y.conv_k, y.conv[cur], y.conv[cur ^ 1], qkv, K)));
@@ -4121,6 +4444,11 @@ struct Engine {
             }
             if (K <= 8) P("prep_ssm", prep(2, gout, D_INNER, D_INNER, 1, QKV + D_INNER, signs[1], y.ssm_norm, 0, zsum, K))   // z summed by conv
             else P("prep_ssm", prep(2, gout, D_INNER, D_INNER, eff_parts(y.A, K), y.A.yrows, signs[1], y.ssm_norm, 0, ybuf, K, nullptr, out_grp(y.A, K)));
+#ifdef TR_PAIR_PREFILL
+        } else if (pair_slots[0] >= 0) {
+            pair_attention(batch_layers[il], pos);
+            prep(3, attn_out, D_INNER, D_INNER, 0, 0, signs[1], nullptr, 0, nullptr, K);
+#endif
         } else if (batch_max_len) {
             auto& b = batch_layers[il];
             P("batch_attention", batch_attention(il, K, batch_slots, batch_pos, b.kc, b.vc, batch_scratch, batch_max_len));
@@ -4439,6 +4767,8 @@ double tr_tree_ms(void* p, int K, int ns, int pos, int S, int n) {
     }
     return t / n * 1e3;
 }
+unsigned tr_packed_launches(void* p) { return ((Engine*) p)->packed_launches; }
+unsigned tr_paired_launches(void* p) { return ((Engine*) p)->paired_launches; }
 void tr_prof_dump(int steps) {
     double tot = 0; for (auto& kv : g_times) tot += kv.second.first;
     fprintf(stderr, "kernel profile over %d steps (synchronised, launch latency included):\n", steps);
@@ -4474,8 +4804,18 @@ int tr_batch_init(void* p, int capacity) {
 int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next, float* logits) {
     return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;
 }
+int tr_batch_prefill_groups(void* p) {
+    return p ? (((Engine*) p)->kmax >= 256 ? 2 : 1) : 0;
+}
+int tr_batch_prefill_pair(void* p, const int* tokens, int a, int b, int pos, int* next) {
+#ifdef TR_PAIR_PREFILL
+    return p ? ((Engine*) p)->prefill_pair(tokens, a, b, pos, next) : -1;
+#else
+    return -1;
+#endif
+}
 int tr_batch_prefill(void* p, int K, const int* tokens, int slot, int pos, int* next) {
-    if (!p || K < 1 || K > KMAX || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;
+    if (!p || K < 1 || K > 128 || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;
     int slots[KMAX], positions[KMAX];
     for (int i = 0; i < K; ++i) { slots[i] = slot; positions[i] = pos + i; }
     return ((Engine*) p)->batch_step(K, tokens, slots, positions, next, nullptr, true);
@@ -4615,7 +4955,7 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     // ---- prefill
     int pos = 0; int last_logit_k = 0; int last_K = 1;
     while (pos < n) {
-        int K = std::min(e->kmax, n - pos);
+        int K = std::min(std::min(128, e->kmax), n - pos);
         int toks[KMAX]; for (int k = 0; k < K; ++k) toks[k] = prompt[pos + k];
         bool last = pos + K == n; last_K = K;
         e->step(toks, K, pos, last ? 2 : 0);

@@ -1,6 +1,8 @@
 """ctypes wrapper around libtritrun.so plus a tokenizer built from the GGUF vocabulary."""
 import ctypes
 import os
+from itertools import islice
+from operator import index
 from typing import List, Optional
 
 from .gguf_meta import read_meta
@@ -82,6 +84,16 @@ class Engine:
             raise RuntimeError("tr_load failed")
         self.tok = Tokenizer(gguf_path, meta)
 
+    @property
+    def batch_prefill_groups(self) -> int:
+        """Maximum prompt group size, or one for unverified older libraries."""
+        query = getattr(self.lib, "tr_batch_prefill_groups", None)
+        if query is None:
+            return 1
+        query.argtypes = [ctypes.c_void_p]
+        query.restype = ctypes.c_int
+        return query(self.h)
+
     def batch_init(self, capacity: int):
         """Allocate independent slots once. Serialize all calls on this engine."""
         if not 1 <= capacity <= 128:
@@ -134,6 +146,36 @@ class Engine:
         if not logits:
             return list(out)
         return (list(out), scores) if return_ids else scores
+
+    def batch_prefill_pair(self, prompts, slots, position=0, emit=True):
+        """Two 128-token chunks at one position. Requires -DTR_PAIR_PREFILL."""
+        def integer(value):
+            if isinstance(value, bool):
+                raise ValueError("expected integer, got bool")
+            return index(value)
+
+        # Validate the actual elements passed to ctypes, even for custom sequences.
+        try:
+            rows = [[integer(t) for t in islice(row, 129)] for row in islice(prompts, 3)]
+            slots = [integer(s) for s in islice(slots, 3)]
+            position = integer(position)
+        except TypeError as exc:
+            raise ValueError("expected integer tokens, slots and position") from exc
+        if len(rows) != 2 or any(len(row) != 128 for row in rows):
+            raise ValueError("expected two 128-token chunks")
+        capacity = getattr(self, "capacity", 0)
+        if len(slots) != 2 or slots[0] == slots[1] or any(not 0 <= s < capacity for s in slots):
+            raise ValueError("expected two distinct allocated slots")
+        if not 0 <= position < 2**31:
+            raise ValueError("invalid position")
+        ip = ctypes.POINTER(ctypes.c_int)
+        fn = self.lib.tr_batch_prefill_pair
+        fn.argtypes = [ctypes.c_void_p, ip, ctypes.c_int, ctypes.c_int, ctypes.c_int, ip]
+        out = (ctypes.c_int * 2)() if emit else None
+        tokens = self._batch_array(rows[0] + rows[1])
+        if fn(self.h, tokens, *slots, position, out):
+            raise ValueError("invalid prompt pair or pair support disabled")
+        return list(out) if emit else None
 
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""
