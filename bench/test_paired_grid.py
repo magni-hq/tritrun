@@ -1,5 +1,7 @@
+import ctypes
 import io
 import os
+import runpy
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
@@ -38,6 +40,14 @@ class Fixture:
         ids = [t % 4 for t in tokens]
         if self.fault == "invalid_id":
             ids[-1] = 4
+        if self.fault == 'negative':
+            ids[0] = -1
+        if self.fault == 'half':
+            return ids, result.astype(np.float16)
+        if self.fault == 'scalar':
+            return ids, result[0, 0]
+        if self.fault == 'flat':
+            return ids, result.ravel()
         if self.fault == 'double':
             return ids, result.astype(np.float64)
         if len(tokens) == 1:
@@ -52,6 +62,20 @@ class Fixture:
         if len(tokens) == self.width and positions[0] == 2:
             if self.fault == 'surplus':
                 return ids, np.vstack((result, result[-1]))
+            if self.fault == 'bad_last':
+                ids[-1] = -1
+            if self.fault == 'lower_id':
+                ids[0] -= 1
+            if self.fault == 'long_ids':
+                return ids + [0], result
+            if self.fault == 'batch_half':
+                return ids, result.astype(np.float16)
+            if self.fault == 'batch_double':
+                return ids, result.astype(np.float64)
+            if self.fault == 'batch_narrow':
+                return ids, result[:, :-1]
+            if self.fault == 'batch_wide':
+                return ids, np.column_stack((result, ids)).astype(np.float32)
             if self.fault == 'integer':
                 return ids, result.view(np.uint32)
             if self.fault == 'alias':
@@ -71,6 +95,57 @@ class Fixture:
 
 
 class GridTest(unittest.TestCase):
+    def test_capacity_and_counter_types(self):
+        for capacity in (15, 129):
+            with self.assertRaisesRegex(ValueError, "16..128"):
+                check(Fixture(None), capacity)
+        engine = Fixture(None)
+        check(engine, 16)
+        for counter in (engine.lib.tr_paired_launches, engine.lib.tr_packed_launches):
+            self.assertEqual(counter.argtypes, [ctypes.c_void_p])
+            self.assertIs(counter.restype, ctypes.c_uint)
+
+    def test_cli_entry(self):
+        with patch("sys.argv", ["paired_grid.py", "--help"]), redirect_stdout(io.StringIO()) as out:
+            with self.assertRaises(SystemExit) as exit_status:
+                runpy.run_path("bench/paired_grid.py", run_name="__main__")
+        self.assertEqual(exit_status.exception.code, 0)
+        self.assertIn("--slots", out.getvalue())
+        self.assertIn("--ctx", out.getvalue())
+
+    def test_low_vram_bounds(self):
+        with patch.dict(os.environ, {"TR_BATCH_EXACT": "1"}, clear=True), patch("bench.paired_grid.Engine") as load:
+            for raw in ("", "12x", "17a", ":17", "00000000017", "-2147483649", "2147483648", "17\u00a0"):
+                os.environ["TR_LOWVRAM"] = raw
+                with self.subTest(raw=raw), redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                    main(["model", "--slots", "16"])
+                self.assertIn("signed 32-bit", err.getvalue())
+            load.assert_not_called()
+            for raw, width in (("-2147483648", 32), ("2147483647", 128), (" +48 ", 48),
+                               ("0", 32), ("1", 32), ("2", 16), ("17", 17)):
+                os.environ["TR_LOWVRAM"] = raw
+                with self.subTest(raw=raw), redirect_stdout(io.StringIO()), patch("bench.paired_grid.check") as run:
+                    main(["model", "--slots", str(width)])
+                    run.assert_called_once_with(load.return_value, width)
+                if width < 128:
+                    with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        main(["model", "--slots", str(width + 1)])
+
+    def test_first_tile_errors(self):
+        for fault, message in (("packed", "packed launches"), ("fallback", "paired launches"),
+                               ("extra", "paired launches"), ("sign", "logit mismatch"),
+                               ("batch_half", "incomplete logits"), ("batch_double", "incomplete logits"),
+                               ("batch_wide", "incomplete logits"), ("batch_narrow", "incomplete logits")):
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, message):
+                check(Fixture(fault, 16), 16)
+        with self.assertRaisesRegex(AssertionError, "packed launches"):
+            check(Fixture("packed", 17), 17)
+
+    def test_smaller_id(self):
+        # At position two, slot one comes first with ID one.
+        with self.assertRaisesRegex(AssertionError, "ID mismatch"):
+            check(Fixture("lower_id", 16), 16)
+
     def test_complete(self):
         engine = Fixture(None)
         check(engine)
@@ -105,10 +180,10 @@ class GridTest(unittest.TestCase):
     def test_dispatch(self):
         for fault, width in [('fallback', 16), ('partial', 32), ('extra', 128), ('tail', 127)]:
             with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, "paired launches"):
-                check(Fixture(fault, width))
+                check(Fixture(fault, width), max(16, width))
 
     def test_bad_references(self):
-        for fault in ('nan', 'empty', 'rank', 'surplus_ref', 'double'):
+        for fault in ('nan', 'empty', 'rank', 'surplus_ref', 'double', 'half', 'flat', 'scalar'):
             engine = Fixture(fault)
             with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, "invalid reference"):
                 check(engine)
@@ -138,7 +213,8 @@ class GridTest(unittest.TestCase):
 
     def test_native_ids(self):
         for fault, error in (("wrong_id", "ID mismatch"), ("swapped_ids", "ID mismatch"),
-                             ("short_ids", "invalid greedy IDs"),
+                             ("short_ids", "invalid greedy IDs"), ("long_ids", "invalid greedy IDs"),
+                             ("negative", "invalid greedy IDs"), ("bad_last", "invalid greedy IDs"),
                              ("invalid_id", "invalid greedy IDs")):
             with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, error):
                 check(Fixture(fault, 16), 16)
@@ -194,13 +270,13 @@ class GridTest(unittest.TestCase):
             run.assert_called_once_with(load.return_value, 16)
 
     def test_invalid_batch_layout(self):
-        for fault in ('surplus', 'integer'):
+        for fault in ('surplus', 'integer', 'batch_half', 'batch_double', 'batch_wide', 'batch_narrow', 'truncated'):
             for width in (8, 15, 16, 128):
                 with self.subTest(fault=fault, width=width), self.assertRaisesRegex(AssertionError, "incomplete logits"):
-                    check(Fixture(fault, width))
+                    check(Fixture(fault, width), max(16, width))
 
     def test_corrupt_last_tile(self):
         for fault in ('alias', 'sign', 'truncated'):
             for width in (8, 15, 17, 31, 48, 80, 96, 112, 127, 128):
                 with self.subTest(fault=fault, width=width), self.assertRaises(AssertionError):
-                    check(Fixture(fault, width))
+                    check(Fixture(fault, width), max(16, width))

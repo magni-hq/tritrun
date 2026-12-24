@@ -15,7 +15,7 @@ from tritrun.engine import Engine
 def check(engine, capacity=128):
     if not 16 <= capacity <= 128:
         raise ValueError("need 16..128 slots to exercise aligned pairing")
-    vocab = None
+    vocab = 0
     default_tiles = "TR_MMA_TILES" not in os.environ
     launches = engine.lib.tr_paired_launches
     launches.argtypes = [ctypes.c_void_p]
@@ -32,7 +32,7 @@ def check(engine, capacity=128):
         count = ctypes.c_uint(launches(engine.h) - before).value
         # Four projections per layer. A fallback can also match every logit.
         width = len(tokens)
-        paired = width % 16 == 0 or (default_tiles and (9 <= width <= 15 or 25 <= width <= 127))
+        paired = (9 <= width <= 16 or width >= 25) if default_tiles else width % 16 == 0
         expected = 4 * 64 if paired else 0
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} paired launches, got {count}")
@@ -40,8 +40,8 @@ def check(engine, capacity=128):
         expected = 256 if default_tiles and (width == 8 or paired) else 0
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} packed launches, got {count}")
-        if vocab is None:
-            if scores.ndim != 2 or scores.shape[0] != 1 or not scores.size or scores.dtype != np.float32:
+        if not vocab:
+            if scores.shape != (1, scores.size) or not scores.size or scores.dtype != np.float32:
                 raise AssertionError("invalid reference shape")
             vocab = scores.shape[1]
         if scores.dtype != np.float32 or scores.shape != (width, vocab):
@@ -58,10 +58,11 @@ def check(engine, capacity=128):
         for pos in range(3):
             token = 3000 + 3 * slot + pos
             ids, scores = step([token], [slot], [pos])
-            row = scores[0]
+            row, = scores
+            token_id, = ids
             if not np.isfinite(row).all():
                 raise AssertionError("invalid reference")
-            rows.append((ids[0], row.view(np.uint32).copy()))
+            rows.append((token_id, row.view(np.uint32).copy()))
         refs.append(rows)
     for width in range(8, capacity + 1):
         for pos in range(3):
@@ -84,8 +85,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.ctx < 16:
         parser.error("--ctx must be at least 16")
-    if "TR_LOWVRAM" in os.environ:
-        raw = os.environ["TR_LOWVRAM"].strip(" \t\r\n\v\f")
+    raw = os.getenv("TR_LOWVRAM")
+    if raw is not None:
+        raw = raw.strip(" \t\r\n\v\f")
         if not re.fullmatch(r"[+-]?[0-9]{1,10}", raw) or not -(2**31) <= int(raw) < 2**31:
             parser.error("TR_LOWVRAM must be a signed 32-bit decimal integer")
         limit = int(raw)
