@@ -6,6 +6,7 @@ import runpy
 import sys
 from types import ModuleType
 import unittest
+import weakref
 from unittest.mock import Mock, patch
 
 from bench.recycle_slots import _valid_ids, check
@@ -48,8 +49,26 @@ def alias_meta(base):
 
 
 def layout_variants(base):
-    # Distinct subclasses can match the builtin name or storage layout.
-    return (type("Slotted", (base,), {"__slots__": ()}),
+    # A subclass may preserve the builtin's documentation and serialization
+    # format even through an intermediate class.
+    class Child(base):
+        __slots__ = ()
+
+    class Descendant(Child):
+        __slots__ = ()
+        __doc__ = base.__doc__
+        __init_subclass__ = base.__init_subclass__
+
+        def __reduce_ex__(self, protocol):
+            return base.__new__, (base, base(self))
+
+    Descendant.__name__ = Descendant.__qualname__ = base.__name__
+    Descendant.__module__ = base.__module__
+    # Without a module name in the defining globals, type omits __module__.
+    namespace = {"base": base}
+    exec("Unnamed = type(base.__name__, (base,), {})", namespace)
+    return (Descendant, namespace["Unnamed"],
+            type("Slotted", (base,), {"__slots__": ()}),
             type(base.__name__, (base,), {"__module__": "builtins"}),
             type(base.__name__, (base,), {"__module__": "builtins", "__slots__": ()}))
 
@@ -175,6 +194,13 @@ def proxy(value):
 
 
 class RecycleTest(unittest.TestCase):
+    def weak_proxy(self, value):
+        # A native proxy type can report the target's class. Retain the
+        # target until teardown so rejection cannot rely on expiry.
+        target = proxy(value)
+        self.addCleanup(lambda: target)
+        return weakref.proxy(target)
+
     def test_invalid_chunks(self):
         for slot, pos, size in ((127, 256, 0), (127, 128, 0), (127, 256, 1),
                                 (64, 128, 1), (0, 0, 129), (0, -1, 1)):
@@ -185,7 +211,7 @@ class RecycleTest(unittest.TestCase):
     def test_id_positions(self):
         for value in (False, True):
             self.assertIs(_valid_ids(value), False)
-        self.assertTrue(_valid_ids([0, 1, 2, 2**31, 2**64]))
+        self.assertTrue(_valid_ids([0, 1, 2, 2**31, 2**64, 2**65, 10**400]))
         for index in range(3):
             for invalid in (False, True, -1, 1.0, None):
                 ids = [0, 1, 2]
@@ -204,7 +230,7 @@ class RecycleTest(unittest.TestCase):
         Forged.__name__ = Forged.__qualname__ = "int"
         Forged.__module__ = "builtins"
         for width in (-1, 0, 128, 129, True, False, 1.0, "7", None, Forged(7), Forged(500),
-                      reordered(7), proxy(7), *(kind(7) for kind in layout_variants(int))):
+                      reordered(7), proxy(7), self.weak_proxy(7), *(kind(7) for kind in layout_variants(int))):
             with self.subTest(width=width), self.assertRaisesRegex(ValueError, "width"):
                 check(None, width)
 
@@ -443,9 +469,9 @@ class RecycleTest(unittest.TestCase):
         for stage, message in (("reference", "isolated"), ("container", "isolated"),
                                ("guard", "guard prefill"), ("first", "continuation"),
                                ("decode", "decode"), ("missing", "decode")):
-            conversions = (float, token_alias, *layout_variants(int), reordered, proxy, lambda x: -1, lambda x: None)
+            conversions = (float, token_alias, *layout_variants(int), reordered, proxy, self.weak_proxy, lambda x: -1, lambda x: None)
             if stage == "container":
-                conversions = (tuple, list_alias, *layout_variants(list), reordered, proxy, lambda x: None)
+                conversions = (tuple, list_alias, *layout_variants(list), reordered, proxy, self.weak_proxy, lambda x: None)
             elif stage == "missing":
                 conversions = (None,)
             for convert in conversions:
