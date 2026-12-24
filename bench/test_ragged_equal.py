@@ -56,9 +56,12 @@ class Scheduling(unittest.TestCase):
             def __ne__(cls, other):
                 return other is not int
 
+            def __hash__(cls):
+                return hash(int)
+
             def __getattribute__(cls, name):
                 # Public type metadata can be forwarded to the builtin.
-                if name in ("__mro__", "__base__", "__bases__", "mro"):
+                if name in ("__mro__", "__base__", "__bases__", "mro", "__dict__"):
                     return getattr(int, name)
                 return super().__getattribute__(name)
 
