@@ -11,7 +11,7 @@ from tritrun.engine import Engine
 class PairTest(unittest.TestCase):
     def setUp(self):
         self.e = Engine.__new__(Engine)
-        self.e.h = None
+        self.e.h = ctypes.c_void_p(73)
         self.e.capacity = 128
         self.fn = Mock(return_value=0)
         self.e.lib = SimpleNamespace(tr_batch_prefill_pair=self.fn)
@@ -41,8 +41,32 @@ class PairTest(unittest.TestCase):
                 self.e.batch_prefill_pair([[0]*length, self.p[1]], [0, 1])
         self.fn.assert_not_called()
 
+    def test_actual_chunk_sizes(self):
+        class Chunk(list):
+            def __len__(self):
+                return 128
+
+        for bad in (None, Chunk([0]), Chunk([0]*129), [None]*128):
+            for rows in ([bad, self.p[1]], [self.p[0], bad]):
+                with self.assertRaises(ValueError):
+                    self.e.batch_prefill_pair(rows, [0, 1])
+        self.fn.assert_not_called()
+
+    def test_integer_inputs(self):
+        for bad in (False, True, 5e-324, None):
+            for slots, pos in (([bad, 2], 0), ([2, bad], 0), ([0, 1], bad)):
+                with self.assertRaises(ValueError):
+                    self.e.batch_prefill_pair(self.p, slots, pos)
+            for i in (0, 1):
+                rows = [row.copy() for row in self.p]
+                rows[i][-1] = bad
+                with self.assertRaises(ValueError):
+                    self.e.batch_prefill_pair(rows, [0, 1])
+        self.fn.assert_not_called()
+
     def test_order(self):
-        def run(_, tokens, a, b, pos, out):
+        def run(handle, tokens, a, b, pos, out):
+            self.assertIs(handle, self.e.h)
             self.assertEqual(list(tokens), list(range(256)))
             self.assertEqual((a, b, pos), (127, 0, 128))
             out[0], out[1] = 13, 17
