@@ -141,6 +141,51 @@ class RecycleTest(unittest.TestCase):
             with self.subTest(slot=slot), self.assertRaisesRegex(AssertionError, "continuation"):
                 check(Fixture(("chunk", slot)), 7)
 
+    def test_each_return_in_isolation(self):
+        class Damaged(Fixture):
+            def batch_prefill(self, chunk, slot, pos):
+                value = super().batch_prefill(chunk, slot, pos)
+                if (slot == 64 or pos) and self.fault == ("prefill", len(self.calls), slot):
+                    return -1
+                return value
+
+            def batch_step(self, tokens, slots, positions):
+                result = super().batch_step(tokens, slots, positions)
+                for index, slot in enumerate(slots):
+                    if self.fault == ("decode", len(self.calls) - 1, slot):
+                        result[index] = -1
+                return result
+
+        clean = Fixture()
+        check(clean, 7)
+        faults = [("prefill", 0, 64)]
+        faults.extend(("prefill", cycle * 8, slot)
+                      for cycle in range(3) for slot in (127, 0, 91, 13, 1, 2, 3))
+        faults.extend(("decode", tick, slot)
+                      for tick, (slots, _) in enumerate(clean.calls) for slot in slots)
+        self.assertEqual(len(faults), 193)
+        for fault in faults:
+            message = "decode"
+            if fault[0] == "prefill":
+                message = "guard prefill" if fault[2] == 64 else "continuation"
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, message):
+                check(Damaged(fault), 7)
+
+    def test_each_isolated_length(self):
+        class WrongSize(Fixture):
+            def generate(self, prompt, count, drafts, eos):
+                ids, meta = super().generate(prompt, count, drafts, eos)
+                index, delta = self.fault
+                if len(self.references) - 1 == index:
+                    ids = ids[:-1] if delta < 0 else ids + [-1]
+                return ids, meta
+
+        for index in range(22):
+            for delta in (-1, 1):
+                with self.subTest(index=index, delta=delta):
+                    with self.assertRaisesRegex(AssertionError, "incomplete isolated generation"):
+                        check(WrongSize((index, delta)), 7)
+
     def test_permuted_returns(self):
         # Only swap returned values. The stored state and feedback stay correct.
         class Swapped(Fixture):
