@@ -20,6 +20,12 @@ def lookalike(base):
         def __ne__(cls, other):
             return not cls == other
 
+        def __subclasscheck__(cls, candidate):
+            return candidate is base or candidate is cls
+
+        def __instancecheck__(cls, value):
+            return type(value) is base or type(value) is cls
+
         def __hash__(cls):
             return hash(base)
 
