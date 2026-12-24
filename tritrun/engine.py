@@ -1,6 +1,8 @@
 """ctypes wrapper around libtritrun.so plus a tokenizer built from the GGUF vocabulary."""
 import ctypes
 import os
+from itertools import islice
+from operator import index
 from typing import List, Optional
 
 from .gguf_meta import read_meta
@@ -137,10 +139,25 @@ class Engine:
 
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""
-        if not 0 <= slot < getattr(self, "capacity", 0) or not 1 <= len(tokens) <= 128 or not 0 <= position < self.ctx:
-            raise ValueError("invalid prompt chunk")
+        def integer(value):
+            if isinstance(value, bool):
+                raise ValueError("expected integer, got bool")
+            return index(value)
+
+        try:
+            n = len(tokens)
+            slot, position = integer(slot), integer(position)
+            if not (1 <= n <= 128 and 0 <= slot < getattr(self, "capacity", 0)
+                    and 0 <= position <= self.ctx - n):
+                raise ValueError("invalid prompt chunk")
+            # Keep width and native data tied to one bounded traversal.
+            chunk = [integer(t) for t in islice(tokens, n + 1)]
+        except TypeError as exc:
+            raise ValueError("expected integer tokens, slot and position") from exc
+        if len(chunk) != n:
+            raise ValueError("inconsistent prompt width")
         out = ctypes.c_int()
-        if self.lib.tr_batch_prefill(self.h, len(tokens), self._batch_array(tokens), slot, position, ctypes.byref(out)):
+        if self.lib.tr_batch_prefill(self.h, n, self._batch_array(chunk), slot, position, ctypes.byref(out)):
             raise ValueError("invalid prompt token, position or width")
         return out.value
 
