@@ -63,3 +63,40 @@ def test_followup_drift(fault, row):
 def test_reject_nonfinite_followup():
     with pytest.raises(ValueError, match="invalid result"):
         check(Recorder("nan"), [128])
+
+
+@pytest.mark.parametrize("fault", ["ids", "rank", "rows", "dtype"])
+def test_invalid_result_shape(fault):
+    class Broken(Recorder):
+        def batch_step_with_logits(self, *args, **kwargs):
+            ids, scores = super().batch_step_with_logits(*args, **kwargs)
+            if fault == "ids":
+                return ids[:-1], scores
+            if fault == "rank":
+                return ids, scores[:, 0]
+            if fault == "rows":
+                return ids, scores[:-1]
+            return ids, scores.astype(np.float64)
+
+    with pytest.raises(ValueError, match="invalid result"):
+        check(Broken(), [8])
+
+
+def test_cli(monkeypatch, capsys):
+    import runpy
+    import sys
+    from pathlib import Path
+    from unittest.mock import Mock
+
+    engine = Recorder()
+    engine.batch_init = Mock()
+    create = Mock(return_value=engine)
+    monkeypatch.setattr("tritrun.engine.Engine", create)
+    path = Path(__file__).with_name("tokenwise.py")
+    monkeypatch.setattr(sys, "argv", [str(path), "example.gguf"])
+    runpy.run_path(str(path), run_name="__main__")
+    create.assert_called_once_with("example.gguf", ctx=512, mtp=False)
+    engine.batch_init.assert_called_once_with(128)
+    assert capsys.readouterr().out.splitlines() == [
+        f"width {w} matched individual decode calls" for w in (8, 32, 64, 128)
+    ]
