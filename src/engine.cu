@@ -1013,7 +1013,7 @@ __device__ __forceinline__ void wide_decode(const u32 wt, const u32 w45, const u
 }
 
 // TF token fragments per warp, NW warps: a block owns WIDE_ROWS(NW) rows (which may straddle weight chunks) and TF * 8 tokens
-template <int TF, int NW>
+template <int TF, int NW, bool Grouped>
 // glu > 0 (one partition): the block's first half of rows are gate rows, the second half the up rows glu rows further, and the block
 // writes silu(gate) * up to Y [token][glu] (the input of the down projection) instead of both
 __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel(const u32* W, const uint4* A, float* Y,
@@ -1022,7 +1022,7 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
     constexpr int RF = WIDE_RF, NT = NW * WIDE_NWX * 32, R = WIDE_ROWS(NW), TOK = TF * 8, ACT = TOK * 8, PA = ACT + TOK / 2 + TOK / 4;
     constexpr int RP = WIDE_RP(R), PW = 7 * R / 4;
 #if __CUDA_ARCH__ >= 800
-    constexpr int FP = WIDE_FP < RF ? WIDE_FP : RF;             // fragments per decode pass
+    constexpr int FP = Grouped && __CUDA_ARCH__ == 1000 && TF == 16 ? RF : (WIDE_FP < RF ? WIDE_FP : RF);             // fragments per decode pass
 #else
     constexpr int FP = RF;                                      // sm_75 loads the next group's weights after decoding all of them
 #endif
@@ -1054,8 +1054,13 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
         if (i < PA) { if (!(WIDE_ABL & 16)) cp_async16(d_ + i, A + (size_t) (g_) * WIDE_GB + aoff(i)); } \
         else if (i < PA + PW) { const int q_ = (i - PA) / (R / 4), r_ = (i - PA) % (R / 4); \
             if (!(WIDE_ABL & 32)) cp_async16(d_ + PA + q_ * (RP / 4) + r_, wrow(prow(4 * r_)) + ((size_t) (g_) * 7 + q_) * CH); } } cp_async_commit(); }
-#define WIDE_RAW(s_) { const u32* sw_ = (const u32*) (wsm + (s_) * STG + PA) + rl; _Pragma("unroll") for (int f = 0; f < RF; ++f) _Pragma("unroll") for (int u = 0; u < 2; ++u) { \
-        rw[f][u][0] = sw_[tig * RP + 16 * f + 8 * u]; rw[f][u][1] = sw_[w45 * RP + 16 * f + 8 * u]; rw[f][u][2] = sw_[6 * RP + 16 * f + 8 * u]; } }
+    // Reuse staged rows in place. Both halves of a gated pair belong to one thread.
+    constexpr bool local_pair = Grouped && __CUDA_ARCH__ == 1000 && TF == 16 && RF == 2;
+    const int pair_row = (tid >> 5) * 16 + gid;
+    const int read_row = local_pair && glu ? pair_row : rl;
+    const int fragment_stride = local_pair && glu ? R / 2 : 16;
+#define WIDE_RAW(s_) { const u32* sw_ = (const u32*) (wsm + (s_) * STG + PA) + read_row; _Pragma("unroll") for (int f = 0; f < RF; ++f) _Pragma("unroll") for (int u = 0; u < 2; ++u) { \
+        rw[f][u][0] = sw_[tig * RP + fragment_stride * f + 8 * u]; rw[f][u][1] = sw_[w45 * RP + fragment_stride * f + 8 * u]; rw[f][u][2] = sw_[6 * RP + fragment_stride * f + 8 * u]; } }
 #else
     uint4 stg[NC];
     const u32* wr[RF][2];
@@ -1167,6 +1172,25 @@ __global__ __launch_bounds__(NW * WIDE_NWX * 32, WIDE_MINB) void mvm_wide_kernel
         s = s + 1 == NS ? 0 : s + 1;
     }
     if (glu) {                                                  // the up rows' sums go through shared memory to the gate rows' lanes
+#if __CUDA_ARCH__ >= 800
+        if constexpr (local_pair) {
+#pragma unroll
+            for (int t = 0; t < TF; ++t)
+#pragma unroll
+                for (int v = 0; v < 2; ++v) {
+                    const int tok = first + tok0 + t * 8 + 2 * tig + v;
+                    if (tok < K) {
+                        const float ir = ss ? ssq_rms_inv(ss[tok], D_MODEL) : 1.0f;
+#pragma unroll
+                        for (int u = 0; u < 2; ++u) {
+                            const int lr = pair_row + 8 * u;
+                            Y[(size_t) tok * glu + row0 + lr] = silu_f(acc[0][t][u * 2 + v] * ir) * (acc[1][t][u * 2 + v] * ir);
+                        }
+                    }
+                }
+            return;
+        }
+#endif
         float* xs = (float*) wsm;                                // [R / 2 rows][TOK] (the launch checks that it fits)
 #if __CUDA_ARCH__ >= 800
         cp_async_wait<0>();
@@ -4170,13 +4194,13 @@ struct Engine {
         else if (K == 2) MVM_GO(2, MVM_K2_NT, MVM_K2_RPT, MVM_K2_PFD)
         else if (K <= 4) MVM_GO(4, MVM_K4_NT, MVM_K4_RPT, MVM_K4_PFD)
         else if (K <= 8) MVM_GO(8, MVM_K8_NT, MVM_K8_RPT, MVM_K8_PFD)
-#define WIDE_GO(TF, NW) { const size_t sm_ = wide_smem((TF) * 8, WIDE_ROWS(NW), cc_major); static bool set_ = false; \
-        if (!set_) { CK(cudaFuncSetAttribute(mvm_wide_kernel<TF, NW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_)); set_ = true; } \
-        mvm_wide_kernel<TF, NW><<<dim3(glu ? glu / (WIDE_ROWS(NW) / 2) : (yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts, (K + TF * 8 - 1) / (TF * 8)), NW * WIDE_NWX * 32, sm_, st>>>(w, (const uint4*) A, y, G, yrows, K, ss, parts, glu); }
+#define WIDE_GO(TF, NW, GROUPED) { const size_t sm_ = wide_smem((TF) * 8, WIDE_ROWS(NW), cc_major); static bool set_ = false; \
+        if (!set_) { CK(cudaFuncSetAttribute(mvm_wide_kernel<TF, NW, GROUPED>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm_)); set_ = true; } \
+        mvm_wide_kernel<TF, NW, GROUPED><<<dim3(glu ? glu / (WIDE_ROWS(NW) / 2) : (yrows + WIDE_ROWS(NW) - 1) / WIDE_ROWS(NW), parts, (K + TF * 8 - 1) / (TF * 8)), NW * WIDE_NWX * 32, sm_, st>>>(w, (const uint4*) A, y, G, yrows, K, ss, parts, glu); }
         else {
             int nw = 8; wide_cfg(yrows, G, &nw);
-            if (nw == 4) { if (K <= 32) WIDE_GO(4, 4) else if (K <= 64) WIDE_GO(8, 4) else WIDE_GO(16, 4) }
-            else { if (K <= 32) WIDE_GO(4, 8) else if (K <= 64) WIDE_GO(8, 8) else WIDE_GO(16, 8) }
+            if (nw == 4) { if (K <= 32) WIDE_GO(4, 4, false) else if (K <= 64) WIDE_GO(8, 4, false) else if (cc == 103 && KMAX == 128 && K <= 128) WIDE_GO(16, 4, true) else WIDE_GO(16, 4, false) }
+            else { if (K <= 32) WIDE_GO(4, 8, false) else if (K <= 64) WIDE_GO(8, 8, false) else if (cc == 103 && KMAX == 128 && K <= 128) WIDE_GO(16, 8, true) else WIDE_GO(16, 8, false) }
         }
 #undef WIDE_GO
     }
