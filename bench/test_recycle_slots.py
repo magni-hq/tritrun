@@ -30,6 +30,9 @@ def alias_meta(base):
             return hash(base)
 
         # Data descriptors also apply to explicit type.__getattribute__ calls.
+        __flags__ = property(lambda cls: base.__flags__)
+        __basicsize__ = property(lambda cls: base.__basicsize__)
+        __itemsize__ = property(lambda cls: base.__itemsize__)
         __mro__ = property(lambda cls: base.__mro__)
         __base__ = property(lambda cls: base.__base__)
         __bases__ = property(lambda cls: base.__bases__)
@@ -42,6 +45,13 @@ def alias_meta(base):
             return base.mro()
 
     return Metaclass
+
+
+def layout_variants(base):
+    # Distinct subclasses can match the builtin name or storage layout.
+    return (type("Slotted", (base,), {"__slots__": ()}),
+            type(base.__name__, (base,), {"__module__": "builtins"}),
+            type(base.__name__, (base,), {"__module__": "builtins", "__slots__": ()}))
 
 
 def lookalike(base):
@@ -173,6 +183,8 @@ class RecycleTest(unittest.TestCase):
                 Fixture().batch_prefill([1] * size, slot, pos)
 
     def test_id_positions(self):
+        for value in (False, True):
+            self.assertIs(_valid_ids(value), False)
         self.assertTrue(_valid_ids([0, 1, 2, 2**31, 2**64]))
         for index in range(3):
             for invalid in (False, True, -1, 1.0, None):
@@ -192,7 +204,7 @@ class RecycleTest(unittest.TestCase):
         Forged.__name__ = Forged.__qualname__ = "int"
         Forged.__module__ = "builtins"
         for width in (-1, 0, 128, 129, True, False, 1.0, "7", None, Forged(7), Forged(500),
-                      reordered(7), proxy(7)):
+                      reordered(7), proxy(7), *(kind(7) for kind in layout_variants(int))):
             with self.subTest(width=width), self.assertRaisesRegex(ValueError, "width"):
                 check(None, width)
 
@@ -431,15 +443,28 @@ class RecycleTest(unittest.TestCase):
         for stage, message in (("reference", "isolated"), ("container", "isolated"),
                                ("guard", "guard prefill"), ("first", "continuation"),
                                ("decode", "decode"), ("missing", "decode")):
-            conversions = (float, token_alias, reordered, proxy, lambda x: -1, lambda x: None)
+            conversions = (float, token_alias, *layout_variants(int), reordered, proxy, lambda x: -1, lambda x: None)
             if stage == "container":
-                conversions = (tuple, list_alias, reordered, proxy, lambda x: None)
+                conversions = (tuple, list_alias, *layout_variants(list), reordered, proxy, lambda x: None)
             elif stage == "missing":
                 conversions = (None,)
             for convert in conversions:
                 with self.subTest(stage=stage, convert=convert), self.assertRaisesRegex(
                         AssertionError, message):
                     check(BadReturn(), 7)
+
+    def test_boolean_guard(self):
+        # A boolean compares equal to the corresponding valid reference ID.
+        class BooleanGuard(Fixture):
+            def generate(self, prompt, count, drafts, eos):
+                return [int(value)] * count, {}
+
+            def batch_prefill(self, chunk, slot, pos):
+                return value
+
+        for value in (False, True):
+            with self.subTest(value=value), self.assertRaisesRegex(AssertionError, "guard prefill"):
+                check(BooleanGuard(), 1)
 
     def test_zero_token(self):
         class Zero:
