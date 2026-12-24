@@ -49,8 +49,20 @@ class Scheduling(unittest.TestCase):
         class UserCount(int):
             pass
 
+        class LooksLikeInt(type):
+            def __eq__(cls, other):
+                return other is int
+
+            def __ne__(cls, other):
+                return other is not int
+
+        class Disguised(int, metaclass=LooksLikeInt):
+            @property
+            def __class__(self):
+                return int
+
         for mixed in (False, True):
-            for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), "8", None):
+            for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), Disguised(8), "8", None):
                 with self.subTest(users=n, mixed=mixed), self.assertRaisesRegex(ValueError, "users"):
                     check(None, n, mixed=mixed)
 
@@ -130,6 +142,14 @@ class Scheduling(unittest.TestCase):
                 check(Broken(), 128, mixed=True)
             failure = err.exception.args[0]
             self.assertEqual((failure["slot"], failure["output_index"]), (slot, index))
+
+    def test_empty_argv_ignores_process_args(self):
+        with patch("sys.argv", ["ragged_equal.py", "model"]):
+            with patch("bench.ragged_equal.Engine") as engine, redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as err:
+                    main([])
+                self.assertEqual(err.exception.code, 2)
+                engine.assert_not_called()
 
     def test_full_pool_cli(self):
         with patch("bench.ragged_equal.Engine") as engine:
