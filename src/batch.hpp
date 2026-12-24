@@ -40,32 +40,7 @@ int batch_init(int capacity) {
     return 0;
 }
 
-int batch_step(int K, const int* tokens, const int* slots, const int* positions,
-               int* next, float* logits, bool last_only = false) {
-    if (!tokens || !slots || !positions || !next || K < 1 || K > 128 || K > kmax) return -1;
-    auto updated = lengths;
-    const int end = plan_rows(K, tokens, slots, positions, n_vocab, ctx, updated);
-    if (end < 0) return -1;
-    // Validate the full request before advancing even the first tile. Wide
-    // projections can round differently from isolated greedy generation.
-    // Keep prompt-only prefill on the original path used by generate().
-    static const bool wide = getenv("TR_BATCH_WIDE") && atoi(getenv("TR_BATCH_WIDE")) == 1;
-    if (!wide && !last_only) {
-        for (int i = 0; i < K; ) {
-            const int n = stream_tile(slots + i, K - i, exact_grid ? KMAX : 8);
-            const int limit = 1 + *std::max_element(positions + i, positions + i + n);
-            batch_forward(n, tokens + i, slots + i, positions + i, next + i,
-                          logits ? logits + (size_t) i * n_vocab : nullptr,
-                          limit, n > 1 && slots[i] == slots[i+1], false);
-            i += n;
-        }
-    } else {
-        batch_forward(K, tokens, slots, positions, next, logits, end, last_only, last_only);
-    }
-    lengths.swap(updated);
-    if (!pair_lengths.empty()) for (int i = 0; i < K; ++i) pair_lengths[slots[i]] = 0;
-    return 0;
-}
+#include "batch_route.hpp"
 
 void batch_forward(int K, const int* tokens, const int* slots, const int* positions,
                    int* next, float* logits, int end, bool single_prompt, bool last_only) {
