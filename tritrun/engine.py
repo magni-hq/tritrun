@@ -148,7 +148,18 @@ class Engine:
         """Advance once and return both native greedy IDs and float32 logits."""
         return self._batch_step(tokens, slots, positions, True, return_ids=True)
 
-    def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False):
+    def batch_step_with_logit_row(self, tokens, slots, positions, row):
+        """Return native IDs for every token and raw logits for just one input row."""
+        row = index(row)
+        if not 0 <= row < len(tokens):
+            raise ValueError("invalid logit row")
+        if not hasattr(self.lib, "tr_batch_step_row"):
+            ids, scores = self.batch_step_with_logits(tokens, slots, positions)
+            return ids, scores[row]
+        ids, scores = self._batch_step(tokens, slots, positions, True, return_ids=True, row=row)
+        return ids, scores[0]
+
+    def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False, row=None):
         n = len(tokens)
         if not hasattr(self, "capacity") or not 1 <= n <= 128 or n != len(slots) or n != len(positions):
             raise ValueError("initialize batch and supply 1..128 aligned rows")
@@ -157,10 +168,16 @@ class Engine:
         if logits:
             import numpy as np
             self.lib.tr_vocab.argtypes = [ctypes.c_void_p]
-            scores = np.empty((n, self.lib.tr_vocab(self.h)), dtype=np.float32)
+            scores = np.empty((n if row is None else 1, self.lib.tr_vocab(self.h)), dtype=np.float32)
             ptr = scores.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        if self.lib.tr_batch_step(self.h, n, self._batch_array(tokens), self._batch_array(slots),
-                                  self._batch_array(positions), out, ptr):
+        step = self.lib.tr_batch_step
+        extra = ()
+        if row is not None:
+            step = self.lib.tr_batch_step_row
+            step.argtypes = self.lib.tr_batch_step.argtypes + [ctypes.c_int]
+            extra = (row,)
+        if step(self.h, n, self._batch_array(tokens), self._batch_array(slots),
+                self._batch_array(positions), out, ptr, *extra):
             raise ValueError("invalid batch token, slot, position, width or run order")
         if not logits:
             return list(out)
