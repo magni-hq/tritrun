@@ -61,8 +61,16 @@ class Scheduling(unittest.TestCase):
             def __class__(self):
                 return int
 
+        class Forged(Disguised):
+            def __le__(self, other):
+                return True
+
+            def __ge__(self, other):
+                return True
+
+        Forged.__name__ = Forged.__qualname__ = "int"
         for mixed in (False, True):
-            for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), Disguised(8), "8", None):
+            for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), Disguised(8), Forged(500), Forged(8), "8", None):
                 with self.subTest(users=n, mixed=mixed), self.assertRaisesRegex(ValueError, "users"):
                     check(None, n, mixed=mixed)
 
@@ -159,6 +167,28 @@ class Scheduling(unittest.TestCase):
                         main(["model", "--users", str(users), "--mixed-128"])
                     self.assertEqual(err.exception.code, 2)
                     engine.assert_not_called()
+
+    def test_cli_defaults(self):
+        with patch("bench.ragged_equal.Engine") as engine, redirect_stdout(io.StringIO()), \
+                patch("bench.ragged_equal.check", return_value={}) as run:
+            main(["model"])
+            engine.assert_called_once_with("model", ctx=1280, mtp=False)
+            instance = engine.return_value
+            instance.batch_init.assert_called_once_with(8)
+            self.assertIs(type(instance.batch_init.call_args.args[0]), int)
+            self.assertEqual(run.call_count, 2)
+            run.assert_any_call(instance, 8)
+            run.assert_called_with(instance, 8, mixed=True, prefix=128)
+            self.assertIs(type(run.call_args.kwargs["prefix"]), int)
+
+    def test_invalid_numbers_before_load(self):
+        for option, value in (("--users", "8.0"), ("--users", "8e0"), ("--users", "9"),
+                              ("--prefix", "128.0"), ("--prefix", "1.28e2")):
+            with self.subTest(option=option, value=value), patch("bench.ragged_equal.Engine") as engine:
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                    main(["model", option, value])
+                self.assertEqual(err.exception.code, 2)
+                engine.assert_not_called()
 
     def test_cli_capacity(self):
         for users in (8, 16, 32, 64):
