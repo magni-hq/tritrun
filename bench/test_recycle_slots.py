@@ -8,7 +8,7 @@ from types import ModuleType
 import unittest
 from unittest.mock import Mock, patch
 
-from bench.recycle_slots import check
+from bench.recycle_slots import _valid_ids, check
 
 
 class Fixture:
@@ -76,6 +76,15 @@ class RecycleTest(unittest.TestCase):
                     ValueError, "invalid prompt chunk"):
                 Fixture().batch_prefill([1] * size, slot, pos)
 
+    def test_id_positions(self):
+        self.assertTrue(_valid_ids([0, 1, 2]))
+        for index in range(3):
+            for invalid in (False, -1, 1.0, None):
+                ids = [0, 1, 2]
+                ids[index] = invalid
+                with self.subTest(index=index, invalid=invalid):
+                    self.assertFalse(_valid_ids(ids))
+
     def test_width(self):
         class ForgedType(type):
             def __eq__(cls, other):
@@ -112,6 +121,7 @@ class RecycleTest(unittest.TestCase):
                 self.assertEqual(engine.resets[0], 64)
                 cycle = engine.resets[1:1 + width]
                 self.assertEqual(len(set(cycle)), width)
+                self.assertTrue(set(cycle) <= set(range(128)))
                 self.assertIn(127, cycle)
                 self.assertNotIn(64, cycle)
                 self.assertEqual(engine.resets[1:], cycle + cycle[::-1] + cycle)

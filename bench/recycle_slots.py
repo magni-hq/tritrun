@@ -17,7 +17,7 @@ def check(engine, width):
         raise ValueError("width must be an integer from 1 to 127")
     guard = 64
     slots = [127, 0, 91, 13]
-    slots.extend(i for i in range(128) if i != guard and i not in slots)
+    slots.extend(i for i in range(1, 127) if i != guard and i not in slots)
     slots = slots[:width]
     steps = 8
     rounds = 3
