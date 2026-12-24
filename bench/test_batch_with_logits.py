@@ -136,3 +136,17 @@ def test_raw_batch_defaults_and_error_codes():
     step.return_value = -3
     with pytest.raises(ValueError, match="invalid batch"):
         engine._batch_step(*args, tokenwise=True)
+
+
+def test_symbol_presence_does_not_call_bool():
+    class Step:
+        def __bool__(self):
+            raise AssertionError("unexpected truth test")
+
+        def __call__(self, handle, n, tokens, slots, positions, out, ptr):
+            out[0] = 81
+            return 0
+
+    engine = binding(Mock())
+    engine.lib.tr_batch_step_tokenwise = Step()
+    assert engine.batch_step([19], [0], [0], tokenwise=True) == [81]
