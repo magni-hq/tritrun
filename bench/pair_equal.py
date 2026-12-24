@@ -77,7 +77,7 @@ def check(engine, users, prompt_len, references):
             raise SystemExit("greedy mismatch")
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
     parser.add_argument("counts", nargs="*", type=int)
@@ -92,3 +92,7 @@ if __name__ == "__main__":
     references = {}
     for count in counts:
         check(e, count, args.prompt_len, references)
+
+
+if __name__ == "__main__":
+    main()

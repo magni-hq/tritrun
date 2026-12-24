@@ -1,4 +1,5 @@
 """Exercise pair validation and ctypes row order without a device."""
+import ctypes
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,6 +24,19 @@ class PairTest(unittest.TestCase):
             self.e.lib.tr_batch_prefill_groups = query
             self.assertEqual(self.e.batch_prefill_groups, width)
             query.assert_called_once_with(self.e.h)
+
+    def test_boundaries(self):
+        self.e.batch_prefill_pair(self.p, [0, 1])
+        self.assertEqual(self.fn.call_args.args[4], 0)
+        ip = ctypes.POINTER(ctypes.c_int)
+        self.assertEqual(self.fn.argtypes, [ctypes.c_void_p, ip, ctypes.c_int, ctypes.c_int, ctypes.c_int, ip])
+        self.e.batch_prefill_pair(self.p, [0, 1], 2**31-1)
+        self.assertEqual(self.fn.call_args.args[4], 2**31-1)
+        self.fn.reset_mock()
+        for length in (127, 129):
+            with self.assertRaises(ValueError):
+                self.e.batch_prefill_pair([[0]*length, self.p[1]], [0, 1])
+        self.fn.assert_not_called()
 
     def test_order(self):
         def run(_, tokens, a, b, pos, out):
