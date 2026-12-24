@@ -24,6 +24,8 @@ class PairTest(unittest.TestCase):
             self.e.lib.tr_batch_prefill_groups = query
             self.assertEqual(self.e.batch_prefill_groups, width)
             query.assert_called_once_with(self.e.h)
+            self.assertEqual(query.argtypes, [ctypes.c_void_p])
+            self.assertIs(query.restype, ctypes.c_int)
 
     def test_boundaries(self):
         self.e.batch_prefill_pair(self.p, [0, 1])

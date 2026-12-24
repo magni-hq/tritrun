@@ -96,6 +96,7 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(prefill(engine, prompts[:1], True)[0], [7])
         with self.assertRaises(ValueError):
             prefill(engine, [prompts[0], prompts[1][:128]], True)
+        self.assertEqual(prefill(engine, prompts + prompts[:1], False)[0], [7, 8, 7])
         engine.batch_step.return_value = [0, 1]
         with self.assertRaises(RuntimeError):
             decode(engine, [1])
@@ -106,13 +107,15 @@ class ReportTest(unittest.TestCase):
         prompts = [[0, 2, 3, 0], [1, 3, 4, 1]]
         refs = [[2]*256, [3]*256]
         cache = {tuple(prompts[0]): refs[0]}
-        engine.generate.return_value = (refs[1],)
+        engine.generate.return_value = (refs[1], 0.125)
         out = io.StringIO()
+        out.flush = Mock()
         with patch.object(pair_equal, "perf_counter", side_effect=[7, 12]*8), \
                 patch.object(pair_equal, "prefill", return_value=([2, 3], [1, 3])) as pre, \
                 patch.object(pair_equal, "decode", return_value=refs) as dec, redirect_stdout(out):
             for _ in range(2):
                 pair_equal.check(engine, 2, 4, cache)
+        self.assertEqual(out.flush.call_count, 8)
         engine.generate.assert_called_once_with(prompts[1], 256, 0, [-1])
         self.assertEqual(cache, dict(zip(map(tuple, prompts), refs)))
         order = [False, True, True, False] * 2
@@ -127,6 +130,11 @@ class ReportTest(unittest.TestCase):
         engine.tok.encode.return_value = [7]
         with self.assertRaises(ValueError):
             pair_equal.check(engine, 2, 128, {})
+        engine.tok.encode.side_effect = [[1], [2]]
+        engine.generate.side_effect = [([7]*256,), ([7]*255,)]
+        with self.assertRaisesRegex(RuntimeError, "isolated"):
+            pair_equal.check(engine, 2, 128, {})
+        engine.tok.encode.side_effect = engine.generate.side_effect = None
         for length in (255, 257):
             engine.generate.return_value = ([7]*length,)
             with self.assertRaisesRegex(RuntimeError, "isolated"):
@@ -136,7 +144,7 @@ class ReportTest(unittest.TestCase):
             with patch.object(pair_equal, "prefill", return_value=(ids, [1])), self.assertRaisesRegex(RuntimeError, "prompt"):
                 pair_equal.check(engine, 1, 128, {})
         with patch.object(pair_equal, "prefill", return_value=([0], [1])), \
-                patch.object(pair_equal, "decode", return_value=[[0]*256]), redirect_stdout(io.StringIO()), \
+                patch.object(pair_equal, "decode", return_value=[[8]*256]), redirect_stdout(io.StringIO()), \
                 self.assertRaisesRegex(SystemExit, "greedy mismatch"):
             pair_equal.check(engine, 1, 128, {})
 
