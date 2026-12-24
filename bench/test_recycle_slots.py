@@ -277,6 +277,15 @@ class RecycleTest(unittest.TestCase):
                 with self.subTest(stage=stage, change=name), self.assertRaisesRegex(AssertionError, message):
                     check(Changed((stage, change)), 7)
 
+    def test_solo_input_isolation(self):
+        class Consuming(Fixture):
+            def generate(self, prompt, *args):
+                result = super().generate(prompt, *args)
+                prompt.clear()
+                return result
+
+        self.assertEqual(check(Consuming(), 7), 193)
+
     def test_token_types(self):
         class Alias(int):
             pass
@@ -287,7 +296,7 @@ class RecycleTest(unittest.TestCase):
                 if stage == "reference":
                     ids[-1] = convert(ids[-1])
                 if stage == "container":
-                    ids = tuple(ids)
+                    ids = convert(ids)
                 return ids, meta
 
             def batch_prefill(self, chunk, slot, pos):
@@ -298,14 +307,21 @@ class RecycleTest(unittest.TestCase):
 
             def batch_step(self, *args):
                 ids = super().batch_step(*args)
+                if stage == "missing":
+                    return None
                 if stage == "decode":
                     ids[-1] = convert(ids[-1])
                 return ids
 
         for stage, message in (("reference", "isolated"), ("container", "isolated"),
                                ("guard", "guard prefill"), ("first", "continuation"),
-                               ("decode", "decode")):
-            for convert in (float, Alias, lambda x: -1):
+                               ("decode", "decode"), ("missing", "decode")):
+            conversions = (float, Alias, lambda x: -1, lambda x: None)
+            if stage == "container":
+                conversions = (tuple, lambda x: None)
+            elif stage == "missing":
+                conversions = (None,)
+            for convert in conversions:
                 with self.subTest(stage=stage, convert=convert), self.assertRaisesRegex(
                         AssertionError, message):
                     check(BadReturn(), 7)

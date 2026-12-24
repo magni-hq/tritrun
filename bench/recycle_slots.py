@@ -24,7 +24,7 @@ def check(engine, width):
 
     def reference(length, count):
         prompt = [rng.randrange(100, 65000) for _ in range(length)]
-        ids = engine.generate(prompt, count, 0, [-1])[0]
+        ids = engine.generate(prompt.copy(), count, 0, [-1])[0]
         if not _valid_ids(ids) or len(ids) != count:
             raise AssertionError("incomplete isolated generation")
         return prompt, ids
