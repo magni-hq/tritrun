@@ -12,7 +12,7 @@ class Recorder:
         self.fault = fault
 
     def batch_step_with_logits(self, tokens, slots, positions, *, tokenwise):
-        self.calls.append((tokenwise, slots, positions))
+        self.calls.append((tokenwise, slots, positions, tokens))
         rows = []
         for token, slot, pos in zip(tokens, slots, positions, strict=True):
             if pos == 0:
@@ -28,6 +28,8 @@ class Recorder:
                 logits[0, 0] = np.nextafter(logits[0, 0], np.float32(0))
             if self.fault == "id":
                 ids[-1] += 1
+            if self.fault == "lower":
+                ids[-1] -= 1
             if self.fault == "nan":
                 logits[-1, -1] = np.nan
         return ids, logits
@@ -47,16 +49,18 @@ def test_compare_with_single_calls_and_reversed_followup(capsys):
             positions = (0,) * n + tuple(range(repeat))
             follow = tuple(range(n, -1, -1))
             after = (repeat,) + (1,) * n
-            for s, p in zip(slots + follow, positions + after, strict=True):
-                assert next(calls) == (False, (s,), (p,))
-            assert next(calls) == (True, slots, positions)
-            assert next(calls) == (True, follow, after)
+            tokens = tuple(range(73, 73 + n)) + tuple(range(19, 19 + repeat))
+            next_tokens = tuple(range(205 + n, 204, -1))
+            for s, p, t in zip(slots + follow, positions + after, tokens + next_tokens, strict=True):
+                assert next(calls) == (False, (s,), (p,), (t,))
+            assert next(calls) == (True, slots, positions, tokens)
+            assert next(calls) == (True, follow, after, next_tokens)
     assert not list(calls)
 
 
-@pytest.mark.parametrize("fault,row", [("bits", 128), ("id", 247)])
-def test_followup_drift(fault, row):
-    with pytest.raises(AssertionError, match=f"width=128 repeat=9 row={row} "):
+@pytest.mark.parametrize("fault,row,ids", [("bits", 128, "324,324"), ("id", 247, "205,206"), ("lower", 247, "205,204")])
+def test_followup_drift(fault, row, ids):
+    with pytest.raises(AssertionError, match=f"width=128 repeat=9 row={row} ids={ids}$"):
         check(Recorder(fault), [128])
 
 
@@ -65,7 +69,7 @@ def test_reject_nonfinite_followup():
         check(Recorder("nan"), [128])
 
 
-@pytest.mark.parametrize("fault", ["ids", "rank", "rows", "dtype"])
+@pytest.mark.parametrize("fault", ["ids", "rank", "rows", "dtype", "extra_id", "cube", "extra_row", "half"])
 def test_invalid_result_shape(fault):
     class Broken(Recorder):
         def batch_step_with_logits(self, *args, **kwargs):
@@ -76,6 +80,14 @@ def test_invalid_result_shape(fault):
                 return ids, scores[:, 0]
             if fault == "rows":
                 return ids, scores[:-1]
+            if fault == "extra_id":
+                return ids + [1], scores
+            if fault == "cube":
+                return ids, scores[:, :, None]
+            if fault == "extra_row":
+                return ids, scores.repeat(2, axis=0)
+            if fault == "half":
+                return ids, scores.astype(np.float16)
             return ids, scores.astype(np.float64)
 
     with pytest.raises(ValueError, match="invalid result"):

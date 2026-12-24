@@ -107,3 +107,32 @@ def test_tokenwise_requires_explicit_support(method):
     default.assert_not_called()
     advance(*args)
     default.assert_called_once()
+
+
+def test_raw_batch_defaults_and_error_codes():
+    def record(handle, n, tokens, slots, positions, out, ptr):
+        assert (handle, n) == (1, 2)
+        assert (list(tokens), list(slots), list(positions)) == ([17, 23], [5, 9], [2, 4])
+        assert ptr is not None
+        out[:] = [10, 11]
+        for i in range(6):
+            ptr[i] = i
+        return 0
+
+    args = ([17, 23], [5, 9], [2, 4], True)
+    default = Mock(side_effect=record)
+    engine = binding(default)
+    np.testing.assert_array_equal(engine._batch_step(*args), [[0, 1, 2], [3, 4, 5]])
+    default.assert_called_once()
+    default.side_effect = None
+    default.return_value = -2
+    with pytest.raises(ValueError, match="invalid batch"):
+        engine._batch_step(*args)
+    step = engine.lib.tr_batch_step_tokenwise = Mock(side_effect=record)
+    ids, scores = engine._batch_step(*args, return_ids=True, tokenwise=True)
+    assert ids == [10, 11]
+    np.testing.assert_array_equal(scores, [[0, 1, 2], [3, 4, 5]])
+    step.side_effect = None
+    step.return_value = -3
+    with pytest.raises(ValueError, match="invalid batch"):
+        engine._batch_step(*args, tokenwise=True)
