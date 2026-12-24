@@ -111,6 +111,25 @@ class Engine:
             raise ValueError("batch already initialized")
         self.capacity = capacity
 
+    def batch_set_eog(self, slot: int, ids):
+        """Exclude up to eight end tokens from greedy IDs for one slot.
+
+        Set this before the first prompt chunk on each admission. The mask
+        persists across calls, including position zero. Pass () to clear it.
+        Raw logits are unchanged, so external samplers apply their own mask.
+        """
+        slot = index(slot)
+        if not 0 <= slot < getattr(self, "capacity", 0):
+            raise ValueError("initialize batch and supply a valid slot")
+        values = tuple(map(index, islice(ids, 9)))
+        if len(values) > 8 or len(set(values)) != len(values):
+            raise ValueError("expected at most eight distinct end tokens")
+        tokens = self._batch_array(values)
+        update = self.lib.tr_batch_set_eog
+        update.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.c_int]
+        if update(self.h, slot, tokens, len(values)):
+            raise ValueError("invalid end tokens for this vocabulary")
+
     @staticmethod
     def _batch_array(values):
         if any(not 0 <= x < 2**31 for x in values):

@@ -47,6 +47,7 @@ static const int KMAX = 256;
 static const int KMAX = 128;
 #endif         // tokens per step (prefill width)
 static const int KLOG = 8;           // tokens per step whose logits are evaluated (wider steps: the last token only)
+#include "batch_mask.hpp"
 static const int KHOST = 4;          // tokens per step whose logits can be copied to the host by tr_eval (wider steps: the last token only)
 static const int D_MODEL = 5120, D_INNER = 6144, D_FF = 17408;
 static const int QKV = 10240, GATE96 = 96;
@@ -2524,12 +2525,14 @@ __global__ void l2pf_kernel(const L2Pf f) {
 }
 
 // packed argmax: key = (order-preserving value bits) << 32 | (~index), so ties keep the lowest index; one atomic per warp
-__global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out) {
+__global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out,
+                              const __grid_constant__ LogitMasks masks) {
     const int k = blockIdx.y;
     float bv = -1e38f; int bi = 0x7fffffff;
     pdl_launch();
     pdl_wait();
     for (int i = blockIdx.x * 256 + threadIdx.x; i < n; i += gridDim.x * 256) {
+        if (masks.rows[k].excludes(i)) continue;
         const float v = y[(size_t) k * yrows + i];
         if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
     }
@@ -4515,7 +4518,7 @@ struct Engine {
         }
         if (!cap_only) CK(cudaGraphLaunch(it->second, st));
     }
-    void step_body(int K, int pos, int want_logits) {
+    void step_body(int K, int pos, int want_logits, const int* slots = nullptr) {
         // the memsets come first, so that every later kernel of the step follows a kernel (programmatic dependent launch)
         CK(cudaMemsetAsync(ssq, 0, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t), st));
         if (want_logits == 2) CK(cudaMemsetAsync(am, 0, (size_t) KMAX * sizeof(ssq_t), st));
@@ -4528,7 +4531,7 @@ struct Engine {
             prep(0, rx + (size_t) L0 * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, Kl);
             lm_head(Kl, slot(128) + L0, y_logits);
             if (want_logits == 2) {
-                klaunch(true, argmax_kernel, dim3(128, Kl), dim3(256), 0, st, (const float*) y_logits, out.yrows, n_vocab, am);
+                klaunch(true, argmax_kernel, dim3(128, Kl), dim3(256), 0, st, (const float*) y_logits, out.yrows, n_vocab, am, logit_masks(slots, Kl));
                 CK(cudaMemcpyAsync(am_host, am, (size_t) Kl * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));
             }
             else {                                                  // 1: tr_eval (up to KHOST rows, else the last one); 3: every row
@@ -4540,9 +4543,9 @@ struct Engine {
     }
     void sync() { CK(cudaStreamSynchronize(st)); }
     // GPU argmax of K logit rows; result rows in am_host after sync()
-    void argmax_gpu(const float* y, int K, int yrows) {
+    void argmax_gpu(const float* y, int K, int yrows, const int* slots = nullptr) {
         CK(cudaMemsetAsync(am, 0, (size_t) KMAX * sizeof(ssq_t), st));
-        argmax_kernel<<<dim3(128, K), 256, 0, st>>>(y, yrows, n_vocab, am);
+        argmax_kernel<<<dim3(128, K), 256, 0, st>>>(y, yrows, n_vocab, am, logit_masks(slots, K));
         CK(cudaMemcpyAsync(am_host, am, (size_t) K * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));
     }
     static int argmax_tok(ssq_t key) { return (int) (u32) ~(u32) (key & 0xFFFFFFFFu); }
@@ -4814,6 +4817,12 @@ int tr_batch_mtp_chain(void* p, int B, const int* tokens, const int* slots, cons
                        int depth, int* rows, int* counts) {
     return p ? ((Engine*) p)->pair_step(B, tokens, slots, positions, rows, counts, depth) : -1;
 }
+int tr_batch_set_eog(void* p, int slot, const int* ids, int n) {
+    auto* e = (Engine*) p;
+    if (!e || slot < 0 || slot >= (int) e->lengths.size()) return -1;
+    return e->batch_eog[slot].set(ids, n, e->n_vocab) ? 0 : -1;
+}
+
 int tr_batch_init(void* p, int capacity) {
     return p ? ((Engine*) p)->batch_init(capacity) : -1;
 }

@@ -95,7 +95,7 @@ void pair_propose(int B, const int* ids, const int* slots, const int* pos, int* 
         pair_copy(pair_hidden + slots[i] * D_MODEL, yn + i * D_MODEL);
     prep(0, y0, D_MODEL, D_MODEL, 0, 0, signs[0], m.head_norm, 0, nullptr, B);
     lm_head(B, slot(128), y_logits);
-    argmax_gpu(y_logits, B, out.yrows);
+    argmax_gpu(y_logits, B, out.yrows, slots);
     sync();
     for (int i = 0; i < B; ++i) draft[i] = argmax_tok(am_host[i]);
 }

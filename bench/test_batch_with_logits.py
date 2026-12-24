@@ -48,3 +48,21 @@ def test_invalid_rows():
     with pytest.raises(ValueError, match="invalid batch"):
         engine.batch_step_with_logits([0], [0], [0])
     step.assert_called_once()
+
+
+def test_slot_end_tokens():
+    engine = binding(None)
+    update = engine.lib.tr_batch_set_eog = Mock(return_value=0)
+    engine.batch_set_eog(127, iter([0, 2]))
+    handle, slot, tokens, count = update.call_args.args
+    assert (handle, slot, list(tokens), count) == (1, 127, [0, 2], 2)
+    engine.batch_set_eog(127, ())
+    assert update.call_args.args[-1] == 0
+    for slot, ids in [(-1, []), (128, []), (2**32, []), (0, [1, 1]),
+                      (0, range(9)), (0, [-1]), (0, [2**32])]:
+        with pytest.raises(ValueError):
+            engine.batch_set_eog(slot, ids)
+    assert update.call_count == 2
+    update.return_value = -1
+    with pytest.raises(ValueError, match="vocabulary"):
+        engine.batch_set_eog(1, [3])

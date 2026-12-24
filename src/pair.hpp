@@ -37,7 +37,7 @@ int prefill_pair(const int* tokens, int a, int b, int pos, int* next) {
             const int r = 128 * (i + 1) - 1;
             prep(0, rx + r * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, 1);
             lm_head(1, slot(128) + r, y_logits);
-            argmax_kernel<<<128, 256, 0, st>>>(y_logits, out.yrows, n_vocab, am + i);
+            argmax_kernel<<<128, 256, 0, st>>>(y_logits, out.yrows, n_vocab, am + i, logit_masks(i ? &b : &a, 1));
         }
         CK(cudaMemcpyAsync(am_host, am, 2 * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));
     }
