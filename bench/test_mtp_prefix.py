@@ -2,7 +2,7 @@
 import ctypes
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from tritrun.batch_mtp import BatchMTP
 
@@ -15,7 +15,8 @@ def engine(prefix=True):
     lib = SimpleNamespace(tr_batch_mtp_prefill=Mock(side_effect=emit),
                           tr_batch_mtp_step=Mock())
     if prefix:
-        lib.tr_batch_mtp_prefill_prefix = Mock(return_value=0)
+        lib.tr_batch_mtp_prefill_prefix = MagicMock(return_value=0)
+        lib.tr_batch_mtp_prefill_prefix.__bool__.return_value = False
     return SimpleNamespace(lib=lib, h=1, capacity=128, ctx=32768, _batch_array=tuple)
 
 
@@ -36,6 +37,7 @@ class DraftPrefix(unittest.TestCase):
         e = engine(False)
         batch = BatchMTP(e)
         self.assertIsNone(batch.prefill_prefix([4], 0))
+        self.assertEqual(e.lib.tr_batch_mtp_prefill.call_args.args[4], 0)
         self.assertEqual(batch.prefill([8], 0, 1), 42)
         self.assertEqual(e.lib.tr_batch_mtp_prefill.call_count, 2)
 

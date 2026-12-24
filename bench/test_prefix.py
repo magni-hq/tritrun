@@ -2,7 +2,7 @@
 import ctypes
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from tritrun.engine import Engine
 
@@ -14,7 +14,8 @@ class PrefixTest(unittest.TestCase):
         e.lib = SimpleNamespace(tr_batch_init=Mock(return_value=0), tr_batch_step=Mock(),
                                 tr_batch_prefill=Mock(return_value=0))
         if native:
-            e.lib.tr_batch_prefill_prefix = Mock(return_value=0)
+            e.lib.tr_batch_prefill_prefix = MagicMock(return_value=0)
+            e.lib.tr_batch_prefill_prefix.__bool__.return_value = False
         e.batch_init(128)
         return e
 
@@ -58,6 +59,7 @@ class PrefixTest(unittest.TestCase):
     def test_older_library(self):
         e = self.engine(False)
         self.assertIsNone(e.batch_prefill_prefix([1], 7))
+        self.assertEqual(e.lib.tr_batch_prefill.call_args.args[4], 0)
         e.lib.tr_batch_prefill.assert_called_once()
 
     def test_exact_boundaries(self):
