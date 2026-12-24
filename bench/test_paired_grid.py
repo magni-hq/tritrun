@@ -114,7 +114,7 @@ class GridTest(unittest.TestCase):
                     with self.assertRaisesRegex(AssertionError, "invalid greedy IDs"):
                         check(engine, 16)
 
-        for container in (bytes, tuple, np.array):
+        for container in (bytes, tuple, np.array, np.float32):
             with self.subTest(container=container):
                 engine = Fixture(None)
                 step = engine.batch_step_with_logits
@@ -127,6 +127,21 @@ class GridTest(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, "invalid greedy IDs"):
                     check(engine, 16)
 
+    def test_native_logits(self):
+        for target in (1, 8):
+            for convert in (list, np.ma.array):
+                with self.subTest(width=target, convert=convert):
+                    engine = Fixture(None)
+                    step = engine.batch_step_with_logits
+
+                    def corrupt(tokens, slots, positions):
+                        ids, scores = step(tokens, slots, positions)
+                        return ids, convert(scores) if len(ids) == target else scores
+
+                    engine.batch_step_with_logits = corrupt
+                    with self.assertRaisesRegex(AssertionError, "invalid logit array"):
+                        check(engine, 16)
+
     def test_capacity_and_counter_types(self):
         for capacity in (15, 129):
             with self.assertRaisesRegex(ValueError, "16..128"):
@@ -134,6 +149,10 @@ class GridTest(unittest.TestCase):
         engine = Fixture(None)
         check(engine, 16)
         for counter in (engine.lib.tr_paired_launches, engine.lib.tr_packed_launches):
+            self.assertEqual(counter.call_count, 2 * len(engine.calls))
+            for args, kwargs in counter.call_args_list:
+                self.assertEqual(args, (engine.h,))
+                self.assertEqual(kwargs, {})
             self.assertEqual(counter.argtypes, [ctypes.c_void_p])
             self.assertIs(counter.restype, ctypes.c_uint)
 

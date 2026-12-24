@@ -39,6 +39,8 @@ def check(engine, capacity=128):
         expected = 256 if default_tiles and (width == 8 or paired) else 0
         if count != expected:
             raise AssertionError(f"width {width}: expected {expected} packed launches, got {count}")
+        if type(scores) is not np.ndarray:
+            raise AssertionError("invalid logit array")
         if not vocab:
             if scores.shape != (1, scores.size) or not scores.size or scores.dtype != np.float32:
                 raise AssertionError("invalid reference shape")
