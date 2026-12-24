@@ -48,6 +48,8 @@ class Fixture:
             return -1
         if pos and self.fault == ("chunk", slot):
             return self.state[slot] + 1
+        if pos and not self.calls and self.fault == ("float", slot):
+            return float(self.state[slot])
         return self.state[slot]
 
     def batch_step(self, tokens, slots, positions):
@@ -77,9 +79,9 @@ class RecycleTest(unittest.TestCase):
                 Fixture().batch_prefill([1] * size, slot, pos)
 
     def test_id_positions(self):
-        self.assertTrue(_valid_ids([0, 1, 2]))
+        self.assertTrue(_valid_ids([0, 1, 2, 2**31, 2**64]))
         for index in range(3):
-            for invalid in (False, -1, 1.0, None):
+            for invalid in (False, True, -1, 1.0, None):
                 ids = [0, 1, 2]
                 ids[index] = invalid
                 with self.subTest(index=index, invalid=invalid):
@@ -104,6 +106,7 @@ class RecycleTest(unittest.TestCase):
             def __le__(self, other):
                 return True
 
+        Forged.__name__ = "int"
         for width in (-1, 0, 128, 129, True, False, 1.0, "7", None, Forged(7), Forged(500)):
             with self.subTest(width=width), self.assertRaisesRegex(ValueError, "width"):
                 check(None, width)
@@ -174,8 +177,9 @@ class RecycleTest(unittest.TestCase):
 
     def test_each_continuation(self):
         for slot in (127, 0, 91, 13, 1, 2, 3):
-            with self.subTest(slot=slot), self.assertRaisesRegex(AssertionError, "continuation"):
-                check(Fixture(("chunk", slot)), 7)
+            for fault in ("chunk", "float"):
+                with self.subTest(slot=slot, fault=fault), self.assertRaisesRegex(AssertionError, "continuation"):
+                    check(Fixture((fault, slot)), 7)
 
     def test_each_return_in_isolation(self):
         class Damaged(Fixture):
@@ -257,6 +261,8 @@ class RecycleTest(unittest.TestCase):
             def __ne__(self, other):
                 return False
 
+        LyingList.__name__ = "list"
+
         class Changed(Fixture):
             def batch_prefill(self, chunk, slot, pos):
                 value = super().batch_prefill(chunk, slot, pos)
@@ -312,6 +318,8 @@ class RecycleTest(unittest.TestCase):
     def test_token_types(self):
         class Alias(int):
             pass
+
+        Alias.__name__ = "int"
 
         class BadReturn(Fixture):
             def generate(self, *args):
