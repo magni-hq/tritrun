@@ -5,7 +5,6 @@ Compare unique streams bitwise, including the last row of each tile.
 import argparse
 import ctypes
 import os
-import re
 
 import numpy as np
 
@@ -88,9 +87,12 @@ def main(argv=None):
     raw = os.getenv("TR_LOWVRAM")
     if raw is not None:
         raw = raw.strip(" \t\r\n\v\f")
-        if not re.fullmatch(r"[+-]?[0-9]{1,10}", raw) or not -(2**31) <= int(raw) < 2**31:
+        digits = raw[1:] if raw.startswith(("+", "-")) else raw
+        if not digits.isascii() or not digits.isdecimal() or len(digits) > 10:
             parser.error("TR_LOWVRAM must be a signed 32-bit decimal integer")
         limit = int(raw)
+        if not -(2**31) <= limit < 2**31:
+            parser.error("TR_LOWVRAM must be a signed 32-bit decimal integer")
         if args.slots > (32 if limit <= 1 else max(16, limit)):
             parser.error("TR_LOWVRAM limits the step width below --slots")
     if not 16 <= args.slots <= 128:

@@ -115,7 +115,8 @@ class GridTest(unittest.TestCase):
 
     def test_low_vram_bounds(self):
         with patch.dict(os.environ, {"TR_BATCH_EXACT": "1"}, clear=True), patch("bench.paired_grid.Engine") as load:
-            for raw in ("", "12x", "17a", ":17", "00000000017", "-2147483649", "2147483648", "17\u00a0"):
+            for raw in ("", "12x", "17a", ":17", "00000000017", "-2147483649", "2147483648",
+                        "17\u00a0", "١٧", "+", "--17", "++17", "1_7", "²"):
                 os.environ["TR_LOWVRAM"] = raw
                 with self.subTest(raw=raw), redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
                     main(["model", "--slots", "16"])
@@ -240,7 +241,7 @@ class GridTest(unittest.TestCase):
     def test_compact_packed(self):
         env = dict(TR_BATCH_EXACT="1", TR_LOWVRAM="1")
         with patch.dict(os.environ, env, clear=True), patch("bench.paired_grid.Engine") as load:
-            for args in (["--ctx", "15"], ["--slots", "33"]):
+            for args in (["--ctx", "15", "--slots", "32"], ["--slots", "33"]):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     main(["model"] + args)
             load.assert_not_called()
