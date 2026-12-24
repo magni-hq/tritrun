@@ -1,0 +1,158 @@
+"""CPU checks for the slot reuse comparator."""
+import io
+from pathlib import Path
+import random
+import runpy
+import sys
+from types import ModuleType
+import unittest
+from unittest.mock import Mock, patch
+
+from bench.recycle_slots import check
+
+
+class Fixture:
+    def __init__(self, fault=None):
+        self.state = {}
+        self.positions = {}
+        self.fault = fault
+        self.calls = []
+        self.resets = []
+        self.prefills = []
+        self.references = []
+        self.prompts = []
+
+    def generate(self, prompt, count, drafts, eos):
+        self.prompts.append(prompt.copy())
+        self.references.append((len(prompt), count, drafts, eos))
+        if self.fault == "short":
+            count -= 1
+        return [sum(prompt) + i for i in range(count)], {}
+
+    def batch_prefill(self, chunk, slot, pos):
+        end = 128 if slot == 64 else 256
+        if not 0 < len(chunk) <= 128 or pos < 0 or pos + len(chunk) > end:
+            raise ValueError("invalid prompt chunk")
+        self.prefills.append((slot, pos, len(chunk)))
+        if not pos:
+            self.resets.append(slot)
+        if not pos and slot in self.state and self.fault == "neighbor":
+            self.state[64] += 1
+        if not pos and (self.fault != "stale" or slot not in self.state):
+            self.state[slot] = 0
+        if pos and self.positions[slot] != pos:
+            raise ValueError("noncontiguous prompt")
+        self.positions[slot] = pos + len(chunk)
+        self.state[slot] += sum(chunk)
+        if self.fault == "guard" and slot == 64:
+            return -1
+        if pos and self.fault == ("chunk", slot):
+            return -1
+        return self.state[slot]
+
+    def batch_step(self, tokens, slots, positions):
+        for token, slot, pos in zip(tokens, slots, positions):
+            if self.positions[slot] != pos:
+                raise ValueError("noncontiguous decode")
+            if token != self.state[slot]:
+                raise AssertionError("input differs from previous prediction")
+            self.positions[slot] += 1
+            self.state[slot] += 1
+        self.calls.append((slots, positions))
+        # Damage the return only. The next input and the stored state agree.
+        result = [self.state[s] for s in slots]
+        if self.fault == "terminal" and len(self.calls) == 24:
+            result[0] = -1
+        if self.fault == "recycled" and len(self.calls) == 23:
+            result[slots.index(127)] = -1
+        return result
+
+
+class RecycleTest(unittest.TestCase):
+    def test_invalid_chunks(self):
+        for slot, pos, size in ((127, 256, 0), (127, 128, 0), (127, 256, 1),
+                                (64, 128, 1), (0, 0, 129), (0, -1, 1)):
+            with self.subTest(slot=slot, pos=pos, size=size), self.assertRaisesRegex(
+                    ValueError, "invalid prompt chunk"):
+                Fixture().batch_prefill([1] * size, slot, pos)
+
+    def test_width(self):
+        for width in (0, 128):
+            with self.assertRaises(ValueError):
+                check(Fixture(), width)
+
+    def test_reuse(self):
+        for width in (1, 2, 4, 7, 31, 63, 127):
+            with self.subTest(width=width):
+                engine = Fixture()
+                self.assertEqual(check(engine, width), 25 + 24 * width)
+                if width == 127:
+                    rng = random.Random(37)
+                    for prompt in engine.prompts:
+                        self.assertEqual(prompt, [rng.randrange(100, 65000) for _ in prompt])
+                self.assertEqual(len(engine.calls), 24)
+                self.assertEqual(engine.resets[0], 64)
+                cycle = engine.resets[1:1 + width]
+                self.assertEqual(len(set(cycle)), width)
+                self.assertIn(127, cycle)
+                self.assertNotIn(64, cycle)
+                self.assertEqual(engine.resets[1:], cycle + cycle[::-1] + cycle)
+                self.assertEqual(len(engine.prefills), 1 + 6 * width)
+                chunks = [(s, pos, 128) for group in (cycle, cycle[::-1], cycle)
+                          for pos in (0, 128) for s in group]
+                self.assertEqual(engine.prefills, [(64, 0, 128), *chunks])
+                for i, (slots, positions) in enumerate(engine.calls):
+                    expected = [(64, 128 + i)]
+                    if i % 8 != 7:
+                        expected.extend((s, 256 + i % 8) for s in cycle)
+                    self.assertCountEqual(zip(slots, positions), expected)
+                for fault in ("stale", "neighbor"):
+                    with self.assertRaises(AssertionError):
+                        check(Fixture(fault), width)
+
+    def test_shuffled_order(self):
+        engine = Fixture()
+        check(engine, 7)
+        self.assertEqual(engine.references, [(128, 25, 0, [-1])] + [(256, 8, 0, [-1])] * 21)
+        rng = random.Random(37)
+        # All isolated prompts draw from this stream before the first decode.
+        for _ in range(128 + 3 * 7 * 256):
+            rng.randrange(100, 65000)
+        recycled = [127, 0, 91, 13, 1, 2, 3]
+        for i, (slots, _) in enumerate(engine.calls):
+            if i % 8 == 0:
+                recycled.reverse()
+            expected = [64] if i % 8 == 7 else [64, *recycled]
+            rng.shuffle(expected)
+            self.assertEqual(slots, expected, i)
+
+    def test_incomplete_reference(self):
+        with self.assertRaisesRegex(AssertionError, "incomplete isolated generation"):
+            check(Fixture("short"), 7)
+
+    def test_return_only(self):
+        for fault, message in (("terminal", "decode"), ("recycled", "decode"),
+                               ("guard", "guard prefill")):
+            with self.subTest(fault=fault), self.assertRaisesRegex(AssertionError, message):
+                check(Fixture(fault), 7)
+
+    def test_each_continuation(self):
+        for slot in (127, 0, 91, 13, 1, 2, 3):
+            with self.subTest(slot=slot), self.assertRaisesRegex(AssertionError, "continuation"):
+                check(Fixture(("chunk", slot)), 7)
+
+    def test_cli(self):
+        script = str(Path(__file__).with_name("recycle_slots.py"))
+        for options, width in (([], 7), (["--width", "4"], 4)):
+            engine = Fixture()
+            engine.batch_init = Mock()
+            module = ModuleType("tritrun.engine")
+            module.Engine = Mock(return_value=engine)
+            with self.subTest(options=options), patch.dict(sys.modules, {"tritrun.engine": module}), \
+                    patch.object(sys, "argv", [script, "weights", *options]), \
+                    patch.object(sys, "stdout", io.StringIO()) as output:
+                runpy.run_path(script, run_name="__main__")
+                module.Engine.assert_called_once_with("weights", ctx=1536, mtp=False)
+                engine.batch_init.assert_called_once_with(128)
+                self.assertEqual(len(engine.resets), 1 + 3 * width)
+                self.assertEqual(output.getvalue(), f"{25 + 24 * width} IDs match independent streams\n")
