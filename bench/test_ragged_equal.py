@@ -69,6 +69,7 @@ class Scheduling(unittest.TestCase):
                 return True
 
         Forged.__name__ = Forged.__qualname__ = "int"
+        Forged.__module__ = "builtins"
         for mixed in (False, True):
             for n in (-1, 0, 129, 130, True, False, 8.0, UserCount(8), Disguised(8), Forged(500), Forged(8), "8", None):
                 with self.subTest(users=n, mixed=mixed), self.assertRaisesRegex(ValueError, "users"):
@@ -183,6 +184,7 @@ class Scheduling(unittest.TestCase):
 
     def test_invalid_numbers_before_load(self):
         for option, value in (("--users", "8.0"), ("--users", "8e0"), ("--users", "9"),
+                              ("--users", "0x8"), ("--prefix", "0x80"),
                               ("--prefix", "128.0"), ("--prefix", "1.28e2")):
             with self.subTest(option=option, value=value), patch("bench.ragged_equal.Engine") as engine:
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
