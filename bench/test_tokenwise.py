@@ -1,4 +1,5 @@
 """Exercise the mixed decode checker without a GPU."""
+import ctypes
 from unittest.mock import Mock
 
 import numpy as np
@@ -166,3 +167,37 @@ def test_invalid_vocabulary_before_decode(size):
     with pytest.raises(ValueError, match="invalid vocabulary size"):
         check(engine, [8])
     assert not engine.calls
+
+
+def test_zero_wins_single_logit_and_handle_is_pointer_sized():
+    class Single(Recorder):
+        def batch_step_with_logits(self, tokens, slots, positions, *, tokenwise):
+            return [0] * len(tokens), np.zeros((len(tokens), 1), dtype=np.float32)
+
+    engine = Single()
+    engine.lib.tr_vocab.return_value = 1
+    check(engine, [8])
+    assert engine.lib.tr_vocab.argtypes == [ctypes.c_void_p]
+    engine.lib.tr_vocab.assert_called_once_with(engine.h)
+
+
+@pytest.mark.parametrize("fault", ["bad_id", "negative_infinity"])
+def test_last_row_invalid_in_full_batch(fault):
+    class Broken(Recorder):
+        def batch_step_with_logits(self, *args, **kwargs):
+            ids, scores = super().batch_step_with_logits(*args, **kwargs)
+            if len(ids) == 8:
+                if fault == "bad_id":
+                    ids[-1] = 0
+                else:
+                    scores[-1, -1] = -np.inf
+            return ids, scores
+
+    with pytest.raises(ValueError, match="invalid result"):
+        check(Broken(), [8])
+
+
+def test_partial_width_staggers_last_slot():
+    engine = Recorder()
+    check(engine, [4])
+    assert (True, (0, 1, 2, 3), (7, 6, 5, 4), (73, 74, 75, 19)) in engine.calls
