@@ -157,3 +157,12 @@ def test_invalid_even_when_both_routes_agree(fault):
 
     with pytest.raises(ValueError, match="invalid result"):
         check(Broken(), [8])
+
+
+@pytest.mark.parametrize("size", [-1, 0])
+def test_invalid_vocabulary_before_decode(size):
+    engine = Recorder()
+    engine.lib.tr_vocab.return_value = size
+    with pytest.raises(ValueError, match="invalid vocabulary size"):
+        check(engine, [8])
+    assert not engine.calls

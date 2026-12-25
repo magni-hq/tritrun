@@ -12,10 +12,12 @@ def check(engine, widths=(8, 32, 64, 128)):
     """Check an unmasked engine against single calls at each batch width."""
     engine.lib.tr_vocab.argtypes = [ctypes.c_void_p]
     vocab = engine.lib.tr_vocab(engine.h)
+    if vocab <= 0:
+        raise ValueError("invalid vocabulary size")
 
     def apply(rows, tokenwise):
         ids, logits = engine.batch_step_with_logits(*zip(*rows), tokenwise=tokenwise)
-        if (len(ids) != len(rows) or vocab <= 0 or logits.shape != (len(rows), vocab)
+        if (len(ids) != len(rows) or logits.shape != (len(rows), vocab)
                 or logits.dtype != np.float32 or not np.isfinite(logits).all()
                 or any(not 0 <= i < vocab or row[i] != row.max() for i, row in zip(ids, logits))):
             raise ValueError("invalid result")
