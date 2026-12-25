@@ -19,6 +19,7 @@
 #include <chrono>
 #include <map>
 #include "gguf.hpp"
+#include "draft_policy.hpp"
 #ifndef _WIN32
 #include <cuda.h>
 #include <dlfcn.h>
@@ -3305,7 +3306,7 @@ struct Engine {
     double sp_t[8][KREC * KREC] = {}; int sp_n[8][KREC * KREC] = {};
     double lf_s[KREC] = {}, lf_c[KREC] = {};                         // leaves: decayed (kept, tried) by depth
     double sp_s[KREC] = {}, sp_c[KREC] = {};
-    double sp_kk[KREC * KREC] = {}, sp_tt[KREC * KREC] = {}, sp_nn[KREC * KREC] = {};     // by (drafts, leaves): decayed tokens kept, seconds, rounds
+    tritrun::History<KREC * KREC> history[8];
     double cap_sec = 0; int cap_n = 0;
     // TR_SPEC_RANK=1 (measurement): per draft position, rank of the verified token among the draft logits and its relation to the top-2 margin
     const bool rank_on = getenv("TR_SPEC_RANK") != nullptr; float* rank_buf = nullptr; double rank_st[KREC][48] = {};
@@ -4458,7 +4459,9 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     for (int k = 0; k < KREC; ++k) {                            // earlier calls (other text) count less
         e->sp_s[k] *= 0.25; e->sp_c[k] *= 0.25; e->lf_s[k] *= 0.25; e->lf_c[k] *= 0.25;
     }
-    for (int k = 0; k < KREC * KREC; ++k) { e->sp_kk[k] *= 0.25; e->sp_tt[k] *= 0.25; e->sp_nn[k] *= 0.25; }
+    // Bit 1 isolates rate estimates by context. Bit 2 limits final-round work.
+    const int policy = getenv("TR_SPEC_POLICY") ? atoi(getenv("TR_SPEC_POLICY")) : 0;
+    for (auto& h : e->history) h.decay(0.25);
     auto bucket = [](int p) { int b = 0; while (b < 7 && (1024 << b) <= p) ++b; return b; };
     // T(d) in bucket b; < 0 when nothing is measured there
     auto cost = [&](int b, int d) -> double {
@@ -4498,6 +4501,8 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
     while (D > 0 && e->nv_draft > 0 && !done && out_n < max_new) {
         int dr = D;
         const int b = bucket(pos);
+        auto& history = e->history[(policy & 1) ? b : 0];
+        if (policy & 1) sib_pick = 0;
         if (adapt) {
             if (!e->sp_n[b][da]) dr = da;
             else if (!e->sp_n[b][1]) dr = 1;
@@ -4527,8 +4532,8 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
                 };
                 auto rate = [&](int d, int s, double ex) {  // the model's rate, moved toward the rate measured with (d, s)
                     const int i = d + KREC * s;
-                    const double c = cost2(d, s), r = ex / (c + missing(d, s) * cap * ex / std::max(1, max_new - out_n)), n = e->sp_nn[i];
-                    return n > 0 ? (n * e->sp_kk[i] / e->sp_tt[i] + 8 * r) / (n + 8) : r;
+                    const double c = cost2(d, s), r = ex / (c + missing(d, s) * cap * ex / std::max(1, max_new - out_n)), n = history.rounds[i];
+                    return n > 0 ? (n * history.tokens[i] / history.seconds[i] + 8 * r) / (n + 8) : r;
                 };
                 // leaves: gamma_k, the chance that the runner-up of depth k is the verified token when the draft is not (prior 0.4, pooled)
                 double gam[KREC + 1];
@@ -4563,6 +4568,11 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
                 if (dr > 0) plain_run = 0;
                 sib_pick = ps >= 0 ? ps : best_s[dr];
             }
+        }
+        if (adapt && (policy & 2) && sib_fixed < 0) {
+            const int limited = tritrun::tail(dr, max_new - out_n, plain_ok);
+            if (limited != dr) sib_pick = 0;
+            dr = limited;
         }
         const bool timed = sprof;
         auto t0 = tnow();
@@ -4624,15 +4634,15 @@ int tr_generate(void* p, const int* prompt, int n, int max_new, const int* eos, 
             }
         }
         const int kept = 1 + a;
-        for (int d = 0; d < KREC * KREC; ++d) { e->sp_kk[d] *= 0.95; e->sp_tt[d] *= 0.95; e->sp_nn[d] *= 0.95; }
+        history.decay(0.95);
         for (int d = 0; d < KREC; ++d) { e->sp_s[d] *= 0.97; e->sp_c[d] *= 0.97; e->lf_s[d] *= 0.97; e->lf_c[d] *= 0.97; }
-        e->sp_kk[dr + KREC * ns] += kept; e->sp_tt[dr + KREC * ns] += t_round; e->sp_nn[dr + KREC * ns] += 1;
+        history.tokens[dr + KREC * ns] += kept; history.seconds[dr + KREC * ns] += t_round; history.rounds[dr + KREC * ns] += 1;
         // what fewer drafts would have kept is known exactly (a chain of d' < dr drafts keeps min(a_chain, d') + 1 tokens): it is
         // credited to (d', no leaves) at that width's round time, so the measured rates of narrower widths stay current although they
         // are not run (on long repetitive text a third draft that is never kept otherwise keeps its share from earlier rounds)
         if (adapt && spec_cf) for (int d2 = 1; d2 < dr; ++d2) {
             const double tc = e->sp_n[b][d2] ? e->sp_t[b][d2] : cost(b, d2) / 0.97;
-            if (tc > 0) { e->sp_kk[d2] += std::min(a_chain, d2) + 1; e->sp_tt[d2] += tc; e->sp_nn[d2] += 1; }
+            if (tc > 0) { history.tokens[d2] += std::min(a_chain, d2) + 1; history.seconds[d2] += tc; history.rounds[d2] += 1; }
         }
         if (a_chain < ns) { e->lf_c[a_chain] += 1; e->lf_s[a_chain] += leaf >= 0; }
         e->commit(K, kept, leaf, pos);
