@@ -6,6 +6,47 @@ int* batch_pos = nullptr;
 float* batch_scratch = nullptr;
 int batch_max_len = 0;
 
+const bool replay_enabled = BatchReplay::enabled();
+BatchReplay replay;
+struct DecodeGraph {
+    cudaGraphExec_t exec = nullptr;
+    ~DecodeGraph() { if (exec) cudaGraphExecDestroy(exec); }
+} decode_graph;
+
+void batch_body(int K, bool with_logits) {
+    auto eager = [&]() { step_body(K, 0, 0); };
+    if (!replay_enabled || !use_graphs || cap_only || g_prof || tns ||
+        verifying_pairs || with_logits || batch_attn_buffers != as_nb) {
+        eager();
+        return;
+    }
+    // Position and slot arrays are refreshed on the stream before replay.
+    // The split count also determines the scratch offset in batch_attention.
+    auto& exec = decode_graph.exec;
+    auto action = replay.select(K, (batch_max_len + asp - 1) / asp, cur, exec != nullptr);
+    if (action == BatchReplay::eager) { eager(); return; }
+    if (action == BatchReplay::capture) {
+        if (exec) { CK(cudaGraphExecDestroy(exec)); exec = nullptr; }
+        cudaGraph_t graph = nullptr;
+        CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        eager();
+        CK(cudaStreamEndCapture(st, &graph));
+        auto status = cudaGraphInstantiate(&exec, graph, 0);
+        CK(cudaGraphDestroy(graph));
+        if (status == cudaErrorMemoryAllocation) {
+            cudaGetLastError();
+            exec = nullptr;
+            eager();
+            return;
+        }
+        CK(status);
+        if (getenv("TR_BATCH_GRAPH_LOG"))
+            fprintf(stderr, "batch graph captured width=%d splits=%d\n", K, replay.parts);
+    }
+    // Never retry a launched graph. It writes recurrent state in place.
+    CK(cudaGraphLaunch(exec, st));
+}
+
 int batch_init(int capacity) {
     if (capacity < 1 || capacity > KMAX || !lengths.empty()) return -1;
     const size_t conv = 3 * QKV, state = 48 * 128 * 128, kv = kv_bytes() / sizeof(float);
@@ -36,7 +77,8 @@ int batch_init(int capacity) {
 }
 
 int batch_step(int K, const int* tokens, const int* slots, const int* positions,
-               int* next, float* logits, bool last_only = false) {
+               int* next, float* logits, bool last_only = false, bool prefix_only = false) {
+    if (prefix_only && (!last_only || logits)) return -1;
     if (!tokens || !slots || !positions || !next || K < 1 || K > kmax) return -1;
     auto updated = lengths;
     const int end = plan_rows(K, tokens, slots, positions, n_vocab, ctx, updated);
@@ -55,7 +97,7 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
             i += n;
         }
     } else {
-        batch_forward(K, tokens, slots, positions, next, logits, end, last_only, last_only);
+        batch_forward(K, tokens, slots, positions, prefix_only ? nullptr : next, logits, end, last_only, last_only);
     }
     lengths.swap(updated);
     if (!pair_lengths.empty()) for (int i = 0; i < K; ++i) pair_lengths[slots[i]] = 0;
@@ -86,11 +128,11 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         }
         embed_upload(tokens, K, positions[0]);
         L.swap(prompt);
-        step_body(K, positions[0], last_only ? 2 : 0);
+        step_body(K, positions[0], last_only && next ? 2 : 0);
         L.swap(prompt);
         if (last_only) {
             sync();
-            next[0] = argmax_tok(am_host[logit_rows(K)-1]);
+            if (next) next[0] = argmax_tok(am_host[logit_rows(K)-1]);
             return;
         }
     } else {
@@ -98,7 +140,7 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         CK(cudaMemcpyAsync(batch_pos, positions, K * sizeof(int), cudaMemcpyHostToDevice, st));
         embed_upload(tokens, K, 0);
         batch_max_len = end;
-        step_body(K, 0, 0);
+        batch_body(K, logits != nullptr);
         batch_max_len = 0;
     }
 

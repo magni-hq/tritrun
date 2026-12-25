@@ -39,3 +39,18 @@ class FixedSweep(unittest.TestCase):
         e.batch_step = lambda *args: [1] * 7
         with self.assertRaisesRegex(ValueError, "row count"):
             check(e, 8, 1024, 3)
+
+
+class PrefixSweep(unittest.TestCase):
+    def test_only_nonfinal_chunks_skip_projection(self):
+        for length in (127, 128, 129, 256, 257, 1024):
+            e = Recorder()
+            e.device_bytes = lambda: 0
+            e.batch_prefix = Mock(side_effect=e.batch_prefill)
+            with redirect_stdout(io.StringIO()):
+                check(e, 8, length, 4, skip_prefix=True)
+            self.assertEqual(e.batch_prefix.call_count, 8*((length-1)//128))
+            for call in e.batch_prefix.call_args_list:
+                tokens, slot, pos = call.args
+                self.assertLess(pos+len(tokens), length)
+                self.assertEqual(len(tokens), 128)

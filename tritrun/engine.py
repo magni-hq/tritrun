@@ -135,6 +135,15 @@ class Engine:
             return list(out)
         return (list(out), scores) if return_ids else scores
 
+    def batch_prefix(self, tokens, slot: int, position: int = 0):
+        """Advance one nonfinal prompt chunk without projecting vocabulary logits."""
+        if not 0 <= slot < getattr(self, "capacity", 0) or not 1 <= len(tokens) <= 128 or not 0 <= position <= self.ctx - len(tokens):
+            raise ValueError("invalid prefix chunk")
+        fn = self.lib.tr_batch_prefix
+        fn.argtypes = self.lib.tr_batch_prefill.argtypes[:-1]
+        if fn(self.h, len(tokens), self._batch_array(tokens), slot, position):
+            raise ValueError("invalid prefix token, position or width")
+
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""
         if not 0 <= slot < getattr(self, "capacity", 0) or not 1 <= len(tokens) <= 128 or not 0 <= position < self.ctx:

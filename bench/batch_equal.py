@@ -6,7 +6,7 @@ from time import perf_counter
 from tritrun.engine import Engine
 
 
-def check(engine, count, prompt_len, output_len, references=None):
+def check(engine, count, prompt_len, output_len, references=None, *, skip_prefix=False):
     prompts = [engine.tok.encode("Write a short story about a lighthouse on island %d. " % i)
                for i in range(count)]
     prompts = [(x * (1 + prompt_len // len(x)))[:prompt_len] for x in prompts]
@@ -30,7 +30,10 @@ def check(engine, count, prompt_len, output_len, references=None):
     ttft = []
     for slot, prompt in enumerate(prompts):
         for pos in range(0, prompt_len, 128):
-            first = engine.batch_prefill(prompt[pos:pos+128], slot, pos)
+            if skip_prefix and pos + 128 < prompt_len:
+                engine.batch_prefix(prompt[pos:pos+128], slot, pos)
+            else:
+                first = engine.batch_prefill(prompt[pos:pos+128], slot, pos)
         streams.append([first])
         ttft.append(perf_counter() - start)
     decode = perf_counter()

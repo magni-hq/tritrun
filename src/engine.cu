@@ -20,6 +20,7 @@
 #include <map>
 #include <type_traits>
 #include "batch_plan.hpp"
+#include "batch_replay.hpp"
 #include "gguf.hpp"
 #ifndef _WIN32
 #include <cuda.h>
@@ -4479,6 +4480,13 @@ int tr_batch_prefill(void* p, int K, const int* tokens, int slot, int pos, int* 
     int slots[KMAX], positions[KMAX];
     for (int i = 0; i < K; ++i) { slots[i] = slot; positions[i] = pos + i; }
     return ((Engine*) p)->batch_step(K, tokens, slots, positions, next, nullptr, true);
+}
+int tr_batch_prefix(void* p, int K, const int* tokens, int slot, int pos) {
+    int unused;
+    if (!p || K < 1 || K > KMAX || pos < 0 || pos > ((Engine*) p)->ctx - K) return -1;
+    int slots[KMAX], positions[KMAX];
+    for (int i = 0; i < K; ++i) { slots[i] = slot; positions[i] = pos + i; }
+    return ((Engine*) p)->batch_step(K, tokens, slots, positions, &unused, nullptr, true, true);
 }
 int tr_vocab(void* p) { return ((Engine*) p)->n_vocab; }
 long long tr_device_bytes(void* p) { return (long long) ((Engine*) p)->dev_bytes; }
