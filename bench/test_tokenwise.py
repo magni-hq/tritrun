@@ -1,4 +1,6 @@
 """Exercise the mixed decode checker without a GPU."""
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 
@@ -7,6 +9,9 @@ from bench.tokenwise import check
 
 class Recorder:
     def __init__(self, fault=None):
+        self.lib = Mock()
+        self.lib.tr_vocab.return_value = 512
+        self.h = 42
         self.history = {}
         self.calls = []
         self.fault = fault
@@ -22,7 +27,11 @@ class Recorder:
             history.append(token)
             rows.append([token, slot, sum(history)])
         ids = list(tokens)
-        logits = np.array(rows, dtype=np.float32)
+        logits = np.zeros((len(rows), 512), dtype=np.float32)
+        logits[:, :3] = rows
+        # Tied maxima let the ID drift tests isolate a change in tie breaking.
+        for delta in (-1, 0, 1):
+            logits[np.arange(len(ids)), np.asarray(ids) + delta] = 32000
         if tokenwise and len(tokens) == 120 and positions[0] == 9:
             if self.fault == "bits":
                 logits[0, 0] = np.nextafter(logits[0, 0], np.float32(0))
@@ -43,7 +52,7 @@ def test_compare_with_single_calls_and_reversed_followup(capsys):
     ]
     calls = iter(engine.calls)
     for width in (8, 32, 64, 128):
-        for repeat in ([2, 7, 8] if width == 8 else [2, 8, 9, width - 1, width]):
+        for repeat in ([1, 2, 7, 8] if width == 8 else [1, 2, 8, 9, width - 1, width]):
             n = width - repeat
             slots = tuple(range(n)) + (n,) * repeat
             positions = (0,) * n + tuple(range(repeat))
@@ -51,8 +60,16 @@ def test_compare_with_single_calls_and_reversed_followup(capsys):
             after = (repeat,) + (1,) * n
             tokens = tuple(range(73, 73 + n)) + tuple(range(19, 19 + repeat))
             next_tokens = tuple(range(205 + n, 204, -1))
+            prefix = []
+            if repeat == 1:
+                positions = tuple(range(7, -1, -1)) + (0,) * (width - 8)
+                after = tuple(p + 1 for p in reversed(positions))
+                prefix = [(False, (s,), (j,), (tokens[s] + j + 1,))
+                          for s in range(7) for j in range(7 - s)]
+                assert [next(calls) for _ in prefix] == prefix
             for s, p, t in zip(slots + follow, positions + after, tokens + next_tokens, strict=True):
                 assert next(calls) == (False, (s,), (p,), (t,))
+            assert [next(calls) for _ in prefix] == prefix
             assert next(calls) == (True, slots, positions, tokens)
             assert next(calls) == (True, follow, after, next_tokens)
     assert not list(calls)
@@ -98,7 +115,6 @@ def test_cli(monkeypatch, capsys):
     import runpy
     import sys
     from pathlib import Path
-    from unittest.mock import Mock
 
     engine = Recorder()
     engine.batch_init = Mock()
@@ -112,3 +128,32 @@ def test_cli(monkeypatch, capsys):
     assert capsys.readouterr().out.splitlines() == [
         f"width {w} matched individual decode calls" for w in (8, 32, 64, 128)
     ]
+
+
+@pytest.mark.parametrize("width", [8, 32, 64, 128])
+def test_last_slot_drift_at_full_occupancy(width):
+    class Broken(Recorder):
+        def batch_step_with_logits(self, tokens, slots, positions, *, tokenwise):
+            ids, scores = super().batch_step_with_logits(tokens, slots, positions, tokenwise=tokenwise)
+            if tokenwise and len(set(slots)) == width and slots[0] == 0:
+                scores[-1, -1] = 1
+            return ids, scores
+
+    with pytest.raises(AssertionError, match=f"width={width} repeat=1 row={width - 1} "):
+        check(Broken(), [width])
+
+
+@pytest.mark.parametrize("fault", ["empty", "truncated", "negative", "outside", "wrong_max"])
+def test_invalid_even_when_both_routes_agree(fault):
+    class Broken(Recorder):
+        def batch_step_with_logits(self, *args, **kwargs):
+            ids, scores = super().batch_step_with_logits(*args, **kwargs)
+            if fault == "empty":
+                return ids, scores[:, :0]
+            if fault == "truncated":
+                return ids, scores[:, :-1]
+            bad = {"negative": -1, "outside": 512, "wrong_max": 0}
+            return [bad[fault]] * len(ids), scores
+
+    with pytest.raises(ValueError, match="invalid result"):
+        check(Broken(), [8])
