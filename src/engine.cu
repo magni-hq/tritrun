@@ -3578,7 +3578,8 @@ static std::vector<float> to_f32(const gguf::Tensor& t) {
     size_t n = 1; for (auto d : t.ne) n *= d;
     std::vector<float> v(n);
     if (t.type == gguf::T_F32) memcpy(v.data(), t.data, n * 4);
-    else if (t.type == gguf::T_F16) for (size_t i = 0; i < n; ++i) { uint16_t h; memcpy(&h, t.data + 2 * i, 2); uint32_t s = (h & 0x8000) << 16, e = (h >> 10) & 31, m = h & 1023, o; if (e == 0) { o = s; if (m) { float f = std::ldexp((float) m, -24); memcpy(&o, &f, 4); o |= s; } } else if (e == 31) o = s | 0x7f800000 | (m << 13); else o = s | ((e + 112) << 23) | (m << 13); memcpy(&v[i], &o, 4); }
+    else if (t.type == gguf::T_F16)
+        for (size_t i = 0; i < n; ++i) v[i] = gguf::read_f16(t.data + 2 * i);
     else throw std::runtime_error("unsupported float tensor type " + t.name);
     return v;
 }
@@ -3911,8 +3912,8 @@ struct Engine {
         const uint8_t* row = t.data + (size_t) tok * 40 * 28;
         float x[D_MODEL];
         for (int g = 0; g < 40; ++g) {
-            const uint8_t* b = row + g * 28; uint16_t h; memcpy(&h, b + 26, 2);
-            float d; { uint32_t s = (h & 0x8000) << 16, e = (h >> 10) & 31, m = h & 1023, o; if (e == 0) o = s; else o = s | ((e + 112) << 23) | (m << 13); memcpy(&d, &o, 4); }
+            const uint8_t* b = row + g * 28;
+            const float d = gguf::read_f16(b + 26);
             for (int i = 0; i < 128; ++i) {
                 int byte, n;
                 if (i < 80) { byte = i & 15; n = i >> 4; } else if (i < 120) { byte = 16 + ((i - 80) & 7); n = (i - 80) >> 3; } else { byte = 24 + ((i - 120) & 1); n = (i - 120) >> 1; }

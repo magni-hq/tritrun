@@ -1,5 +1,6 @@
 // Minimal GGUF v3 reader (mmap). Only what this engine needs: typed metadata, string arrays, tensor table.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -16,6 +17,22 @@ namespace gguf {
 
 enum { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_BF16 = 30 };
 // Fork-private type id of PTQ1_0 (28 bytes per 128 weights) is discovered at load (see engine).
+
+// Decode an unaligned binary16 value, including subnormal PTQ1_0 scales.
+inline float read_f16(const uint8_t* data) {
+    uint16_t h;
+    std::memcpy(&h, data, sizeof(h));
+    const uint32_t sign = uint32_t(h & 0x8000) << 16;
+    const uint32_t exp = (h >> 10) & 31, frac = h & 1023;
+    if (exp == 0) {
+        const float x = std::ldexp(float(frac), -24);
+        return sign ? -x : x;
+    }
+    const uint32_t bits = sign | ((exp == 31 ? 255u : exp + 112) << 23) | (frac << 13);
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
 
 struct Tensor { std::string name; std::vector<int64_t> ne; uint32_t type = 0; uint64_t off = 0; const uint8_t* data = nullptr; };
 
