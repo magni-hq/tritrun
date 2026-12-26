@@ -280,3 +280,89 @@ int main() {
                     e.batch_step.assert_called_once_with([2], [0], [1024])
                 if mode == "cold":
                     lib.tr_batch_mtp_keep.assert_not_called()
+
+    def test_binding_defaults_and_slot_reuse(self):
+        import ctypes
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from tritrun.batch_mtp import BatchMTP
+        lib = Mock()
+        lib.tr_batch_mtp_prefill.return_value = 0
+        e = SimpleNamespace(lib=lib, capacity=3, ctx=8, h=12, _batch_array=list,
+                            batch_step=Mock(return_value=[3]))
+        fixed = BatchMTP(e)
+        self.assertFalse(fixed.adaptive)
+        fixed._draft = Mock(return_value=[[2]])
+        self.assertEqual(fixed.step([1], [0], [1]), [[2]])
+        mtp = BatchMTP(e, adaptive=True)
+        h, i = ctypes.c_void_p, ctypes.c_int
+        p = ctypes.POINTER(i)
+        self.assertEqual(lib.tr_batch_mtp_probe.argtypes,
+                         [h, i, p, p, p, p, ctypes.POINTER(ctypes.c_double)])
+        mtp.off.update([0, 1, 2])
+        mtp.prefill([7], 0)
+        mtp.prefill([7], 1, 3)
+        self.assertEqual(mtp.off, {1, 2})
+        mtp.defer_join(1)
+        self.assertEqual(mtp.prefilling, {0})
+        self.assertEqual(mtp.step([2], [1], [1]), [[3]])
+        self.assertFalse(mtp.prefilling)
+        for positions in ([0, 1], [1, 7]):
+            self.assertRaises(ValueError, mtp.step, [1, 1], [1, 2], positions)
+
+    def test_full_chain_with_different_contexts(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from tritrun.batch_mtp import BatchMTP
+
+        def chain(h, n, tokens, slots, pos, depth, out, counts):
+            self.assertEqual(len(out), 6)
+            out[:] = [1, 2, 3, 4, 5, 6]
+            counts[:] = [3, 2]
+            return 0
+
+        lib = Mock()
+        lib.tr_batch_mtp_chain.side_effect = chain
+        e = SimpleNamespace(lib=lib, capacity=3, ctx=64, h=12, _batch_array=list)
+        mtp = BatchMTP(e, adaptive=True)
+        mtp.prefilling.add(0)
+        mtp.costs[(2, 5, 2)] = c = _Cost()
+        c.plain = 1.
+        with patch('tritrun.batch_mtp.perf_counter', side_effect=[10., 12.]):
+            self.assertEqual(mtp.step_chain([3, 4], [0, 1], [16, 3], 2),
+                             [[1, 2, 3], [4, 5]])
+        self.assertEqual((c.seconds, c.tokens, c.rounds), (2., 5, 1))
+        self.assertFalse(mtp.prefilling)
+
+    def test_gather_checks_handles_width_and_active_context_only(self):
+        import ctypes
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from tritrun.batch_mtp import BatchMTP
+        h, i = ctypes.c_void_p, ctypes.c_int
+        p = ctypes.POINTER(i)
+        for positions in ([1, 32, 16], [16, 32, 1]):
+            lib = Mock()
+            validate = lib.tr_batch_mtp_validate_plain
+            validate.return_value = 0
+            e = SimpleNamespace(lib=lib, capacity=4, ctx=64, h=19, _batch_array=list,
+                                batch_step=Mock(return_value=[4, 5, 6]))
+            mtp = BatchMTP(e, adaptive=True)
+            mtp.off.add(1)
+            args = ([7, 8, 9], [0, 1, 2], positions)
+            validate.return_value = -1
+            self.assertRaises(ValueError, mtp.step, *args)
+            validate.assert_called_once_with(19, 1, [8], [1], [32])
+            self.assertEqual(validate.argtypes, [h, i, p, p, p])
+            mtp.costs[(2, 5, 1)] = c = _Cost()
+            c.plain, c.disabled = 1., True
+            mtp.prefilling.update([0, 2, 3])
+            keep = lib.tr_batch_mtp_keep
+            keep.return_value = 2
+            self.assertRaisesRegex(ValueError, 'mixed history', mtp.step, *args)
+            self.assertEqual(keep.argtypes, [h, i, p, p, p, p, p])
+            self.assertEqual(keep.call_args.args[:5], (19, 3, *args))
+            mtp.defer_join(3)
+            validate.return_value = 0
+            self.assertEqual(mtp.step(*args), [[4], [5], [6]])
+            validate.assert_called_with(19, 3, *args)
