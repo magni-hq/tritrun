@@ -8,6 +8,12 @@ import tritrun.engine as runtime
 
 
 def check(e, prompts, n, depth=1):
+    if type(depth) is not int or not 1 <= depth <= 3:
+        raise ValueError("invalid draft depth")
+    if not prompts or not all(prompts):
+        raise ValueError("need at least one prompt and no empty prompts")
+    if n < 3:
+        raise ValueError("need at least three tokens for draft verification")
     users = len(prompts)
     refs = [e.generate(p, n, 0, [-2])[0] for p in prompts]
     batch = BatchMTP(e)
@@ -17,6 +23,10 @@ def check(e, prompts, n, depth=1):
             first = batch.prefill(prompt[j:j+128], i, j)
         actual.append([first])
     slots = list(range(users))
+    # Count scheduled rows independently of the binding. Depth zero is
+    # ordinary decode. Every row emits one target token plus its kept prefix.
+    by_depth = [0] * 4
+    kept = [0] * 4
     start = perf_counter()
     first_step = True
     while slots:
@@ -37,7 +47,11 @@ def check(e, prompts, n, depth=1):
                     raise AssertionError("stale row accepted")
                 first_step = False
             rows = batch.step_chain(ids, group, pos, draft) if draft else [[x] for x in e.batch_step(ids, group, pos)]
+            if len(rows) != len(group) or any(not 1 <= len(row) <= draft + 1 for row in rows):
+                raise AssertionError("invalid verified rows")
+            by_depth[draft] += len(group)
             for i, row in zip(group, rows):
+                kept[draft] += len(row) - 1
                 actual[i].extend(row)
                 if actual[i] != refs[i][:len(actual[i])]:
                     print(json.dumps(dict(slot=i, reference=refs[i], actual=actual[i])), flush=True)
@@ -46,8 +60,15 @@ def check(e, prompts, n, depth=1):
         slots.reverse()
     if any(len(x) != n for x in actual) or actual != refs:
         raise AssertionError("incomplete streams")
+    drafted = sum(d * count for d, count in enumerate(by_depth))
+    accepted = sum(kept)
+    if (type(batch.drafted) is not int or type(batch.accepted) is not int
+            or (drafted, accepted) != (batch.drafted, batch.accepted)
+            or sum(by_depth) + accepted != users * (n - 1)):
+        raise AssertionError("draft accounting mismatch")
     print(json.dumps(dict(users=users, max_draft=depth, equal=True, reference=refs, actual=actual,
-                          draft_n=batch.drafted, draft_n_accepted=batch.accepted,
+                          draft_n=drafted, draft_n_accepted=accepted, acceptance_rate=accepted / drafted,
+                          by_depth=by_depth, kept=kept,
                           decode_seconds=perf_counter()-start, device_bytes=e.device_bytes())), flush=True)
 
 
@@ -59,6 +80,8 @@ if __name__ == "__main__":
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--depth", type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
+    if min(args.users) < 1:
+        parser.error("need at least one user per batch")
     with open(args.traffic) as f:
         prompts = [json.loads(next(f))["ids"] for _ in range(max(args.users))]
     if args.tokens < 3 or not all(prompts):
