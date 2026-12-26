@@ -108,3 +108,21 @@ def test_tokenwise_logit_row(legacy, monkeypatch):
         full.assert_not_called()
     lib.tr_batch_step.assert_not_called()
     lib.tr_batch_step_row.assert_not_called()
+
+
+def test_tokenwise_row_without_ordinary_row_symbol():
+    engine = Engine.__new__(Engine)
+    engine.h = 7
+    engine.capacity = 1
+
+    def advance(handle, n, tokens, slots, positions, ids, ptr, row):
+        assert n == 1 and row == 0
+        ids[0] = 1
+        ptr[0], ptr[1] = 0.0, 1.0
+        return 0
+
+    engine.lib = SimpleNamespace(tr_batch_step=Mock(argtypes=[]), tr_vocab=Mock(return_value=2),
+                                 tr_batch_step_tokenwise_row=Mock(side_effect=advance))
+    ids, scores = engine.batch_step_with_logit_row([0], [0], [0], 0, tokenwise=True)
+    assert ids == [1] and scores.tolist() == [0.0, 1.0]
+    engine.lib.tr_batch_step.assert_not_called()
