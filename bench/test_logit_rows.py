@@ -88,3 +88,7 @@ def test_first_row_still_uses_single_output():
     assert scores.base.shape == (1, 3)
     lib.tr_batch_step_row.assert_called_once()
     lib.tr_batch_step.assert_not_called()
+    lib.tr_batch_step.return_value = 0
+    full = engine.batch_step_logits([1, 2], [1, 0], [0, 0])
+    assert full.shape == (2, 3)
+    lib.tr_batch_step.assert_called_once()
