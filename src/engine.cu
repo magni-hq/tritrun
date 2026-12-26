@@ -4863,6 +4863,17 @@ int tr_batch_step_row(void* p, int K, const int* tokens, const int* slots, const
     if (!p || !logits || row < 0 || row >= K) return -1;
     return ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits, false, false, row);
 }
+int tr_batch_step_rows(void* p, int K, const int* tokens, const int* slots, const int* positions,
+                       int* next, float* logits, int count, const int* rows) {
+    if (!p || !logits || !rows || K > 128 || count < 1 || count > K) return -1;
+    int offsets[128];
+    std::fill_n(offsets, K, -1);
+    for (int i = 0; i < count; ++i) {
+        if (rows[i] < 0 || rows[i] >= K || (i && rows[i] <= rows[i-1])) return -1;
+        offsets[rows[i]] = i;
+    }
+    return ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits, false, false, -1, offsets);
+}
 int tr_batch_prefill_groups(void* p) {
     return p ? (((Engine*) p)->kmax >= 256 ? 2 : 1) : 0;
 }

@@ -41,7 +41,7 @@ int batch_init(int capacity) {
 }
 
 int batch_step(int K, const int* tokens, const int* slots, const int* positions,
-               int* next, float* logits, bool last_only = false, bool tokenwise = false, int logit_row = -1) {
+               int* next, float* logits, bool last_only = false, bool tokenwise = false, int logit_row = -1, const int* offsets = nullptr) {
     if (tokenwise && (!exact_grid || last_only)) return -2;
     if (!tokens || !slots || !positions || !next || K < 1 || K > 128 || K > kmax) return -1;
     auto updated = lengths;
@@ -57,12 +57,12 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
             const int n = stream_tile(slots + i, K - i, exact_grid ? KMAX : 8);
             const int limit = 1 + *std::max_element(positions + i, positions + i + n);
             batch_forward(n, tokens + i, slots + i, positions + i, next + i,
-                          logits && logit_row < 0 ? logits + (size_t) i * n_vocab : logits,
-                          limit, n > 1 && slots[i] == slots[i+1], false, logit_row, i);
+                          logits && !offsets && logit_row < 0 ? logits + (size_t) i * n_vocab : logits,
+                          limit, n > 1 && slots[i] == slots[i+1], false, logit_row, i, offsets);
             i += n;
         }
     } else {
-        batch_forward(K, tokens, slots, positions, next, logits, end, last_only, last_only, logit_row);
+        batch_forward(K, tokens, slots, positions, next, logits, end, last_only, last_only, logit_row, 0, offsets);
     }
     lengths.swap(updated);
     if (!pair_lengths.empty()) for (int i = 0; i < K; ++i) pair_lengths[slots[i]] = 0;
@@ -71,7 +71,7 @@ int batch_step(int K, const int* tokens, const int* slots, const int* positions,
 
 void batch_forward(int K, const int* tokens, const int* slots, const int* positions,
                    int* next, float* logits, int end, bool single_prompt, bool last_only,
-                   int logit_row = -1, int tile_start = 0) {
+                   int logit_row = -1, int tile_start = 0, const int* offsets = nullptr) {
     if (single_prompt) {
         // A single prompt can reuse the original wide kernels, including their
         // reduction order. Never capture a graph with temporary slot pointers.
@@ -125,6 +125,17 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
             if (local >= 0 && local < n)
                 CK(cudaMemcpyAsync(logits, y_logits + (size_t) local * out.yrows,
                     n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st));
+        } else if (offsets) {
+            // Combine adjacent selected rows within the current projection.
+            for (int j = 0; j < n;) {
+                int dst = offsets[tile_start + i + j];
+                if (dst < 0) { ++j; continue; }
+                int first = j++;
+                while (j < n && offsets[tile_start + i + j] >= 0) ++j;
+                CK(cudaMemcpy2DAsync(logits + (size_t) dst * n_vocab, n_vocab * sizeof(float),
+                    y_logits + (size_t) first * out.yrows, out.yrows * sizeof(float),
+                    n_vocab * sizeof(float), j - first, cudaMemcpyDeviceToHost, st));
+            }
         } else if (logits) CK(cudaMemcpy2DAsync(logits + (size_t) i * n_vocab, n_vocab * sizeof(float),
             y_logits, out.yrows * sizeof(float), n_vocab * sizeof(float), n, cudaMemcpyDeviceToHost, st));
         i += n;
