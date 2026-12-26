@@ -67,10 +67,44 @@ def test_batch_step_default_still_returns_only_scores():
     assert rows.shape == (2, 3)
 
 
-def test_tokenwise_rejects_single_row_before_dispatch():
+@pytest.mark.parametrize("legacy", [False, True])
+def test_tokenwise_logit_row(legacy, monkeypatch):
     engine = Engine.__new__(Engine)
+    engine.h = 7
     engine.capacity = 2
-    engine.lib = SimpleNamespace(tr_batch_step=Mock(), tr_batch_step_row=Mock())
-    with pytest.raises(ValueError, match="ordinary step"):
-        engine._batch_step([1], [0], [0], True, tokenwise=True, row=0)
-    engine.lib.tr_batch_step_row.assert_not_called()
+    lib = engine.lib = SimpleNamespace(tr_batch_step=Mock(argtypes=[]), tr_batch_step_row=Mock(),
+                                       tr_vocab=Mock(return_value=3))
+
+    def advance(handle, n, tokens, slots, positions, ids, ptr, *selected):
+        assert (handle, n, tokens[:], slots[:], positions[:]) == (7, 3, [1, 0, 2], [1, 1, 0], [0, 1, 0])
+        assert selected == (() if legacy else (1,))
+        ids[:] = [2, 1, 0]
+        for i in range(9 if legacy else 3):
+            ptr[i] = i if legacy else i + 3
+        return 0
+
+    args = ([1, 0, 2], [1, 1, 0], [0, 1, 0], 1)
+    with pytest.raises(RuntimeError, match="rebuild"):
+        engine.batch_step_with_logit_row(*args, tokenwise=True)
+    full = lib.tr_batch_step_tokenwise = Mock(side_effect=advance)
+    if not legacy:
+        lib.tr_batch_step_tokenwise_row = Mock(side_effect=advance)
+    step = full if legacy else lib.tr_batch_step_tokenwise_row
+    with monkeypatch.context() as m:
+        alloc = Mock(wraps=np.empty)
+        m.setattr(np, "empty", alloc)
+        ids, scores = engine.batch_step_with_logit_row(*args, tokenwise=True)
+        alloc.assert_called_once_with((3 if legacy else 1, 3), dtype=np.float32)
+    assert ids == [2, 1, 0]
+    np.testing.assert_array_equal(scores, [3, 4, 5])
+    assert step.argtypes == ([] if legacy else [ctypes.c_int])
+    step.side_effect = [-2, -1]
+    with pytest.raises(RuntimeError, match="TR_BATCH_EXACT"):
+        engine.batch_step_with_logit_row(*args, tokenwise=True)
+    with pytest.raises(ValueError, match="invalid batch"):
+        engine.batch_step_with_logit_row(*args, tokenwise=True)
+    assert step.call_count == 3
+    if not legacy:
+        full.assert_not_called()
+    lib.tr_batch_step.assert_not_called()
+    lib.tr_batch_step_row.assert_not_called()

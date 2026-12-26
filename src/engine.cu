@@ -4863,6 +4863,11 @@ int tr_batch_step_row(void* p, int K, const int* tokens, const int* slots, const
     if (!p || !logits || row < 0 || row >= K) return -1;
     return ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits, false, false, row);
 }
+int tr_batch_step_tokenwise_row(void* p, int K, const int* tokens, const int* slots, const int* positions,
+                                int* next, float* logits, int row) {
+    if (!p || !logits || row < 0 || row >= K) return -1;
+    return ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits, false, true, row);
+}
 int tr_batch_prefill_groups(void* p) {
     return p ? (((Engine*) p)->kmax >= 256 ? 2 : 1) : 0;
 }

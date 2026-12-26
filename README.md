@@ -283,7 +283,10 @@ together as one prompt chunk. Chunk size can affect rounding and the next
 token. Keep the same chunk boundaries when comparing to isolated prefill.
 
 For consecutive decode tokens in one slot, pass `tokenwise=True` to
-`batch_step`, `batch_step_logits` or `batch_step_with_logits`. This uses
+`batch_step`, `batch_step_logits`, `batch_step_with_logits` or
+`batch_step_with_logit_row`. The last method returns all greedy IDs and
+one score vector. Older libraries with tokenwise support may copy all
+rows before selecting one. Each method uses
 the decode grid for the whole call, including repeated slots. It requires
 `TR_BATCH_EXACT=1` and an available decode grid. Leave `TR_BATCH_WIDE`
 unset. The option applies to one call and leaves `batch_prefill` unchanged.

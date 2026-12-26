@@ -152,15 +152,20 @@ class Engine:
         """Advance once and return both native greedy IDs and float32 logits."""
         return self._batch_step(tokens, slots, positions, True, return_ids=True, tokenwise=tokenwise)
 
-    def batch_step_with_logit_row(self, tokens, slots, positions, row):
-        """Return native IDs for every token and raw logits for just one input row."""
+    def batch_step_with_logit_row(self, tokens, slots, positions, row, *, tokenwise=False):
+        """Return native IDs for every token and raw logits for just one input row.
+
+        tokenwise=True uses the same decode grid as batch_step(tokenwise=True).
+        Older libraries may transfer the full score matrix for this operation.
+        """
         row = index(row)
         if not 0 <= row < len(tokens):
             raise ValueError("invalid logit row")
-        if not hasattr(self.lib, "tr_batch_step_row"):
-            ids, scores = self.batch_step_with_logits(tokens, slots, positions)
+        name = "tr_batch_step_tokenwise_row" if tokenwise else "tr_batch_step_row"
+        if not hasattr(self.lib, name):
+            ids, scores = self.batch_step_with_logits(tokens, slots, positions, tokenwise=tokenwise)
             return ids, scores[row]
-        ids, scores = self._batch_step(tokens, slots, positions, True, return_ids=True, row=row)
+        ids, scores = self._batch_step(tokens, slots, positions, True, return_ids=True, row=row, tokenwise=tokenwise)
         return ids, scores[0]
 
     def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False, tokenwise=False, row=None):
@@ -170,9 +175,7 @@ class Engine:
         step = self.lib.tr_batch_step
         extra = ()
         if row is not None:
-            if tokenwise:
-                raise ValueError("single logit row requires the ordinary step")
-            step = self.lib.tr_batch_step_row
+            step = self.lib.tr_batch_step_tokenwise_row if tokenwise else self.lib.tr_batch_step_row
             step.argtypes = self.lib.tr_batch_step.argtypes + [ctypes.c_int]
             extra = (row,)
         elif tokenwise:
