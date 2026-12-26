@@ -292,6 +292,7 @@ int main() {
                             batch_step=Mock(return_value=[3]))
         fixed = BatchMTP(e)
         self.assertFalse(fixed.adaptive)
+        self.assertNotIn("argtypes", vars(lib.tr_batch_mtp_probe))
         fixed._draft = Mock(return_value=[[2]])
         self.assertEqual(fixed.step([1], [0], [1]), [[2]])
         mtp = BatchMTP(e, adaptive=True)

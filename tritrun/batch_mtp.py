@@ -112,7 +112,6 @@ class BatchMTP:
                 elif cost.plain:
                     joint = getattr(e.lib, "tr_batch_mtp_keep", None)
                     if joint is not None:
-                        ptr = ctypes.POINTER(ctypes.c_int)
                         joint.argtypes = [ctypes.c_void_p, ctypes.c_int, ptr, ptr, ptr, ptr, ptr]
                         out = (ctypes.c_int * n)()
                         keep = [int(slot not in self.off) for slot in slots]
