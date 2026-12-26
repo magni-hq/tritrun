@@ -3034,17 +3034,19 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
     const int g0 = part * G / parts, g1 = (part + 1) * G / parts;        // (32-bit: partitions x groups < 2^15)
     const int rowb = blockIdx.x * 256 * RT, wrow = rowb + wp * 32 * RT;             // rows of this warp: wrow + 32 j + lane
     const u32* Wc = W + (size_t) (rowb / CH) * G * 7 * CH + (wrow % CH) + lane;
+    constexpr bool Direct = (Shape == 1 || Shape == 2) && !Partial && Tiles == 2;
+    const int fragment = tq * CH + gq - lane;
     u32 w[RT][7];
     {
         const u32* Wg_ = Wc + (size_t) g0 * 7 * CH;
 #pragma unroll
         for (int j = 0; j < RT; ++j)
 #pragma unroll
-            for (int q = 0; q < 7; ++q) w[j][q] = Wg_[q * CH + 32 * j];
+            for (int q = 0; q < 7; ++q) w[j][q] = Wg_[Direct && q < 4 ? fragment + 8 * q : q * CH + 32 * j];
     }
     pdl_wait();                                                 // the first weights are requested before the previous kernel is done
     // A nested unrolled loop changes the narrow scale loads on Blackwell.
-    constexpr bool Transpose = (Shaped && Tiles == 1) || Shape == 5;
+    constexpr bool Transpose = Direct || (Shaped && Tiles == 1) || Shape == 5;
     // Defer the inverse on specialized packed projections to keep it out of the fragment loop.
     float early[Tiles][2];
     if constexpr (Shape == 0) {
@@ -3109,7 +3111,15 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
             const bool more = g + 1 < g1;
             u32 lo[RT][4], hi[RT][4], l2[RT][4], c6[RT];
             float dhv[RT];
-            if constexpr (Transpose) {
+            if constexpr (Direct) {
+                static_assert(RT == 1 && Shaped && Packed);
+                __syncwarp();  // finish reading the previous group's last fragment
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    lo[0][r] = w[0][r] & 0x00FF00FFu;
+                    hi[0][r] = (w[0][r] >> 8) & 0x00FF00FFu;
+                }
+            } else if constexpr (Transpose) {
                 // Exchange bytes 0..15 once before decoding five planes in fragment order.
                 __syncwarp();
 #pragma unroll
@@ -3133,7 +3143,7 @@ __global__ __launch_bounds__(256, 2) void mvm_mma_kernel(const u32* W, const sig
 #pragma unroll
                 for (int j = 0; j < RT; ++j)
 #pragma unroll
-                    for (int q = 0; q < 4; ++q) w[j][q] = Wn[q * CH + 32 * j];
+                    for (int q = 0; q < 4; ++q) w[j][q] = Wn[Direct ? fragment + 8 * q : q * CH + 32 * j];
             }
             float fp[Tiles][RT][2][4];
             uint4 bv[Tiles]; float4 dv[Tiles]; int4 mv[Tiles];
