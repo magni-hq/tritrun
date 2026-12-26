@@ -41,7 +41,7 @@ def test_compact_logits(legacy, selected, monkeypatch):
     engine.lib = lib
     engine.batch_init(width)
     run = engine.batch_step_with_logit_rows
-    for bad in ([], [-1], [128], [0, 128], [2, 2], [4, 2], range(129), [0, 2**32]):
+    for bad in ([], [-1], [-1, 1], [128], [0, 128], [2, 2], [4, 2], range(129), [0, 2**32]):
         with pytest.raises(ValueError):
             run(*args, bad)
     with pytest.raises(TypeError):
@@ -65,4 +65,26 @@ def test_compact_logits(legacy, selected, monkeypatch):
     lib.tr_batch_step_rows.return_value = -1
     with pytest.raises(ValueError):
         run(*args, selected)
+    lib.tr_batch_step.assert_not_called()
+
+
+def test_reject_oversized_iterator_before_step():
+    engine = Engine.__new__(Engine)
+    rows = iter(range(130))
+    with pytest.raises(ValueError, match="distinct increasing"):
+        engine.batch_step_with_logit_rows(range(129), range(129), [0]*129, rows)
+    assert next(rows) == 129
+
+
+def test_first_row_still_uses_single_output():
+    engine = Engine.__new__(Engine)
+    engine.h = 1
+    engine.capacity = 2
+    lib = SimpleNamespace(tr_vocab=Mock(return_value=3), tr_batch_step=Mock(argtypes=[]),
+                          tr_batch_step_row=Mock(return_value=0))
+    engine.lib = lib
+    ids, scores = engine.batch_step_with_logit_row([1, 2], [1, 0], [0, 0], 0)
+    assert ids == [0, 0]
+    assert scores.base.shape == (1, 3)
+    lib.tr_batch_step_row.assert_called_once()
     lib.tr_batch_step.assert_not_called()
