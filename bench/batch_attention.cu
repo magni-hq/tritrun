@@ -1,9 +1,11 @@
 // nvcc -O3 --use_fast_math -std=c++17 -arch=sm_90 bench/batch_attention.cu -o check
-// ./check [rows=8] [context=1024] [prompt_rows=1] [iterations=30] [active=context]
+// ./check [rows=8] [context=1024] [prompt_rows=1] [iterations=30] [active=context] [--short-decodes]
+// --short-decodes places decoders at 1024, 1025, ... before the final prompt chunk.
 // TR_BATCH_EXACT=1 checks each packed row against a separate decode.
 // Synthetic projections, no weights required. TR_KV8=0/1 selects the cache.
 #include "../src/engine.cu"
 #include <random>
+#include <cstring>
 
 // Distinct, reproducible histories reveal wrong-slot and off-by-one reads.
 // Q8 stores its half scales after all four heads in each slot.
@@ -56,6 +58,10 @@ int main(int argc, char** argv) {
     const int active = argc > 5 ? atoi(argv[5]) : ctx;
     if (active < 256 || active > ctx) return 2;
     if (K < 1 || K > KMAX || ctx < 256 || ctx % 32 || prompt < 1 || prompt > K || reps < 1) return 2;
+    const bool short_decodes = argc == 7 && std::strcmp(argv[6], "--short-decodes") == 0;
+    if (argc > 6 && !short_decodes) return 2;
+    // The last decoder at 1024 + K - prompt - 1 must precede active - prompt.
+    if (short_decodes && (prompt == K || active < 1024 + K)) return 2;
     Engine e;
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, 0));
@@ -75,7 +81,9 @@ int main(int argc, char** argv) {
     const int edges[] = {0, 1, 31, 32, 33, 127, 255};
     for (int r = 0; r < K; ++r) {
         slots[r] = std::max(0, users-1-r);
-        pos[r] = r >= users-1 ? active-K+r : (K == 8 && r < 7 ? edges[r] : active-1-r);
+        if (r >= users-1) pos[r] = active-K+r;
+        else if (short_decodes) pos[r] = 1024+r;
+        else pos[r] = K == 8 && r < 7 ? edges[r] : active-1-r;
     }
     int *ds = upload(slots), *dp = upload(pos);
     std::mt19937 rng(42);
@@ -173,8 +181,8 @@ int main(int argc, char** argv) {
             float ms;
             CK(cudaEventElapsedTime(&ms,a,b));
             printf("{\"device\":\"%s\",\"rows\":%d,\"prompt_rows\":%d,\"ctx\":%d,\"kv8\":%d,"
-                   "\"active\":%d,\"narrow\":%d,\"split\":%d,\"buffers\":%d,\"block\":%d,\"trial\":%d,\"exact\":true,\"us\":%.3f}\n",
-                   prop.name,K,prompt,ctx,(int)e.kv8,active,(int)narrow,e.asp,buffers,block,trial,ms*1000/reps);
+                   "\"active\":%d,%s\"narrow\":%d,\"split\":%d,\"buffers\":%d,\"block\":%d,\"trial\":%d,\"exact\":true,\"us\":%.3f}\n",
+                   prop.name,K,prompt,ctx,(int)e.kv8,active,short_decodes ? "\"decode_start\":1024," : "",(int)narrow,e.asp,buffers,block,trial,ms*1000/reps);
         }
     }
 }
