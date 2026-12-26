@@ -173,7 +173,7 @@ __device__ __forceinline__ int plane_slot(int e) {
 
 template <int GRP, bool Packed = false, bool Partial = false>                                              // GRP: see part_sum
 __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int mode) {
-    __shared__ float s[1024];
+    alignas(Packed ? 16 : 4) __shared__ float s[1024];
     const int k = blockIdx.y, seg = blockIdx.x, tid = threadIdx.x;
     const int base = seg * 1024;
     float sg[4], wn[4];                                         // constants, read before waiting for the predecessor
@@ -265,23 +265,37 @@ __global__ __launch_bounds__(256) void prep_kernel(const PrepArgs a, const int m
     for (int i = 0; i < 4; ++i) v[i] *= sg[i];
     // radix-4 Hadamard, high address bits first, so every thread ends with 4 consecutive elements
 #define HAD4(v) { const float a0_ = v[0] + v[1], a1_ = v[0] - v[1], a2_ = v[2] + v[3], a3_ = v[2] - v[3]; v[0] = a0_ + a2_; v[1] = a1_ + a3_; v[2] = a0_ - a2_; v[3] = a1_ - a3_; }
+    // XOR address bits 4..6 into bank bits 2..4 for packed rotations.
+    // This keeps each group of four floats aligned for the final read.
+    auto slot = [](int x) { return Packed ? x ^ ((x >> 2) & 28) : x; };
+    // The base has zeros at the two radix positions, so XOR combines
+    // the independently mapped fields without carry.
+    auto addr = [=](int b, int offset) {
+        if constexpr (Packed) return slot(b) ^ slot(offset);
+        else return b + offset;
+    };
     HAD4(v)
 #pragma unroll
-    for (int i = 0; i < 4; ++i) s[tid + 256 * i] = v[i];
+    for (int i = 0; i < 4; ++i) s[slot(tid + 256 * i)] = v[i];
     __syncthreads();
 #pragma unroll
-    for (int sh = 6; sh >= 0; sh -= 2) {
+    for (int sh = 6; sh >= (Packed ? 2 : 0); sh -= 2) {
         const int b = ((tid >> sh) << (sh + 2)) | (tid & ((1 << sh) - 1));
 #pragma unroll
-        for (int i = 0; i < 4; ++i) v[i] = s[b + (i << sh)];
+        for (int i = 0; i < 4; ++i) v[i] = s[addr(b, i << sh)];
         HAD4(v)
         if (sh) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) s[b + (i << sh)] = v[i];
+            for (int i = 0; i < 4; ++i) s[addr(b, i << sh)] = v[i];
             // From shift four onward each warp owns the same 128 elements.
             if (Packed && sh <= 4) __syncwarp();
             else __syncthreads();
         }
+    }
+    if constexpr (Packed) {
+        const float4 tail = *reinterpret_cast<const float4*>(s + slot(4 * tid));
+        v[0] = tail.x; v[1] = tail.y; v[2] = tail.z; v[3] = tail.w;
+        HAD4(v)
     }
     // elements 4 tid .. 4 tid + 3; 8 threads share one 32-element quantisation block
     float m = 0;
