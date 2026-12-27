@@ -13,9 +13,11 @@ def stub_library(monkeypatch):
     lib = SimpleNamespace(tr_load=Mock(return_value=2**40 + 7), tr_generate=Mock(), tr_device_bytes=Mock())
     monkeypatch.setattr("tritrun.engine.read_meta", lambda path: {})
     monkeypatch.setattr("tritrun.engine.Tokenizer", Mock())
-    cdll = ctypes.CDLL
-    monkeypatch.setattr(ctypes, "CDLL", lambda path: cdll(None) if path is None else lib)
-    return lib
+    process = ctypes.CDLL(None)
+    monkeypatch.setattr(ctypes, "CDLL", lambda path: process if path is None else lib)
+    yield lib
+    assert process.getenv.argtypes == [ctypes.c_char_p]
+    assert process.getenv.restype is ctypes.c_char_p
 
 
 @pytest.mark.parametrize("setting", [None, "32"])
