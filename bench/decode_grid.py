@@ -41,7 +41,14 @@ def check_mixed_ids(engine, prompts, expected):
 
         slots = list(range(width))
         if tick % 2:
-            slots.reverse()
+            # Permute within each group so a physical row changes slots
+            # without inheriting the previous row's position.
+            for start in range(3):
+                group_slots = slots[start::3]
+                # Avoid cancelling the one-slot prompt rotation when
+                # there are enough slots to move two in either direction.
+                shift = 2 if len(group_slots) >= 4 else 1
+                slots[start::3] = group_slots[shift:] + group_slots[:shift]
         ids = engine.batch_step([tokens[s] for s in slots], slots, [positions[s] for s in slots])
         if ids != [expected[owners[s]][positions[s]] for s in slots]:
             raise AssertionError(f"mixed ID mismatch at width {width}, tick {tick}")
