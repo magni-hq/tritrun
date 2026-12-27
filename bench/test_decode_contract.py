@@ -243,6 +243,8 @@ class SameID(Recorder):
             self.widths.add(len(slots))
             if self.fault == "swap":
                 scores[[0, -1]] = scores[[-1, 0]]
+            if self.fault == "last row":
+                scores[-1, -1] = 1
             if self.fault == "wrong ID":
                 ids[-1] -= 1
             if self.fault == "nonfinite":
@@ -262,6 +264,7 @@ def test_mixed_logits(users, capsys):
 
 @pytest.mark.parametrize("fault,message", [
     ("swap", "mixed logits at width 8, tick 2, slot 0, position 2"),
+    ("last row", "mixed logits at width 8, tick 2, slot 7, position 1"),
     ("wrong ID", "mixed ID mismatch at width 8, tick 2"),
     ("nonfinite", "nonfinite logits"), ("truncate", "8 x 1024 float32"),
 ])
