@@ -118,10 +118,13 @@ def check(engine, users=128, *, all_ids=False, mixed_ids=False):
         # Keep tokens paired with their slots when rotating the next call.
         for width in range(users, 7, -1):
             slots = list(reversed(range(width)))
-            tokens = [prompts[i] for i in slots]
+            # Decrease the prompt offset as the reversed slot list shrinks.
+            # Increasing it would keep most output rows on the same prompt.
+            owners = [(slot + width - 1) % users for slot in range(width)]
+            tokens = [prompts[owners[i]] for i in slots]
             for pos in range(steps):
                 ids = engine.batch_step(tokens, slots, [pos] * width)
-                if ids != [expected[i][pos] for i in slots]:
+                if ids != [expected[owners[i]][pos] for i in slots]:
                     raise AssertionError(f"ID-only mismatch at width {width}, position {pos}")
                 slots = slots[1:] + slots[:1]
                 tokens = ids[1:] + ids[:1]
@@ -131,6 +134,8 @@ def check(engine, users=128, *, all_ids=False, mixed_ids=False):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
+    parser.add_argument("--ctx", type=int, choices=(256, 512, 1536), default=1536,
+                        help="allocated context per slot for this short correctness check")
     parser.add_argument("--users", type=int, default=128, help="maximum width and allocated slots")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--mixed-ids", action="store_true",
@@ -144,7 +149,7 @@ def main(argv=None):
         parser.error("--users must be in 1..128")
     if os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE", "0") != "0":
         parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset or set it to 0")
-    engine = Engine(args.model, ctx=1536, mtp=False)
+    engine = Engine(args.model, ctx=args.ctx, mtp=False)
     engine.batch_init(args.users)
     check(engine, args.users, all_ids=args.all_ids, mixed_ids=args.mixed_ids)
 

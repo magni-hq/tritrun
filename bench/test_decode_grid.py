@@ -84,7 +84,11 @@ class ServingRecorder(Recorder):
         width = len(slots)
         pos = positions[0]
         assert positions == [pos] * width
-        assert tokens == [101 + i + pos for i in slots]
+        if pos == 0:
+            assert len(set(tokens)) == width
+            assert all(t != self.state[s][0] for t, s in zip(tokens, slots))
+        else:
+            assert tokens == [self.state[s][0] + pos for s in slots]
         assert sorted(slots) == list(range(width))
         assert slots[0] == (width - 1 - pos) % width
         self.calls.append((width, pos))
@@ -109,6 +113,37 @@ def test_serving_fault_between_tile_boundaries(fault):
     engine = ServingRecorder(fault)
     with pytest.raises(AssertionError, match="ID-only mismatch at width 65, position 2"):
         check(engine, 66, all_ids=True)
+
+
+def test_prompt_ownership_across_widths():
+    class Owners(ServingRecorder):
+        def batch_step(self, tokens, slots, positions):
+            if positions[0] == 0:
+                # Rotate the preceding full owner list one place to the right.
+                self.prompts = self.prompts[-1:] + self.prompts[:-1]
+                assert tokens == [self.prompts[s] for s in slots]
+            return super().batch_step(tokens, slots, positions)
+
+    engine = Owners()
+    engine.prompts = list(range(101, 118))
+    check(engine, 17, all_ids=True)
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("row", [0, 63, 64])
+def test_previous_width_output_row(position, row):
+    class StaleRow(ServingRecorder):
+        def batch_step(self, tokens, slots, positions):
+            ids = super().batch_step(tokens, slots, positions)
+            if positions[0] == position:
+                if len(ids) == 66:
+                    self.previous = ids[row]
+                elif len(ids) == 65:
+                    ids[row] = self.previous
+            return ids
+
+    with pytest.raises(AssertionError, match=f"ID-only mismatch at width 65, position {position}"):
+        check(StaleRow(), 66, all_ids=True)
 
 
 def test_no_empty_serving_sweep():
