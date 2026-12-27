@@ -84,7 +84,11 @@ class ServingRecorder(Recorder):
         width = len(slots)
         pos = positions[0]
         assert positions == [pos] * width
-        assert tokens == [101 + i + pos for i in slots]
+        if pos == 0:
+            assert len(set(tokens)) == width
+            assert all(t != self.state[s][0] for t, s in zip(tokens, slots))
+        else:
+            assert tokens == [self.state[s][0] + pos for s in slots]
         assert sorted(slots) == list(range(width))
         assert slots[0] == (width - 1 - pos) % width
         self.calls.append((width, pos))

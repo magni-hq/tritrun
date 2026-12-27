@@ -80,10 +80,13 @@ def check(engine, users=128, *, all_ids=False):
         # Keep tokens paired with their slots when rotating the next call.
         for width in range(users, 7, -1):
             slots = list(reversed(range(width)))
-            tokens = [prompts[i] for i in slots]
+            # Change each slot's prompt on reuse, including the transition
+            # from the full-width logits pass, so stale KV can affect IDs.
+            owners = [(slot + users - width + 1) % users for slot in range(width)]
+            tokens = [prompts[owners[i]] for i in slots]
             for pos in range(steps):
                 ids = engine.batch_step(tokens, slots, [pos] * width)
-                if ids != [expected[i][pos] for i in slots]:
+                if ids != [expected[owners[i]][pos] for i in slots]:
                     raise AssertionError(f"ID-only mismatch at width {width}, position {pos}")
                 slots = slots[1:] + slots[:1]
                 tokens = ids[1:] + ids[:1]
