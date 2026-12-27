@@ -79,10 +79,22 @@ class Engine:
         L.tr_device_bytes.restype = ctypes.c_longlong
         L.tr_device_bytes.argtypes = [ctypes.c_void_p]
         self.ctx = ctx
+        # Keep the load setting for callers using libraries without a width query.
+        self.batch_load_env = os.getenv("TR_LOWVRAM")
         self.h = L.tr_load(gguf_path.encode(), ctx, 1 if mtp else 0)
         if not self.h:
             raise RuntimeError("tr_load failed")
         self.tok = Tokenizer(gguf_path, meta)
+
+    @property
+    def batch_step_width(self) -> Optional[int]:
+        """Maximum rows per batch_step on this engine, or None for older libraries."""
+        query = getattr(self.lib, "tr_batch_step_width", None)
+        if query is None:
+            return None
+        query.argtypes = [ctypes.c_void_p]
+        query.restype = ctypes.c_int
+        return query(self.h)
 
     @property
     def batch_prefill_groups(self) -> int:

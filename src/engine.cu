@@ -4847,6 +4847,9 @@ int tr_batch_set_eog(void* p, int slot, const int* ids, int n) {
     return e->batch_eog[slot].set(ids, n, e->n_vocab) ? 0 : -1;
 }
 
+int tr_batch_step_width(void* p) {
+    return p ? std::min(128, ((Engine*) p)->kmax) : 0;
+}
 int tr_batch_init(void* p, int capacity) {
     return p ? ((Engine*) p)->batch_init(capacity) : -1;
 }
