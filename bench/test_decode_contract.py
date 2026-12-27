@@ -126,3 +126,101 @@ def test_wrong_id(mode, reason, delta):
 
     with pytest.raises(AssertionError, match=reason):
         grid.check(Corrupt(), 8, **({mode: True} if mode else {}))
+
+
+@pytest.mark.parametrize("phase", ["probe", "shared", "single", "batched"])
+def test_nonfinite_at_each_stage(phase):
+    class Broken(Recorder):
+        generating = False
+
+        def generate(self, *args):
+            self.generating = True
+            return super().generate(*args)
+
+        def batch_step_logits(self, *args, tokenwise=False):
+            scores = super().batch_step_logits(*args, tokenwise=tokenwise)
+            stage = "probe" if tokenwise else "single" if self.generating else "shared"
+            if stage == phase:
+                scores[-1, -1] = np.inf
+            return scores
+
+        def batch_step_with_logits(self, *args):
+            ids, scores = super().batch_step_with_logits(*args)
+            if phase == "batched":
+                scores[-1, -1] = np.inf
+            return ids, scores
+
+    with pytest.raises(AssertionError, match="nonfinite logits"):
+        grid.check(Broken(), 8)
+
+
+def test_mixed_reset_order():
+    # A stride larger than the user count keeps different positions distinct.
+    # Values encode the original prompt in the low byte, position in the high.
+    class Trace(Recorder):
+        def generate(self, prompt, steps, drafts, eos):
+            return [prompt[0] + 256 * i for i in range(1, steps + 1)], {}
+
+        def advance(self, tokens, slots, positions):
+            _, scores = super().advance(tokens, slots, positions)
+            return [token + 256 for token in tokens], scores
+
+        def batch_step(self, tokens, slots, positions):
+            assert len(set(tokens)) == len(slots)
+            assert [t // 256 for t in tokens] == positions
+            calls.append((slots, [t % 256 for t in tokens]))
+            return self.advance(tokens, slots, positions)[0]
+
+    calls = []
+    grid.check(Trace(), 9, mixed_ids=True)
+    # Nine slots exercise each restart group once and then retire slot eight.
+    assert calls == [
+        (list(range(9)), [102, 103, 104, 105, 106, 107, 108, 109, 101]),
+        (list(range(8, -1, -1)), [101, 103, 108, 107, 109, 105, 104, 106, 102]),
+        (list(range(9)), [102, 106, 107, 105, 109, 101, 108, 103, 104]),
+        (list(range(7, -1, -1)), [103, 102, 101, 109, 108, 107, 106, 105]),
+    ]
+
+
+def test_default_width_and_logit_rotation():
+    class Rotation(Recorder):
+        def batch_step_with_logits(self, tokens, slots, positions):
+            width = len(slots)
+            pos = positions[0]
+            assert slots == [(width - 1 - pos - r) % width for r in range(width)]
+            if width == 8 and pos == 0:
+                assert tokens == list(range(116, 108, -1))
+            return super().batch_step_with_logits(tokens, slots, positions)
+
+    engine = Rotation()
+    grid.check(engine)
+    assert max(engine.widths) == 128
+
+
+@pytest.mark.parametrize("mode,final", [("mixed_ids", "mixed ID"), ("all_ids", "ID-only")])
+def test_progress_flushed(monkeypatch, mode, final):
+    from bench.test_decode_grid import ServingRecorder
+
+    output = Mock()
+    monkeypatch.setattr(grid, "print", output, raising=False)
+    engine = ServingRecorder()
+    if mode == "mixed_ids":
+        engine.batch_step = lambda *a: engine.advance(*a)[0]
+    grid.check(engine, 8, **{mode: True})
+    assert output.call_args_list == [
+        *(call(f"{w} rows match one-row logits", flush=True) for w in (1, 7, 8)),
+        *(call(f"{w} distinct streams match single IDs and one-row logits", flush=True)
+          for w in (1, 7, 8)),
+        call(f"{final} widths 8..8 match single runs", flush=True),
+    ]
+
+
+def test_script_entrypoint(monkeypatch, capsys):
+    import runpy
+    import sys
+
+    monkeypatch.setattr(sys, "argv", [grid.__file__, "--help"])
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(grid.__file__, run_name="__main__")
+    assert exc.value.code == 0
+    assert "--mixed-ids" in capsys.readouterr().out
