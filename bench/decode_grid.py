@@ -96,6 +96,8 @@ def check(engine, users=128, *, all_ids=False):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
+    parser.add_argument("--ctx", type=int, choices=(256, 512, 1536), default=1536,
+                        help="allocated context per slot for this short correctness check")
     parser.add_argument("--users", type=int, default=128, help="maximum width and allocated slots")
     parser.add_argument("--all-ids", action="store_true",
                         help="also compare ID-only decode at every width from 8 to --users")
@@ -106,7 +108,7 @@ def main(argv=None):
         parser.error("--users must be in 1..128")
     if os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE", "0") != "0":
         parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset or set it to 0")
-    engine = Engine(args.model, ctx=1536, mtp=False)
+    engine = Engine(args.model, ctx=args.ctx, mtp=False)
     engine.batch_init(args.users)
     check(engine, args.users, all_ids=args.all_ids)
 
