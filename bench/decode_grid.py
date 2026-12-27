@@ -5,6 +5,7 @@ Compare distinct rotating streams with independent greedy runs.
 Add --all-ids to check the ID-only path at every width from 8 to --users.
 Use --mixed-ids instead to mix starts and continuations at every width.
 Use --mixed-logits to check both IDs and every logit for that mixed schedule.
+Use --resume-logits to check inactive slots after alternating sparse steps.
 See ragged_equal.py for independent prompts and mixed prompt tails.
 """
 import argparse
@@ -71,8 +72,34 @@ def check_mixed_ids(engine, prompts, expected, *, isolated=None):
     print(f"{label} widths 8..{users} match single runs", flush=True)
 
 
-def check(engine, users=128, *, all_ids=False, mixed_ids=False, mixed_logits=False):
-    modes = (mixed_ids, mixed_logits, all_ids)
+def check_resume(engine, prompts, expected, isolated):
+    # Alternating halves leave holes below the largest active slot. Each
+    # half must survive the other's writes, including when all slots rejoin.
+    users = len(prompts)
+    slots = list(range(users))
+    descending = slots[::-1]
+    # The preceding full-width pass assigned prompt i to slot i. Move
+    # every prompt so a missed reset cannot reuse the same history.
+    owners = slots[1:] + slots[:1]
+    tokens = [prompts[i] for i in owners]
+    for pos, active in ((0, slots), (1, descending[::2]), (1, descending[1::2]),
+                        (2, slots[1:] + slots[:1])):
+        ids, scores = engine.batch_step_with_logits(
+            [tokens[s] for s in active], active, [pos] * len(active))
+        validate(scores, len(active), isolated.shape[2])
+        if ids != [expected[owners[s]][pos] for s in active]:
+            raise AssertionError(f"resume ID mismatch at position {pos}, slots {active}")
+        for row, slot in enumerate(active):
+            np.testing.assert_array_equal(
+                scores[row], isolated[owners[slot], pos],
+                err_msg=f"resume logits at slot {slot}, position {pos}",
+            )
+            tokens[slot] = ids[row]
+    print(f"{users} resumed streams match single IDs and logits", flush=True)
+
+
+def check(engine, users=128, *, all_ids=False, mixed_ids=False, mixed_logits=False, resume_logits=False):
+    modes = (mixed_ids, mixed_logits, resume_logits, all_ids)
     if sum(modes) > 1:
         raise ValueError("choose only one sweep for these users")
     if any(modes) and users < 8:
@@ -132,6 +159,9 @@ def check(engine, users=128, *, all_ids=False, mixed_ids=False, mixed_logits=Fal
             slots = slots[-1:] + slots[:-1]
         print(f"{width} distinct streams match single IDs and one-row logits", flush=True)
 
+    if resume_logits:
+        check_resume(engine, prompts, expected, isolated)
+
     if mixed_ids or mixed_logits:
         check_mixed_ids(engine, prompts, expected, isolated=isolated if mixed_logits else None)
 
@@ -160,6 +190,8 @@ def main(argv=None):
                         help="allocated context per slot for this short correctness check")
     parser.add_argument("--users", type=int, default=128, help="maximum width and allocated slots")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--resume-logits", action="store_true",
+                      help="pause alternating slots, then compare IDs and full logits after rejoining")
     mode.add_argument("--mixed-logits", action="store_true",
                       help="compare full logits and IDs for mixed starts and continuations")
     mode.add_argument("--mixed-ids", action="store_true",
@@ -167,7 +199,7 @@ def main(argv=None):
     mode.add_argument("--all-ids", action="store_true",
                       help="also compare ID-only decode at every width from 8 to --users")
     args = parser.parse_args(argv)
-    if any((args.all_ids, args.mixed_ids, args.mixed_logits)) and args.users < 8:
+    if any((args.all_ids, args.mixed_ids, args.mixed_logits, args.resume_logits)) and args.users < 8:
         parser.error("ID sweeps need at least 8 users")
     if not 1 <= args.users <= 128:
         parser.error("--users must be in 1..128")
@@ -175,7 +207,8 @@ def main(argv=None):
         parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset or set it to 0")
     engine = Engine(args.model, ctx=args.ctx, mtp=False)
     engine.batch_init(args.users)
-    check(engine, args.users, all_ids=args.all_ids, mixed_ids=args.mixed_ids, mixed_logits=args.mixed_logits)
+    check(engine, args.users, all_ids=args.all_ids, mixed_ids=args.mixed_ids,
+          mixed_logits=args.mixed_logits, resume_logits=args.resume_logits)
 
 
 if __name__ == "__main__":

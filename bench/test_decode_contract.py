@@ -67,7 +67,8 @@ def test_cli_dispatch(loader, monkeypatch, args, users, all_ids, mixed_ids):
     grid.main(["model", *args])
     loader.assert_called_once_with("model", ctx=1536, mtp=False)
     loader.return_value.batch_init.assert_called_once_with(users)
-    check.assert_called_once_with(loader.return_value, users, all_ids=all_ids, mixed_ids=mixed_ids, mixed_logits=False)
+    check.assert_called_once_with(loader.return_value, users, all_ids=all_ids, mixed_ids=mixed_ids,
+                                  mixed_logits=False, resume_logits=False)
 
 
 def test_probe_and_single_runs():
@@ -282,4 +283,18 @@ def test_mixed_logits_cli(loader, monkeypatch):
         assert err.value.code == 2
     loader.assert_not_called()
     grid.main(["model", "--mixed-logits", "--users", "8"])
-    check.assert_called_once_with(loader.return_value, 8, all_ids=False, mixed_ids=False, mixed_logits=True)
+    check.assert_called_once_with(loader.return_value, 8, all_ids=False, mixed_ids=False,
+                                  mixed_logits=True, resume_logits=False)
+
+
+def test_resume_logits_cli(loader, monkeypatch):
+    check = Mock()
+    monkeypatch.setattr(grid, "check", check)
+    for other in (["--users", "7"], ["--mixed-ids"], ["--mixed-logits"], ["--all-ids"]):
+        with pytest.raises(SystemExit) as err:
+            grid.main(["model", "--resume-logits", *other])
+        assert err.value.code == 2
+    loader.assert_not_called()
+    grid.main(["model", "--resume-logits", "--users", "8"])
+    check.assert_called_once_with(loader.return_value, 8, all_ids=False, mixed_ids=False,
+                                  mixed_logits=False, resume_logits=True)
