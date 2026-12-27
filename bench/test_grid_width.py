@@ -1,10 +1,12 @@
 """Width admission should happen before model loading on both grid CLIs."""
+import argparse
 import os
 from unittest.mock import Mock
 
 import pytest
 
 from bench import decode_grid, paired_grid
+from bench.grid_width import check_width
 
 
 @pytest.mark.parametrize("module,flag", [(decode_grid, "--users"), (paired_grid, "--slots")])
@@ -62,3 +64,22 @@ def test_native_only_flag(monkeypatch, capsys, module, name, raw):
             os.putenv(name, os.environ[name])
         else:
             os.unsetenv(name)
+
+
+@pytest.mark.parametrize("raw,width", [("0", 32), ("1", 32), ("2", 16), ("0000000096", 96)])
+def test_width_boundary(monkeypatch, capsys, raw, width):
+    monkeypatch.setenv("TR_LOWVRAM", raw)
+    parser = argparse.ArgumentParser()
+    check_width(parser, width, "--users")
+    with pytest.raises(SystemExit) as exc:
+        check_width(parser, width + 1, "--users")
+    assert exc.value.code == 2
+    assert "TR_LOWVRAM limits the step width below --users" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("raw", ["+", "--1", " 1 2", "４", "00000000016"])
+def test_invalid_decimal(monkeypatch, capsys, raw):
+    monkeypatch.setenv("TR_LOWVRAM", raw)
+    with pytest.raises(SystemExit):
+        check_width(argparse.ArgumentParser(), 1, "--slots")
+    assert "signed 32-bit decimal integer" in capsys.readouterr().err
