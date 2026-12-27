@@ -2,6 +2,7 @@
 
 Check every row, including a partial final tile, against one-row logits.
 Compare distinct rotating streams with independent greedy runs.
+Add --all-ids to check the ID-only path at every width from 8 to --users.
 Exercise reuse at position zero on each change of width. See ragged_equal.py
 for independent prompts, mixed prompt tails and rotating positions.
 """
@@ -20,7 +21,9 @@ def validate(scores, width, vocab):
         raise AssertionError("nonfinite logits")
 
 
-def check(engine, users=128):
+def check(engine, users=128, *, all_ids=False):
+    if all_ids and users < 8:
+        raise ValueError("--all-ids needs at least 8 users")
     if not 1 <= users <= 128:
         raise ValueError("expected 1..128 users")
     widths = sorted({w for w in (1, 7, 8, 9, 16, 31, 32, 33, 64, 127) if w < users} | {users})
@@ -72,16 +75,34 @@ def check(engine, users=128):
             slots = slots[1:] + slots[:1]
         print(f"{width} distinct streams match single IDs and one-row logits", flush=True)
 
+    if all_ids:
+        # Reset at each width, then feed back the actual serving output.
+        # Keep tokens paired with their slots when rotating the next call.
+        for width in range(users, 7, -1):
+            slots = list(reversed(range(width)))
+            tokens = [prompts[i] for i in slots]
+            for pos in range(steps):
+                ids = engine.batch_step(tokens, slots, [pos] * width)
+                if ids != [expected[i][pos] for i in slots]:
+                    raise AssertionError(f"ID-only mismatch at width {width}, position {pos}")
+                slots = slots[1:] + slots[:1]
+                tokens = ids[1:] + ids[:1]
+        print(f"ID-only widths 8..{users} match single runs", flush=True)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
     parser.add_argument("--users", type=int, default=128, help="maximum width and allocated slots")
+    parser.add_argument("--all-ids", action="store_true",
+                        help="also compare ID-only decode at every width from 8 to --users")
     args = parser.parse_args()
+    if args.all_ids and args.users < 8:
+        parser.error("--all-ids needs at least 8 users")
     if not 1 <= args.users <= 128:
         parser.error("--users must be in 1..128")
     if os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE") == "1":
         parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset")
     engine = Engine(args.model, ctx=1536, mtp=False)
     engine.batch_init(args.users)
-    check(engine, args.users)
+    check(engine, args.users, all_ids=args.all_ids)

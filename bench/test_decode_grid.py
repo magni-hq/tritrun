@@ -73,3 +73,44 @@ def test_reject_bad_output(fault):
 def test_disabled_native_grid():
     with pytest.raises(RuntimeError, match="exact grid disabled"):
         check(Recorder("disabled"), 8)
+
+
+class ServingRecorder(Recorder):
+    def __init__(self, fault=None):
+        super().__init__(fault)
+        self.calls = []
+
+    def batch_step(self, tokens, slots, positions):
+        width = len(slots)
+        pos = positions[0]
+        assert positions == [pos] * width
+        assert tokens == [101 + i + pos for i in slots]
+        assert sorted(slots) == list(range(width))
+        assert slots[0] == (width - 1 - pos) % width
+        self.calls.append((width, pos))
+        ids, _ = self.advance(tokens, slots, positions)
+        if width == 65 and pos == 2:
+            if self.fault == "truncate":
+                return ids[:-1]
+            if self.fault == "permute":
+                ids[0], ids[-1] = ids[-1], ids[0]
+        return ids
+
+
+@pytest.mark.parametrize("users", [8, 17, 128])
+def test_all_serving_widths(users):
+    engine = ServingRecorder()
+    check(engine, users, all_ids=True)
+    assert engine.calls == [(w, pos) for w in range(users, 7, -1) for pos in range(3)]
+
+
+@pytest.mark.parametrize("fault", ["truncate", "permute"])
+def test_serving_fault_between_tile_boundaries(fault):
+    engine = ServingRecorder(fault)
+    with pytest.raises(AssertionError, match="ID-only mismatch at width 65, position 2"):
+        check(engine, 66, all_ids=True)
+
+
+def test_no_empty_serving_sweep():
+    with pytest.raises(ValueError, match="at least 8"):
+        check(Recorder(), 7, all_ids=True)
