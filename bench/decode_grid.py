@@ -3,8 +3,8 @@
 Check every row, including a partial final tile, against one-row logits.
 Compare distinct rotating streams with independent greedy runs.
 Add --all-ids to check the ID-only path at every width from 8 to --users.
-Exercise reuse at position zero on each change of width. See ragged_equal.py
-for independent prompts, mixed prompt tails and rotating positions.
+Use --mixed-ids instead to mix starts and continuations at every width.
+See ragged_equal.py for independent prompts and mixed prompt tails.
 """
 import argparse
 import os
@@ -21,7 +21,39 @@ def validate(scores, width, vocab):
         raise AssertionError("nonfinite logits")
 
 
-def check(engine, users=128, *, all_ids=False):
+def check_mixed_ids(engine, prompts, expected):
+    # Start one prompt ahead of the full-width logits pass. Stagger three
+    # groups so every measured width includes new and continuing users.
+    users = len(prompts)
+    owners = list(range(1, users)) + [0]
+    tokens = [prompts[i] for i in owners]
+    positions = [0] * users
+    for tick, width in enumerate([users, users, *range(users, 7, -1)]):
+        if tick:
+            # Rotate within the whole group, including retired slots, so
+            # live prompts remain distinct even as the batch shrinks.
+            group = tick % 3
+            previous = owners[group::3]
+            owners[group::3] = previous[1:] + previous[:1]
+            for slot in range(group, width, 3):
+                tokens[slot] = prompts[owners[slot]]
+                positions[slot] = 0
+
+        slots = list(range(width))
+        if tick % 2:
+            slots.reverse()
+        ids = engine.batch_step([tokens[s] for s in slots], slots, [positions[s] for s in slots])
+        if ids != [expected[owners[s]][positions[s]] for s in slots]:
+            raise AssertionError(f"mixed ID mismatch at width {width}, tick {tick}")
+        for slot, token in zip(slots, ids):
+            tokens[slot] = token
+            positions[slot] += 1
+    print(f"mixed ID widths 8..{users} match single runs", flush=True)
+
+
+def check(engine, users=128, *, all_ids=False, mixed_ids=False):
+    if mixed_ids and (users < 8 or all_ids):
+        raise ValueError("--mixed-ids needs at least 8 users and excludes --all-ids")
     if all_ids and users < 8:
         raise ValueError("--all-ids needs at least 8 users")
     if not 1 <= users <= 128:
@@ -78,6 +110,9 @@ def check(engine, users=128, *, all_ids=False):
             slots = slots[1:] + slots[:1]
         print(f"{width} distinct streams match single IDs and one-row logits", flush=True)
 
+    if mixed_ids:
+        check_mixed_ids(engine, prompts, expected)
+
     if all_ids:
         # Reset at each width, then feed back the actual serving output.
         # Keep tokens paired with their slots when rotating the next call.
@@ -97,18 +132,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
     parser.add_argument("--users", type=int, default=128, help="maximum width and allocated slots")
-    parser.add_argument("--all-ids", action="store_true",
-                        help="also compare ID-only decode at every width from 8 to --users")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mixed-ids", action="store_true",
+                      help="restart one third of slots while the others continue at every width")
+    mode.add_argument("--all-ids", action="store_true",
+                      help="also compare ID-only decode at every width from 8 to --users")
     args = parser.parse_args(argv)
-    if args.all_ids and args.users < 8:
-        parser.error("--all-ids needs at least 8 users")
+    if (args.all_ids or args.mixed_ids) and args.users < 8:
+        parser.error("ID sweeps need at least 8 users")
     if not 1 <= args.users <= 128:
         parser.error("--users must be in 1..128")
     if os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE", "0") != "0":
         parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset or set it to 0")
     engine = Engine(args.model, ctx=1536, mtp=False)
     engine.batch_init(args.users)
-    check(engine, args.users, all_ids=args.all_ids)
+    check(engine, args.users, all_ids=args.all_ids, mixed_ids=args.mixed_ids)
 
 
 if __name__ == "__main__":

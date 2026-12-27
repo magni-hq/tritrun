@@ -158,3 +158,65 @@ def test_reject_previous_width_logits(width):
 
     with pytest.raises(AssertionError, match=f"width {width}, position 0, slot"):
         check(StaleLogits(), width)
+
+
+@pytest.mark.parametrize("users", [8, 17, 128])
+def test_mixed_ids(users):
+    class Mixed(Recorder):
+        widths_seen = []
+
+        def batch_step(self, tokens, slots, positions):
+            width = len(slots)
+            assert sorted(slots) == list(range(width))
+            if len(self.widths_seen) >= 2:
+                assert set(positions) == {0, 1, 2}
+            for t, s, p in zip(tokens, slots, positions):
+                if p:
+                    assert t == self.state[s][-1] + 1
+                else:
+                    assert t != self.state[s][0]
+            ids, _ = self.advance(tokens, slots, positions)
+            assert len({self.state[s][0] for s in slots}) == width
+            self.widths_seen.append(width)
+            return ids
+
+    engine = Mixed()
+    check(engine, users, mixed_ids=True)
+    assert engine.widths_seen == [users, users, *range(users, 7, -1)]
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_mixed_position_fault(position):
+    class Broken(Recorder):
+        def batch_step(self, tokens, slots, positions):
+            ids, _ = self.advance(tokens, slots, positions)
+            if len(slots) == 65:
+                ids[positions.index(position)] += 1
+            return ids
+
+    with pytest.raises(AssertionError, match="mixed ID mismatch at width 65"):
+        check(Broken(), 66, mixed_ids=True)
+
+
+def test_mixed_cli(monkeypatch):
+    from bench import decode_grid
+
+    monkeypatch.setenv("TR_BATCH_EXACT", "1")
+    monkeypatch.delenv("TR_BATCH_WIDE", raising=False)
+    loaded = []
+
+    class FakeEngine(Recorder):
+        def batch_init(self, users):
+            loaded.append(users)
+
+        def batch_step(self, tokens, slots, positions):
+            return self.advance(tokens, slots, positions)[0]
+
+    monkeypatch.setattr(decode_grid, "Engine", lambda *args, **kwargs: FakeEngine())
+    for args in (["--users", "7"], ["--all-ids"]):
+        with pytest.raises(SystemExit) as exc:
+            decode_grid.main(["model", "--mixed-ids", *args])
+        assert exc.value.code == 2
+    assert not loaded
+    decode_grid.main(["model", "--users", "8", "--mixed-ids"])
+    assert loaded == [8]
