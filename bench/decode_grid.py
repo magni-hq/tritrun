@@ -12,6 +12,7 @@ import os
 
 import numpy as np
 
+from bench.grid_width import check_width
 from tritrun.engine import Engine
 
 
@@ -173,6 +174,7 @@ def main(argv=None):
         parser.error("--users must be in 1..128")
     if os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE", "0") != "0":
         parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset or set it to 0")
+    check_width(parser, args.users, "--users")
     engine = Engine(args.model, ctx=args.ctx, mtp=False)
     engine.batch_init(args.users)
     check(engine, args.users, all_ids=args.all_ids, mixed_ids=args.mixed_ids, mixed_logits=args.mixed_logits)

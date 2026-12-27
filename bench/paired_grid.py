@@ -8,6 +8,7 @@ import os
 
 import numpy as np
 
+from bench.grid_width import check_width
 from tritrun.engine import Engine
 
 
@@ -84,17 +85,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.ctx < 16:
         parser.error("--ctx must be at least 16")
-    raw = os.getenv("TR_LOWVRAM")
-    if raw is not None:
-        raw = raw.strip(" \t\r\n\v\f")
-        digits = raw[1:] if raw.startswith(("+", "-")) else raw
-        if not digits.isascii() or not digits.isdecimal() or len(digits) > 10:
-            parser.error("TR_LOWVRAM must be a signed 32-bit decimal integer")
-        limit = int(raw)
-        if not -(2**31) <= limit < 2**31:
-            parser.error("TR_LOWVRAM must be a signed 32-bit decimal integer")
-        if args.slots > (32 if limit <= 1 else max(16, limit)):
-            parser.error("TR_LOWVRAM limits the step width below --slots")
+    check_width(parser, args.slots, "--slots")
     if not 16 <= args.slots <= 128:
         parser.error("--slots must be between 16 and 128")
     if (os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE", "0") != "0"
