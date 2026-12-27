@@ -79,8 +79,13 @@ class Engine:
         L.tr_device_bytes.restype = ctypes.c_longlong
         L.tr_device_bytes.argtypes = [ctypes.c_void_p]
         self.ctx = ctx
-        # Keep the load setting for callers using libraries without a width query.
-        self.batch_load_env = os.getenv("TR_LOWVRAM")
+        # Older libraries lack the width query. Read the same environment as
+        # tr_load, since os.putenv can leave os.environ out of date.
+        getenv = ctypes.CDLL(None).getenv
+        getenv.argtypes = [ctypes.c_char_p]
+        getenv.restype = ctypes.c_char_p
+        value = getenv(b"TR_LOWVRAM")
+        self.batch_load_env = None if value is None else os.fsdecode(value)
         self.h = L.tr_load(gguf_path.encode(), ctx, 1 if mtp else 0)
         if not self.h:
             raise RuntimeError("tr_load failed")
