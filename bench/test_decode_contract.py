@@ -187,9 +187,9 @@ def test_default_width_and_logit_rotation():
         def batch_step_with_logits(self, tokens, slots, positions):
             width = len(slots)
             pos = positions[0]
-            assert slots == [(width - 1 - pos - r) % width for r in range(width)]
+            assert slots == [(width - 1 + pos - r) % width for r in range(width)]
             if width == 8 and pos == 0:
-                assert tokens == list(range(116, 108, -1))
+                assert tokens == list(range(228, 220, -1))
             return super().batch_step_with_logits(tokens, slots, positions)
 
     engine = Rotation()

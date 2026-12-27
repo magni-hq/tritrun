@@ -62,6 +62,7 @@ def test_widths(users):
     check(engine, users)
     assert engine.widths == {k for k in (1, 7, 8, 9, 16, 31, 32, 33, 64, 127, 128) if k <= users}
     assert max(engine.state) == users - 1
+    assert [engine.state[i][0] for i in range(users)] == list(range(101, 101 + users))
 
 
 @pytest.mark.parametrize("fault", ["drop", "short", "swap", "id", "stale", "nonfinite", "columns"])
@@ -172,6 +173,27 @@ def test_decode_mode_before_load(monkeypatch, wide, capsys):
             decode_grid.main(["model"])
         assert exc.value.code == 2
         assert "TR_BATCH_WIDE" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("users,width,pos,row", [
+    (10, 7, 2, 0), (11, 7, 1, 0), (12, 7, 0, 0),
+    (24, 24, 1, 15), (96, 96, 2, 62),
+])
+def test_stale_physical_logits(users, width, pos, row):
+    class Replay(Recorder):
+        previous = None
+
+        def batch_step_with_logits(self, tokens, slots, positions):
+            ids, scores = super().batch_step_with_logits(tokens, slots, positions)
+            if positions[0] == pos:
+                if len(slots) == width:
+                    scores[row] = self.previous
+                elif row < len(slots):
+                    self.previous = scores[row].copy()
+            return ids, scores
+
+    with pytest.raises(AssertionError, match=f"width {width}, position {pos}, slot"):
+        check(Replay(), users)
 
 
 @pytest.mark.parametrize("width", [7, 8, 9, 16, 31, 32, 33, 64, 127, 128])

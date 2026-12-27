@@ -93,12 +93,13 @@ def check(engine, users=128, *, all_ids=False, mixed_ids=False):
             validate(scores, 1, vocab)
             isolated[i, pos] = scores[0]
 
-    for width in widths:
+    for offset, width in enumerate(widths, start=1 - len(widths)):
+        # At a fixed position, an overlapping output row keeps its slot
+        # or moves to a higher one as width grows. Advance the prompt
+        # offset by one too, ending at zero for the next sweep.
         slots = list(reversed(range(width)))
-        # Reused slots get new histories at each width. At full width,
-        # slot i ends with prompt i for the next sweep.
         for pos in range(steps):
-            owners = [(slot + width) % users for slot in slots]
+            owners = [(slot + offset) % users for slot in slots]
             tokens = [prompts[i] if pos == 0 else expected[i][pos-1] for i in owners]
             ids, scores = engine.batch_step_with_logits(tokens, slots, [pos] * width)
             validate(scores, width, vocab)
@@ -107,7 +108,7 @@ def check(engine, users=128, *, all_ids=False, mixed_ids=False):
             for row, slot in enumerate(slots):
                 np.testing.assert_array_equal(scores[row], isolated[owners[row], pos],
                                               err_msg=f"width {width}, position {pos}, slot {slot}")
-            slots = slots[1:] + slots[:1]
+            slots = slots[-1:] + slots[:-1]
         print(f"{width} distinct streams match single IDs and one-row logits", flush=True)
 
     if mixed_ids:
