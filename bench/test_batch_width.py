@@ -29,3 +29,18 @@ def test_loaded_width(monkeypatch, setting, width):
         lib.tr_batch_step_width.assert_called_once_with(handle)
         assert lib.tr_batch_step_width.argtypes == [ctypes.c_void_p]
         assert lib.tr_batch_step_width.restype is ctypes.c_int
+
+
+def test_only_missing_query_uses_fallback():
+    class Query:
+        def __bool__(self):
+            return False
+
+        def __call__(self, handle):
+            assert handle == 7
+            return 32
+
+    engine = Engine.__new__(Engine)
+    engine.lib = SimpleNamespace(tr_batch_step_width=Query())
+    engine.h = 7
+    assert engine.batch_step_width == 32
