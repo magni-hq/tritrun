@@ -1,0 +1,75 @@
+"""CPU fixtures for the decode grid oracle."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from bench.decode_grid import check
+
+
+class Recorder:
+    h = None
+    lib = SimpleNamespace(tr_vocab=lambda _: 1024)
+
+    def __init__(self, fault=None):
+        self.fault = fault
+        self.state = {}
+        self.widths = set()
+
+    def generate(self, prompt, steps, drafts, eos):
+        assert drafts == 0 and eos == [-1]
+        count = steps - (self.fault == "short")
+        return [prompt[0] + i + 1 for i in range(count)], {}
+
+    def batch_step_logits(self, tokens, slots, positions, *, tokenwise=False):
+        if tokenwise and self.fault == "disabled":
+            raise RuntimeError("exact grid disabled")
+        _, scores = self.advance(tokens, slots, positions)
+        if self.fault == "drop" and len(tokens) == 8:
+            return scores[:-1]
+        return scores
+
+    def advance(self, tokens, slots, positions):
+        scores = np.zeros((len(tokens), 1024), dtype=np.float32)
+        for row, (token, slot, pos) in enumerate(zip(tokens, slots, positions)):
+            if pos == 0:
+                self.state[slot] = []
+            assert len(self.state[slot]) == pos
+            self.state[slot].append(token)
+            scores[row, :pos+1] = self.state[slot]
+        return [t + 1 for t in tokens], scores
+
+    def batch_step_with_logits(self, tokens, slots, positions):
+        self.widths.add(len(slots))
+        ids, scores = self.advance(tokens, slots, positions)
+        if len(slots) == 33 and positions[0] == 2:
+            if self.fault == "swap":
+                scores[[0, 32]] = scores[[32, 0]]
+            if self.fault == "id":
+                ids[-1] += 1
+            if self.fault == "stale":
+                scores[-1, 0] -= 1
+            if self.fault == "nonfinite":
+                scores[0, 0] = np.nan
+            if self.fault == "columns":
+                scores = scores[:, :-1]
+        return ids, scores
+
+
+@pytest.mark.parametrize("users", [8, 32, 33, 64, 128])
+def test_widths(users):
+    engine = Recorder()
+    check(engine, users)
+    assert engine.widths == {k for k in (1, 7, 8, 9, 16, 31, 32, 33, 64, 127, 128) if k <= users}
+    assert max(engine.state) == users - 1
+
+
+@pytest.mark.parametrize("fault", ["drop", "short", "swap", "id", "stale", "nonfinite", "columns"])
+def test_reject_bad_output(fault):
+    with pytest.raises(AssertionError):
+        check(Recorder(fault), 33)
+
+
+def test_disabled_native_grid():
+    with pytest.raises(RuntimeError, match="exact grid disabled"):
+        check(Recorder("disabled"), 8)
