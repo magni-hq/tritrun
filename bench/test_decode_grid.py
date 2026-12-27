@@ -217,10 +217,11 @@ def test_reject_previous_width_logits(width):
         check(StaleLogits(), width)
 
 
-@pytest.mark.parametrize("users", [8, 17, 128])
+@pytest.mark.parametrize("users", [8, 9, 17, 128])
 def test_mixed_ids(users):
     class Mixed(Recorder):
         widths_seen = []
+        previous = []
 
         def batch_step(self, tokens, slots, positions):
             width = len(slots)
@@ -234,6 +235,14 @@ def test_mixed_ids(users):
                     assert t != self.state[s][0]
             ids, _ = self.advance(tokens, slots, positions)
             assert len({self.state[s][0] for s in slots}) == width
+            rows = [(s, p, self.state[s][0]) for s, p in zip(slots, positions)]
+            for (s, p, prompt), (old_s, old_p, old_prompt) in zip(rows, self.previous):
+                assert s != old_s
+                if len(self.widths_seen) >= 2:
+                    assert p != old_p
+                if width >= 12 or (width >= 9 and len(self.widths_seen) % 2):
+                    assert prompt != old_prompt
+            self.previous = rows
             self.widths_seen.append(width)
             return ids
 

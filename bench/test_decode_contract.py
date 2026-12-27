@@ -67,7 +67,7 @@ def test_cli_dispatch(loader, monkeypatch, args, users, all_ids, mixed_ids):
     grid.main(["model", *args])
     loader.assert_called_once_with("model", ctx=1536, mtp=False)
     loader.return_value.batch_init.assert_called_once_with(users)
-    check.assert_called_once_with(loader.return_value, users, all_ids=all_ids, mixed_ids=mixed_ids)
+    check.assert_called_once_with(loader.return_value, users, all_ids=all_ids, mixed_ids=mixed_ids, mixed_logits=False)
 
 
 def test_probe_and_single_runs():
@@ -176,9 +176,9 @@ def test_mixed_reset_order():
     # Nine slots exercise each restart group once and then retire slot eight.
     assert calls == [
         (list(range(9)), [102, 103, 104, 105, 106, 107, 108, 109, 101]),
-        (list(range(8, -1, -1)), [101, 103, 108, 107, 109, 105, 104, 106, 102]),
+        ([3, 4, 5, 6, 7, 8, 0, 1, 2], [105, 109, 107, 108, 103, 101, 102, 106, 104]),
         (list(range(9)), [102, 106, 107, 105, 109, 101, 108, 103, 104]),
-        (list(range(7, -1, -1)), [103, 102, 101, 109, 108, 107, 106, 105]),
+        ([3, 4, 5, 6, 7, 2, 0, 1], [108, 109, 101, 102, 103, 107, 105, 106]),
     ]
 
 
@@ -224,3 +224,59 @@ def test_script_entrypoint(monkeypatch, capsys):
         runpy.run_path(grid.__file__, run_name="__main__")
     assert exc.value.code == 0
     assert "--mixed-ids" in capsys.readouterr().out
+
+
+class SameID(Recorder):
+    """Return a constant greedy ID but retain the history in lower scores."""
+
+    def generate(self, prompt, steps, drafts, eos):
+        return [7] * steps, {}
+
+    def advance(self, tokens, slots, positions):
+        _, scores = super().advance(tokens, slots, positions)
+        scores[:, 7] = 1024
+        return [7] * len(tokens), scores
+
+    def batch_step_with_logits(self, tokens, slots, positions):
+        ids, scores = self.advance(tokens, slots, positions)
+        if len(set(positions)) == 3:
+            self.widths.add(len(slots))
+            if self.fault == "swap":
+                scores[[0, -1]] = scores[[-1, 0]]
+            if self.fault == "wrong ID":
+                ids[-1] -= 1
+            if self.fault == "nonfinite":
+                scores[-1, -1] = np.nan
+            if self.fault == "truncate":
+                scores = scores[:-1]
+        return ids, scores
+
+
+@pytest.mark.parametrize("users", [8, 12, 128])
+def test_mixed_logits(users, capsys):
+    engine = SameID()
+    grid.check(engine, users, mixed_logits=True)
+    assert engine.widths == set(range(8, users + 1))
+    assert f"mixed ID and logit widths 8..{users} match single runs" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault,message", [
+    ("swap", "mixed logits at width 8, tick 2, slot 0, position 2"),
+    ("wrong ID", "mixed ID mismatch at width 8, tick 2"),
+    ("nonfinite", "nonfinite logits"), ("truncate", "8 x 1024 float32"),
+])
+def test_mixed_logit_faults(fault, message):
+    with pytest.raises(AssertionError, match=message):
+        grid.check(SameID(fault), 8, mixed_logits=True)
+
+
+def test_mixed_logits_cli(loader, monkeypatch):
+    check = Mock()
+    monkeypatch.setattr(grid, "check", check)
+    for other in (["--users", "7"], ["--mixed-ids"], ["--all-ids"]):
+        with pytest.raises(SystemExit) as err:
+            grid.main(["model", "--mixed-logits", *other])
+        assert err.value.code == 2
+    loader.assert_not_called()
+    grid.main(["model", "--mixed-logits", "--users", "8"])
+    check.assert_called_once_with(loader.return_value, 8, all_ids=False, mixed_ids=False, mixed_logits=True)

@@ -4,6 +4,7 @@ Check every row, including a partial final tile, against one-row logits.
 Compare distinct rotating streams with independent greedy runs.
 Add --all-ids to check the ID-only path at every width from 8 to --users.
 Use --mixed-ids instead to mix starts and continuations at every width.
+Use --mixed-logits to check both IDs and every logit for that mixed schedule.
 See ragged_equal.py for independent prompts and mixed prompt tails.
 """
 import argparse
@@ -21,7 +22,7 @@ def validate(scores, width, vocab):
         raise AssertionError("nonfinite logits")
 
 
-def check_mixed_ids(engine, prompts, expected):
+def check_mixed_ids(engine, prompts, expected, *, isolated=None):
     # Start one prompt ahead of the full-width logits pass. Stagger three
     # groups so every measured width includes new and continuing users.
     users = len(prompts)
@@ -41,21 +42,41 @@ def check_mixed_ids(engine, prompts, expected):
 
         slots = list(range(width))
         if tick % 2:
-            slots.reverse()
-        ids = engine.batch_step([tokens[s] for s in slots], slots, [positions[s] for s in slots])
+            # Permute within each group so a physical row changes slots
+            # without inheriting the previous row's position.
+            for start in range(3):
+                group_slots = slots[start::3]
+                # Avoid cancelling the one-slot prompt rotation when
+                # there are enough slots to move two in either direction.
+                shift = 2 if len(group_slots) >= 4 else 1
+                slots[start::3] = group_slots[shift:] + group_slots[:shift]
+        args = [tokens[s] for s in slots], slots, [positions[s] for s in slots]
+        if isolated is None:
+            ids = engine.batch_step(*args)
+        else:
+            ids, scores = engine.batch_step_with_logits(*args)
+            validate(scores, width, isolated.shape[2])
+            for row, slot in enumerate(slots):
+                pos = positions[slot]
+                np.testing.assert_array_equal(
+                    scores[row], isolated[owners[slot], pos],
+                    err_msg=f"mixed logits at width {width}, tick {tick}, slot {slot}, position {pos}",
+                )
         if ids != [expected[owners[s]][positions[s]] for s in slots]:
             raise AssertionError(f"mixed ID mismatch at width {width}, tick {tick}")
         for slot, token in zip(slots, ids):
             tokens[slot] = token
             positions[slot] += 1
-    print(f"mixed ID widths 8..{users} match single runs", flush=True)
+    label = "mixed ID" if isolated is None else "mixed ID and logit"
+    print(f"{label} widths 8..{users} match single runs", flush=True)
 
 
-def check(engine, users=128, *, all_ids=False, mixed_ids=False):
-    if mixed_ids and (users < 8 or all_ids):
-        raise ValueError("--mixed-ids needs at least 8 users and excludes --all-ids")
-    if all_ids and users < 8:
-        raise ValueError("--all-ids needs at least 8 users")
+def check(engine, users=128, *, all_ids=False, mixed_ids=False, mixed_logits=False):
+    modes = (mixed_ids, mixed_logits, all_ids)
+    if sum(modes) > 1:
+        raise ValueError("choose only one sweep for these users")
+    if any(modes) and users < 8:
+        raise ValueError("sweeps need at least 8 users")
     if not 1 <= users <= 128:
         raise ValueError("expected 1..128 users")
     widths = sorted({w for w in (1, 7, 8, 9, 16, 31, 32, 33, 64, 127) if w < users} | {users})
@@ -111,8 +132,8 @@ def check(engine, users=128, *, all_ids=False, mixed_ids=False):
             slots = slots[-1:] + slots[:-1]
         print(f"{width} distinct streams match single IDs and one-row logits", flush=True)
 
-    if mixed_ids:
-        check_mixed_ids(engine, prompts, expected)
+    if mixed_ids or mixed_logits:
+        check_mixed_ids(engine, prompts, expected, isolated=isolated if mixed_logits else None)
 
     if all_ids:
         # Reset at each width, then feed back the actual serving output.
@@ -139,12 +160,14 @@ def main(argv=None):
                         help="allocated context per slot for this short correctness check")
     parser.add_argument("--users", type=int, default=128, help="maximum width and allocated slots")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mixed-logits", action="store_true",
+                      help="compare full logits and IDs for mixed starts and continuations")
     mode.add_argument("--mixed-ids", action="store_true",
                       help="restart one third of slots while the others continue at every width")
     mode.add_argument("--all-ids", action="store_true",
                       help="also compare ID-only decode at every width from 8 to --users")
     args = parser.parse_args(argv)
-    if (args.all_ids or args.mixed_ids) and args.users < 8:
+    if any((args.all_ids, args.mixed_ids, args.mixed_logits)) and args.users < 8:
         parser.error("ID sweeps need at least 8 users")
     if not 1 <= args.users <= 128:
         parser.error("--users must be in 1..128")
@@ -152,7 +175,7 @@ def main(argv=None):
         parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset or set it to 0")
     engine = Engine(args.model, ctx=args.ctx, mtp=False)
     engine.batch_init(args.users)
-    check(engine, args.users, all_ids=args.all_ids, mixed_ids=args.mixed_ids)
+    check(engine, args.users, all_ids=args.all_ids, mixed_ids=args.mixed_ids, mixed_logits=args.mixed_logits)
 
 
 if __name__ == "__main__":
