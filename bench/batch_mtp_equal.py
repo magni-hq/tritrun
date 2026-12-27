@@ -66,5 +66,14 @@ if __name__ == "__main__":
     runtime.Tokenizer = lambda *a, **kw: None  # traffic is already tokenized
     e = runtime.Engine(args.model, ctx=max(map(len, prompts))+args.tokens)
     e.batch_init(max(args.users))
+    # A bad final ID must leave the lazy draft pool unallocated.
+    before = e.device_bytes()
+    try:
+        BatchMTP(e).prefill([prompts[0][0], 2**31 - 1], 0)
+    except ValueError:
+        if e.device_bytes() != before:
+            raise AssertionError("invalid prefill allocated draft state")
+    else:
+        raise AssertionError("invalid prefill accepted")
     for users in args.users:
         check(e, prompts[:users], args.tokens, args.depth)
