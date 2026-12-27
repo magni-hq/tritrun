@@ -90,19 +90,23 @@ def check(engine, users=128, *, all_ids=False):
         print(f"ID-only widths 8..{users} match single runs", flush=True)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
     parser.add_argument("--users", type=int, default=128, help="maximum width and allocated slots")
     parser.add_argument("--all-ids", action="store_true",
                         help="also compare ID-only decode at every width from 8 to --users")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.all_ids and args.users < 8:
         parser.error("--all-ids needs at least 8 users")
     if not 1 <= args.users <= 128:
         parser.error("--users must be in 1..128")
-    if os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE") == "1":
-        parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset")
+    if os.getenv("TR_BATCH_EXACT") != "1" or os.getenv("TR_BATCH_WIDE", "0") != "0":
+        parser.error("set TR_BATCH_EXACT=1 and leave TR_BATCH_WIDE unset or set it to 0")
     engine = Engine(args.model, ctx=1536, mtp=False)
     engine.batch_init(args.users)
     check(engine, args.users, all_ids=args.all_ids)
+
+
+if __name__ == "__main__":
+    main()

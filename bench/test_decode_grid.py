@@ -114,3 +114,26 @@ def test_serving_fault_between_tile_boundaries(fault):
 def test_no_empty_serving_sweep():
     with pytest.raises(ValueError, match="at least 8"):
         check(Recorder(), 7, all_ids=True)
+
+
+@pytest.mark.parametrize("wide", [None, "0", "1", "01", "+1", " 1", "1suffix", ""])
+def test_decode_mode_before_load(monkeypatch, wide, capsys):
+    from bench import decode_grid
+
+    def stop_at_load(*args, **kwargs):
+        raise RuntimeError("reached load")
+
+    monkeypatch.setattr(decode_grid, "Engine", stop_at_load)
+    monkeypatch.setenv("TR_BATCH_EXACT", "1")
+    if wide is None:
+        monkeypatch.delenv("TR_BATCH_WIDE", raising=False)
+    else:
+        monkeypatch.setenv("TR_BATCH_WIDE", wide)
+    if wide in (None, "0"):
+        with pytest.raises(RuntimeError, match="reached load"):
+            decode_grid.main(["model"])
+    else:
+        with pytest.raises(SystemExit) as exc:
+            decode_grid.main(["model"])
+        assert exc.value.code == 2
+        assert "TR_BATCH_WIDE" in capsys.readouterr().err
