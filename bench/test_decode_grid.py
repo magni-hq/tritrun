@@ -137,3 +137,24 @@ def test_decode_mode_before_load(monkeypatch, wide, capsys):
             decode_grid.main(["model"])
         assert exc.value.code == 2
         assert "TR_BATCH_WIDE" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("width", [7, 8, 9, 16, 31, 32, 33, 64, 127, 128])
+def test_reject_previous_width_logits(width):
+    class StaleLogits(Recorder):
+        previous_width = 0
+
+        def batch_step_with_logits(self, tokens, slots, positions):
+            # Replay only the previous prompt's score in a reused slot.
+            # Native greedy IDs and all other rows stay correct.
+            if len(slots) == width and positions[0] == 0:
+                slot = self.previous_width - 1
+                previous = self.state[slot][0]
+                ids, scores = super().batch_step_with_logits(tokens, slots, positions)
+                scores[slots.index(slot), 0] = previous
+                return ids, scores
+            self.previous_width = len(slots)
+            return super().batch_step_with_logits(tokens, slots, positions)
+
+    with pytest.raises(AssertionError, match=f"width {width}, position 0, slot"):
+        check(StaleLogits(), width)

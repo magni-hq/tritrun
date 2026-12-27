@@ -63,14 +63,17 @@ def check(engine, users=128, *, all_ids=False):
 
     for width in widths:
         slots = list(reversed(range(width)))
+        # Reused slots get new histories at each width. At full width,
+        # slot i ends with prompt i for the next sweep.
         for pos in range(steps):
-            tokens = [prompts[i] if pos == 0 else expected[i][pos-1] for i in slots]
+            owners = [(slot + width) % users for slot in slots]
+            tokens = [prompts[i] if pos == 0 else expected[i][pos-1] for i in owners]
             ids, scores = engine.batch_step_with_logits(tokens, slots, [pos] * width)
             validate(scores, width, vocab)
-            if ids != [expected[i][pos] for i in slots]:
+            if ids != [expected[i][pos] for i in owners]:
                 raise AssertionError(f"greedy mismatch at width {width}, position {pos}, slots {slots}")
             for row, slot in enumerate(slots):
-                np.testing.assert_array_equal(scores[row], isolated[slot, pos],
+                np.testing.assert_array_equal(scores[row], isolated[owners[row], pos],
                                               err_msg=f"width {width}, position {pos}, slot {slot}")
             slots = slots[1:] + slots[:1]
         print(f"{width} distinct streams match single IDs and one-row logits", flush=True)
