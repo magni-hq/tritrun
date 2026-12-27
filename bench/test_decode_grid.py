@@ -115,6 +115,20 @@ def test_serving_fault_between_tile_boundaries(fault):
         check(engine, 66, all_ids=True)
 
 
+def test_prompt_ownership_across_widths():
+    class Owners(ServingRecorder):
+        def batch_step(self, tokens, slots, positions):
+            if positions[0] == 0:
+                # Rotate the preceding full owner list one place to the right.
+                self.prompts = self.prompts[-1:] + self.prompts[:-1]
+                assert tokens == [self.prompts[s] for s in slots]
+            return super().batch_step(tokens, slots, positions)
+
+    engine = Owners()
+    engine.prompts = list(range(101, 118))
+    check(engine, 17, all_ids=True)
+
+
 @pytest.mark.parametrize("position", [0, 1, 2])
 @pytest.mark.parametrize("row", [0, 63, 64])
 def test_previous_width_output_row(position, row):
