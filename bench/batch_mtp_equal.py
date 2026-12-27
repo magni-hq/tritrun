@@ -9,6 +9,8 @@ import tritrun.engine as runtime
 
 def check(e, prompts, n, depth=1):
     users = len(prompts)
+    if not users or not all(prompts) or n < 3 or depth not in (1, 2, 3):
+        raise ValueError("need nonempty prompts, at least three tokens and depth 1..3")
     refs = [e.generate(p, n, 0, [-2])[0] for p in prompts]
     batch = BatchMTP(e)
     actual = []
@@ -19,6 +21,7 @@ def check(e, prompts, n, depth=1):
     slots = list(range(users))
     start = perf_counter()
     first_step = True
+    proposals = base_tokens = 0
     while slots:
         pending = slots.copy()
         for draft in range(depth, -1, -1):
@@ -37,7 +40,13 @@ def check(e, prompts, n, depth=1):
                     raise AssertionError("stale row accepted")
                 first_step = False
             rows = batch.step_chain(ids, group, pos, draft) if draft else [[x] for x in e.batch_step(ids, group, pos)]
+            if len(rows) != len(group):
+                raise AssertionError("invalid verified rows")
+            proposals += draft * len(group)
+            base_tokens += len(group)
             for i, row in zip(group, rows):
+                if not 1 <= len(row) <= draft + 1:
+                    raise AssertionError("invalid verified row length")
                 actual[i].extend(row)
                 if actual[i] != refs[i][:len(actual[i])]:
                     print(json.dumps(dict(slot=i, reference=refs[i], actual=actual[i])), flush=True)
@@ -46,9 +55,15 @@ def check(e, prompts, n, depth=1):
         slots.reverse()
     if any(len(x) != n for x in actual) or actual != refs:
         raise AssertionError("incomplete streams")
+    seconds = perf_counter() - start
+    # Prefill emits one token per user. Every decode row adds one target
+    # token plus its accepted prefix, including plain rows at the tail.
+    accepted = users * (n - 1) - base_tokens
+    if (batch.drafted, batch.accepted) != (proposals, accepted):
+        raise AssertionError("draft counters disagree with verified output")
     print(json.dumps(dict(users=users, max_draft=depth, equal=True, reference=refs, actual=actual,
                           draft_n=batch.drafted, draft_n_accepted=batch.accepted,
-                          decode_seconds=perf_counter()-start, device_bytes=e.device_bytes())), flush=True)
+                          draft_accept_rate=accepted/proposals, decode_seconds=seconds, device_bytes=e.device_bytes())), flush=True)
 
 
 if __name__ == "__main__":
@@ -59,6 +74,8 @@ if __name__ == "__main__":
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--depth", type=int, choices=(1, 2, 3), default=1)
     args = parser.parse_args()
+    if min(args.users) < 1:
+        parser.error("need positive user counts")
     with open(args.traffic) as f:
         prompts = [json.loads(next(f))["ids"] for _ in range(max(args.users))]
     if args.tokens < 3 or not all(prompts):
