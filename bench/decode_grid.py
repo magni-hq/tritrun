@@ -80,9 +80,9 @@ def check(engine, users=128, *, all_ids=False):
         # Keep tokens paired with their slots when rotating the next call.
         for width in range(users, 7, -1):
             slots = list(reversed(range(width)))
-            # Change each slot's prompt on reuse, including the transition
-            # from the full-width logits pass, so stale KV can affect IDs.
-            owners = [(slot + users - width + 1) % users for slot in range(width)]
+            # Decrease the prompt offset as the reversed slot list shrinks.
+            # Increasing it would keep most output rows on the same prompt.
+            owners = [(slot + width - 1) % users for slot in range(width)]
             tokens = [prompts[owners[i]] for i in slots]
             for pos in range(steps):
                 ids = engine.batch_step(tokens, slots, [pos] * width)

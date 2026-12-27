@@ -115,6 +115,23 @@ def test_serving_fault_between_tile_boundaries(fault):
         check(engine, 66, all_ids=True)
 
 
+@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("row", [0, 63, 64])
+def test_previous_width_output_row(position, row):
+    class StaleRow(ServingRecorder):
+        def batch_step(self, tokens, slots, positions):
+            ids = super().batch_step(tokens, slots, positions)
+            if positions[0] == position:
+                if len(ids) == 66:
+                    self.previous = ids[row]
+                elif len(ids) == 65:
+                    ids[row] = self.previous
+            return ids
+
+    with pytest.raises(AssertionError, match=f"ID-only mismatch at width 65, position {position}"):
+        check(StaleRow(), 66, all_ids=True)
+
+
 def test_no_empty_serving_sweep():
     with pytest.raises(ValueError, match="at least 8"):
         check(Recorder(), 7, all_ids=True)
