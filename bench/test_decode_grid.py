@@ -160,7 +160,7 @@ def test_reject_previous_width_logits(width):
         check(StaleLogits(), width)
 
 
-@pytest.mark.parametrize("users", [8, 17, 128])
+@pytest.mark.parametrize("users", [8, 9, 17, 128])
 def test_mixed_ids(users):
     class Mixed(Recorder):
         widths_seen = []
@@ -183,7 +183,7 @@ def test_mixed_ids(users):
                 assert s != old_s
                 if len(self.widths_seen) >= 2:
                     assert p != old_p
-                if width >= 12:
+                if width >= 12 or (width >= 9 and len(self.widths_seen) % 2):
                     assert prompt != old_prompt
             self.previous = rows
             self.widths_seen.append(width)
