@@ -83,7 +83,7 @@ def check_resume(engine, prompts, expected, isolated):
     owners = slots[1:] + slots[:1]
     tokens = [prompts[i] for i in owners]
     for pos, active in ((0, slots), (1, descending[::2]), (1, descending[1::2]),
-                        (2, slots[1:] + slots[:1])):
+                        (2, owners)):
         ids, scores = engine.batch_step_with_logits(
             [tokens[s] for s in active], active, [pos] * len(active))
         validate(scores, len(active), isolated.shape[2])
