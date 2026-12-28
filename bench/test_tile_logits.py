@@ -52,9 +52,11 @@ class TileLogits(unittest.TestCase):
         faults = {
             "extra": lambda x: np.vstack((x, x[-1])),
             "missing": lambda x: x[:-1],
-            "rank": lambda x: x.ravel(),
+            "vector": lambda x: x[:, 0],
+            "tensor": lambda x: x[:, :, None],
             "empty": lambda x: x[:, :0],
-            "dtype": lambda x: x.astype(np.float64),
+            "half": lambda x: x.astype(np.float16),
+            "double": lambda x: x.astype(np.float64),
             "infinite": lambda x: np.where(x == 1, np.float32(np.inf), x),
             "nan": lambda x: np.where(x == 1, np.float32(np.nan), x),
         }
