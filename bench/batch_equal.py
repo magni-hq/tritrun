@@ -1,6 +1,7 @@
 """Compare each greedy stream with independent generation. Run with PYTHONPATH=."""
 import argparse
 import json
+import weakref
 from time import perf_counter
 
 from tritrun.engine import Engine
@@ -12,18 +13,21 @@ def check(engine, count, prompt_len, output_len, references=None):
     prompts = [(x * (1 + prompt_len // len(x)))[:prompt_len] for x in prompts]
     if len(set(map(tuple, prompts))) != count:
         raise ValueError("prompts must be distinct")
-    # Reuse only isolated results for this engine in the same sweep.
+    # A shared sweep cache must neither mix engines nor keep a model alive.
     if references is None:
         references = {}
     refs = []
     for prompt in prompts:
         key = (tuple(prompt), output_len)
-        if key not in references:
+        cached = references.get(key)
+        if cached is None or cached[0]() is not engine:
             row = engine.generate(prompt, output_len, 0, [-1])[0]
             if len(row) != output_len:
                 raise ValueError("short reference")
-            references[key] = row
-        refs.append(references[key])
+            references[key] = (weakref.ref(engine), row)
+        else:
+            row = cached[1]
+        refs.append(row)
     slots = list(range(count))
     start = perf_counter()
     streams = []

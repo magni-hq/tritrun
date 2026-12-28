@@ -39,3 +39,33 @@ class FixedSweep(unittest.TestCase):
         e.batch_step = lambda *args: [1] * 7
         with self.assertRaisesRegex(ValueError, "row count"):
             check(e, 8, 1024, 3)
+
+    def test_solo_results_belong_to_one_engine(self):
+        class Alternate(Recorder):
+            # Equal wrappers may own different native engines.
+            def __eq__(self, other):
+                return isinstance(other, Alternate)
+
+        stock, candidate = Alternate(), Alternate()
+        stock.device_bytes = candidate.device_bytes = lambda: 0
+        candidate.generate = Mock(return_value=([-123, -123], {}))
+        cache = {}
+        with redirect_stdout(io.StringIO()):
+            check(stock, 8, 64, 2, cache)
+            with self.assertRaisesRegex(SystemExit, "greedy mismatch"):
+                check(candidate, 8, 64, 2, cache)
+        self.assertEqual(candidate.generate.call_count, 8)
+
+    def test_cache_does_not_retain_engine(self):
+        import gc
+        import weakref
+
+        engine = Recorder()
+        engine.device_bytes = lambda: 0
+        owner = weakref.ref(engine)
+        cache = {}
+        with redirect_stdout(io.StringIO()):
+            check(engine, 8, 64, 2, cache)
+        del engine
+        gc.collect()
+        self.assertIsNone(owner())
