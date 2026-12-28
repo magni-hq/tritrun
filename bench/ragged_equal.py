@@ -67,19 +67,25 @@ def check(engine, users, mixed=False, steps=5, prefix=128):
                 step_widths=widths, reference=refs, actual=actual, equal=actual == refs)
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("model")
-    parser.add_argument("--users", type=int, choices=(8, 16, 32, 64, 128), default=8)
+    parser.add_argument("--users", type=int, default=8, metavar="N",
+                        help="test 8 to 128 users and smaller power-of-two widths")
     parser.add_argument("--prefix", type=int, default=128,
                         help="whole 128-token chunks before the last mixed prompt chunk")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if not 8 <= args.users <= 128:
+        parser.error("users must be between 8 and 128")
     if args.prefix < 128 or args.prefix % 128:
         parser.error("prefix must be a positive multiple of 128")
     engine = Engine(args.model, ctx=max(1280, args.prefix+256), mtp=False)
     engine.batch_init(args.users)
-    for n in (8, 16, 32, 64, 128):
-        if n <= args.users:
-            print(json.dumps(check(engine, n)), flush=True)
-            if n < 128:
-                print(json.dumps(check(engine, n, mixed=True, prefix=args.prefix)), flush=True)
+    widths = [n for n in (8, 16, 32, 64) if n < args.users]
+    for n in widths + [args.users]:
+        print(json.dumps(check(engine, n)), flush=True)
+        print(json.dumps(check(engine, n, mixed=True, prefix=args.prefix)), flush=True)
+
+
+if __name__ == "__main__":
+    main()
