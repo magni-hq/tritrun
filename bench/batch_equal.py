@@ -73,14 +73,25 @@ def check_tiles(engine, count):
 
 
 def check_mixed(engine):
+    import numpy as np
+
     # Recycle two occupied slots, then mix one decode with a second prompt.
     a = engine.tok.encode("The capital of France is")
     b = engine.tok.encode("The square root of nine is")
     ref_a = engine.generate(a, 2, 0, [-1])[0]
     ref_b = engine.generate(b, 2, 0, [-1])[0]
+    # Each prompt row predicts the next token for its own prefix.
+    prefixes = [engine.generate(b[:n], 1, 0, [-1])[0][0] for n in range(1, len(b))]
     first = engine.batch_prefill(a, 7)
-    scores = engine.batch_step_logits([first] + b, [7] + [1]*len(b), [len(a)] + list(range(len(b))))
-    ids = scores.argmax(axis=1).tolist()
+    ids, scores = engine.batch_step_with_logits(
+        [first] + b, [7] + [1]*len(b), [len(a)] + list(range(len(b))))
+    if (scores.ndim != 2 or scores.shape[0] != len(b) + 1 or not scores.shape[1]
+            or scores.dtype != np.float32 or not np.isfinite(scores).all()):
+        raise AssertionError("invalid mixed logits")
+    if scores.argmax(axis=1).tolist() != ids:
+        raise AssertionError("mixed logits disagree with greedy IDs")
+    if ids[1:-1] != prefixes:
+        raise AssertionError("mixed prompt prefix mismatch")
     second = engine.batch_step([ids[-1]], [1], [len(b)])[0]
     if [first, ids[0]] != ref_a or [ids[-1], second] != ref_b:
         raise SystemExit("mixed prompt or slot reuse mismatch")
