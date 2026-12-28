@@ -70,7 +70,7 @@ class Scheduling(unittest.TestCase):
             def batch_step(self, tokens, slots, positions):
                 predictions = super().batch_step(tokens, slots, positions)
                 if len(self.calls) == 1:
-                    predictions[self.bad_row] += 1
+                    predictions[self.bad_row] += self.delta
                 return predictions
 
         for users in (8, 16, 32, 64):
@@ -78,12 +78,15 @@ class Scheduling(unittest.TestCase):
                 with self.subTest(users=users, offset=offset):
                     e = Broken()
                     e.bad_row = users-1 + offset
+                    e.delta = -1 if offset == 0 else 1
                     with self.assertRaises(AssertionError) as failure:
                         check(e, users, mixed=True, prefix=256)
                     detail = failure.exception.args[0]
+                    self.assertEqual(detail["users"], users)
+                    self.assertIs(detail["mixed"], True)
                     self.assertEqual(detail["slot"], 0)
                     self.assertEqual(detail["position"], 256 + offset)
-                    self.assertEqual(detail["actual"], detail["expected"] + 1)
+                    self.assertEqual(detail["actual"], detail["expected"] + e.delta)
 
     def test_mixed_replay_cost(self):
         class Counted(Recorder):

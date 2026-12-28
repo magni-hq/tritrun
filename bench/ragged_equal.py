@@ -27,11 +27,11 @@ def check(engine, users, mixed=False, steps=5, prefix=128):
     # The final row is already covered by independent generation.
     interior = []
     if mixed:
-        prompt = prompts[-1]
+        tail_prompt = prompts[-1]
         for start in range(0, prefix, 128):
-            engine.batch_prefill(prompt[start:start+128], slots[0], start)
-        for pos in range(prefix, len(prompt)-1):
-            interior.append(engine.batch_prefill([prompt[pos]], slots[0], pos))
+            engine.batch_prefill(tail_prompt[start:start+128], slots[0], start)
+        for pos in range(prefix, len(tail_prompt)-1):
+            interior.append(engine.batch_prefill([tail_prompt[pos]], slots[0], pos))
 
     actual = [[] for _ in slots]
 
