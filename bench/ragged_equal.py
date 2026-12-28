@@ -22,6 +22,17 @@ def check(engine, users, mixed=False, steps=5, prefix=128):
             raise ValueError("short reference")
         refs.append(ref)
 
+    # Teacher-force the mixed tail on a separate slot before the sweep.
+    # Replay the prefix once, then request one prediction per interior row.
+    # The final row is already covered by independent generation.
+    interior = []
+    if mixed:
+        prompt = prompts[-1]
+        for start in range(0, prefix, 128):
+            engine.batch_prefill(prompt[start:start+128], slots[0], start)
+        for pos in range(prefix, len(prompt)-1):
+            interior.append(engine.batch_prefill([prompt[pos]], slots[0], pos))
+
     actual = [[] for _ in slots]
 
     def verify(i, token):
@@ -61,6 +72,12 @@ def check(engine, users, mixed=False, steps=5, prefix=128):
             raise ValueError("wrong number of predictions")
         widths.append(len(tokens))
         for i, row in outputs:
+            if not actual[i]:
+                for k, expected in enumerate(interior, start=row-len(interior)):
+                    if prediction[k] != expected:
+                        raise AssertionError(dict(users=users, mixed=mixed, slot=owners[k],
+                                                  position=positions[k], expected=expected,
+                                                  actual=prediction[k]))
             verify(i, prediction[row])
         order = order[1:] + order[:1]
     return dict(users=users, mixed=mixed, lengths=lengths, slots=slots,

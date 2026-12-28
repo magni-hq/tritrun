@@ -64,3 +64,52 @@ class Scheduling(unittest.TestCase):
                 return tokens
         with self.assertRaisesRegex(AssertionError, "output_index"):
             check(Broken(), 8, mixed=True)
+
+    def test_mixed_interior_rows(self):
+        class Broken(Recorder):
+            def batch_step(self, tokens, slots, positions):
+                predictions = super().batch_step(tokens, slots, positions)
+                if len(self.calls) == 1:
+                    predictions[self.bad_row] += 1
+                return predictions
+
+        for users in (8, 16, 32, 64):
+            for offset in (0, (128-users)//2, 127-users):
+                with self.subTest(users=users, offset=offset):
+                    e = Broken()
+                    e.bad_row = users-1 + offset
+                    with self.assertRaises(AssertionError) as failure:
+                        check(e, users, mixed=True, prefix=256)
+                    detail = failure.exception.args[0]
+                    self.assertEqual(detail["slot"], 0)
+                    self.assertEqual(detail["position"], 256 + offset)
+                    self.assertEqual(detail["actual"], detail["expected"] + 1)
+
+    def test_mixed_replay_cost(self):
+        class Counted(Recorder):
+            def __init__(self):
+                super().__init__()
+                self.generated = 0
+                self.consumed = 0
+                self.prefills = []
+
+            def generate(self, *args):
+                self.generated += 1
+                return super().generate(*args)
+
+            def batch_prefill(self, tokens, slot, position):
+                self.consumed += len(tokens)
+                self.prefills.append((slot, position, len(tokens)))
+                return super().batch_prefill(tokens, slot, position)
+
+        for mixed in (False, True):
+            engine = Counted()
+            row = check(engine, 8, mixed=mixed, prefix=1024)
+            self.assertTrue(row["equal"])
+            self.assertEqual(engine.generated, 8)
+            if mixed:
+                chunks = [(7, pos, 128) for pos in range(0, 1024, 128)]
+                tail = [(7, pos, 1) for pos in range(1024, 1144)]
+                self.assertEqual(engine.prefills[:129], chunks + tail + [(7, 0, 1)])
+            replay = row["lengths"][-1] - 1 if mixed else 0
+            self.assertEqual(engine.consumed, sum(row["lengths"]) + 8*4 + replay)
