@@ -5,11 +5,13 @@ import json
 from tritrun.engine import Engine
 
 
-def check(engine, users, mixed=False, steps=5, prefix=128):
+def check(engine, users, mixed=False, steps=5, prefix=128, *, tail_slot=0):
+    if not 0 <= tail_slot < users or (tail_slot and not mixed):
+        raise ValueError("tail_slot must select an active slot in a mixed batch")
     # Cross KV tile and chunk boundaries. Reverse slot order and rotate
     # the order of active streams after every decode.
     lengths = [1, 31, 32, 33, 63, 64, 127, 128] + list(range(129, 129 + users - 8))
-    slots = list(reversed(range(users)))
+    slots = [(slot + tail_slot) % users for slot in reversed(range(users))]
     if mixed:
         lengths[-1] = prefix + 129 - users
     prompts, refs = [], []
@@ -76,9 +78,13 @@ def main(argv=None):
                         help="whole 128-token chunks before the last mixed prompt chunk")
     parser.add_argument("--full-rotation", action="store_true",
                         help="exercise every slot in every decode row at each width")
+    parser.add_argument("--tail-slot", type=int, default=0,
+                        help="physical slot for the long prompt at the requested mixed width only")
     args = parser.parse_args(argv)
     if not 8 <= args.users <= 128:
         parser.error("users must be between 8 and 128")
+    if not 0 <= args.tail_slot < args.users:
+        parser.error("tail slot must be between 0 and users - 1")
     if args.prefix < 128 or args.prefix % 128:
         parser.error("prefix must be a positive multiple of 128")
     engine = Engine(args.model, ctx=max(1280, args.prefix+256), mtp=False)
@@ -89,7 +95,9 @@ def main(argv=None):
             # A full rotation takes n decode calls. Mixed batches also
             # need an initial prompt tail and a final single-user step.
             steps = (n + 2 if mixed else n + 1) if args.full_rotation else 5
-            result = check(engine, n, mixed=mixed, steps=steps, prefix=args.prefix)
+            slot = args.tail_slot if mixed and n == args.users else 0
+            result = check(engine, n, mixed=mixed, steps=steps, prefix=args.prefix,
+                           tail_slot=slot)
             print(json.dumps(result), flush=True)
 
 

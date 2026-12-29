@@ -49,10 +49,43 @@ class RaggedCLI(unittest.TestCase):
                              {(i, j) for i in range(n) for j in range(n)})
         self.assertIsNone(next(calls, None))
 
+    def test_tail_slot_only_at_requested_mixed_width(self):
+        recorder = Recorder()
+        recorder.batch_init = Mock()
+        out = io.StringIO()
+        with patch.object(ragged_equal, "Engine", return_value=recorder), redirect_stdout(out):
+            ragged_equal.main(["model", "--users", "13", "--tail-slot", "12"])
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([r["slots"][-1] for r in rows], [0, 0, 0, 12])
+        slots = rows[-1]["slots"]
+        self.assertEqual(sorted(slots), list(range(13)))
+        owners, positions = recorder.calls[-5]
+        self.assertEqual(owners, slots[:-1] + [12]*116)
+        self.assertEqual(positions[12:], list(range(128, 244)))
+
+    def test_mismatch_reports_physical_tail_slot(self):
+        recorder = Recorder()
+        step = recorder.batch_step
+
+        def corrupt_tail(*args):
+            ids = step(*args)
+            ids[-1] += 1
+            return ids
+
+        recorder.batch_step = corrupt_tail
+        with self.assertRaises(AssertionError) as error:
+            ragged_equal.check(recorder, 8, mixed=True, tail_slot=4)
+        self.assertEqual(error.exception.args[0]["slot"], 4)
+        self.assertEqual(error.exception.args[0]["position"], 248)
+
     def test_reject_before_loading_model(self):
         with patch.object(ragged_equal, "Engine") as engine, redirect_stderr(io.StringIO()):
             for users in ("7", "129"):
                 with self.assertRaises(SystemExit) as error:
                     ragged_equal.main(["model", "--users", users])
+                self.assertEqual(error.exception.code, 2)
+            for slot in ("-1", "8"):
+                with self.assertRaises(SystemExit) as error:
+                    ragged_equal.main(["model", "--users", "8", "--tail-slot", slot])
                 self.assertEqual(error.exception.code, 2)
             engine.assert_not_called()
