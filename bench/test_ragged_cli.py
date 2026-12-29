@@ -1,5 +1,6 @@
 import io
 import json
+import runpy
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
@@ -9,6 +10,25 @@ from bench.test_ragged_equal import Recorder
 
 
 class RaggedCLI(unittest.TestCase):
+    def test_script_defaults_and_flushing(self):
+        recorder = Recorder()
+        recorder.batch_init = Mock()
+        stream = io.StringIO()
+        output = Mock(wraps=stream)
+        with patch("tritrun.engine.Engine", return_value=recorder), redirect_stdout(output), \
+                patch("sys.argv", [ragged_equal.__file__, "model"]):
+            runpy.run_path(ragged_equal.__file__, run_name="__main__")
+        recorder.batch_init.assert_called_once_with(8)
+        rows = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual([(r["mixed"], r["slots"][-1]) for r in rows],
+                         [(False, 0), (True, 0)])
+        self.assertEqual(output.flush.call_count, 2)
+
+    def test_invalid_tail_slot_before_generation(self):
+        for mixed, slot in [(True, -1), (True, 8), (False, 1)]:
+            with self.subTest(mixed=mixed, slot=slot), self.assertRaisesRegex(ValueError, "tail_slot"):
+                ragged_equal.check(None, 8, mixed=mixed, tail_slot=slot)
+
     def test_requested_width_once_per_mode(self):
         for users, widths in [(8, [8]), (31, [8, 16, 31]), (128, [8, 16, 32, 64, 128])]:
             with self.subTest(users=users), patch.object(ragged_equal, "Engine") as engine:
