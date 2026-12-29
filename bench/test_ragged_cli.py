@@ -29,6 +29,26 @@ class RaggedCLI(unittest.TestCase):
                         self.assertEqual(row["lengths"][-1], 1024 + 129 - n)
                         self.assertEqual(row["step_widths"], [128, n, n, n, 1])
 
+    def test_full_rotation(self):
+        recorder = Recorder()
+        recorder.batch_init = Mock()
+        out = io.StringIO()
+        with patch.object(ragged_equal, "Engine", return_value=recorder), redirect_stdout(out):
+            ragged_equal.main(["model", "--users", "13", "--full-rotation"])
+        calls = iter(recorder.calls)
+        rows = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([(r["users"], r["mixed"]) for r in rows],
+                         [(8, False), (8, True), (13, False), (13, True)])
+        for row in rows:
+            n = row["users"]
+            widths = [128] + [n]*n + [1] if row["mixed"] else [n]*n
+            self.assertEqual(row["step_widths"], widths)
+            batches = [next(calls)[0] for _ in widths]
+            decode = batches[1:-1] if row["mixed"] else batches
+            self.assertEqual({pair for slots in decode for pair in enumerate(slots)},
+                             {(i, j) for i in range(n) for j in range(n)})
+        self.assertIsNone(next(calls, None))
+
     def test_reject_before_loading_model(self):
         with patch.object(ragged_equal, "Engine") as engine, redirect_stderr(io.StringIO()):
             for users in ("7", "129"):

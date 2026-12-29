@@ -74,6 +74,8 @@ def main(argv=None):
                         help="test 8 to 128 users and smaller power-of-two widths")
     parser.add_argument("--prefix", type=int, default=128,
                         help="whole 128-token chunks before the last mixed prompt chunk")
+    parser.add_argument("--full-rotation", action="store_true",
+                        help="exercise every slot in every decode row at each width")
     args = parser.parse_args(argv)
     if not 8 <= args.users <= 128:
         parser.error("users must be between 8 and 128")
@@ -83,8 +85,12 @@ def main(argv=None):
     engine.batch_init(args.users)
     widths = [n for n in (8, 16, 32, 64) if n < args.users]
     for n in widths + [args.users]:
-        print(json.dumps(check(engine, n)), flush=True)
-        print(json.dumps(check(engine, n, mixed=True, prefix=args.prefix)), flush=True)
+        for mixed in (False, True):
+            # A full rotation takes n decode calls. Mixed batches also
+            # need an initial prompt tail and a final single-user step.
+            steps = (n + 2 if mixed else n + 1) if args.full_rotation else 5
+            result = check(engine, n, mixed=mixed, steps=steps, prefix=args.prefix)
+            print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":
