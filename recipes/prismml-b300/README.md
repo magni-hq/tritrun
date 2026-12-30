@@ -31,6 +31,8 @@ generation for eight prompts. This diagnostic stops on a token mismatch.
 It runs in a separate process. Keep its output for investigation.
 
     bash run.sh parity > parity.jsonl
+    EVIDENCE="$PWD/acceptance-01" bash run.sh accept
+    .venv/bin/python -B qualify.py "$PWD/load-01"
     bash run.sh serve
 
 In another terminal, from the same directory, run the live HTTP check and
@@ -65,3 +67,44 @@ the problem. Do not run multiple workers on the same GPU.
 This is an evaluation recipe. Validate the target GPU, output quality and
 latency before routing customer traffic. No production qualification or
 performance result is implied by the host tests.
+
+
+## Operating and validating a candidate
+
+All three GPU checks run on a dedicated machine before the service starts.
+Use new evidence directories and retain failed attempts. Stop on a failed
+command. Setup, host tests and successful CUDA compilation alone do not
+qualify a release.
+
+- Parity checks 256 greedy token IDs per prompt at the same 4,096-token
+  context and 128 allocated slots as serving. The diagnostic uses eight
+  prompts and compares each output with its isolated reference.
+- Acceptance cold-starts exact, stock, paired, tiles and quad, then restarts
+  exact for rollback. It checks eight fixed 1,024-token prompts with 256
+  generated tokens, mixed sampling, streaming, readiness and drain.
+  Review the individual logs and drift.json. Any text mismatch fails.
+- Qualification checks 3,136 CUDA samples against a CPU reference and runs
+  three bursts each at 8, 32, 64 and 128 clients. Each request uses 1,024
+  input tokens and 256 forced output tokens. A missed active-slot target,
+  output drift, missing visible text or p99 first visible text above five
+  seconds fails the check. Keep the raw rows. Small bursts measure the
+  worst request at p99. These checks do not establish real-traffic quality,
+  multi-hour reliability or performance relative to another server.
+
+The default command runs quad. Use `bash run.sh serve exact` for the
+single-prompt fallback, or pass stock, paired or tiles. All profiles share
+one compiled library. Stock disables exact batch mode, paired groups two
+prompts, tiles adds tuned launch dimensions and quad groups up to four.
+These modes do not promise binary equivalence with earlier builds.
+
+For supervised serving, set BONSAI_PORT if port 8000 is occupied. Keep
+/admin/drain private. Route requests only after GET /ready returns 200.
+It reports mode, process ID, queue depth, active slots and completed count.
+GET /health checks engine liveness. Remove the instance from routing before
+POST /admin/drain. Expect HTTP 503 on /ready and new completions after
+drain starts. Wait for a successful drain with zero in-flight requests before
+stopping the process. A timeout or unhealthy engine requires investigation.
+Keep a known-good installation and its model digest available for rollback.
+Restart it on the same port and verify readiness and smoke results before
+restoring traffic. Do not route traffic to this candidate without independent
+quality, reliability and operational review.

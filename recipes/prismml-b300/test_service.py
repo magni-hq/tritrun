@@ -83,3 +83,63 @@ class HTTP(AioHTTPTestCase):
                 self.assertEqual(r.status, 503)
         async with self.client.get("/health") as r:
             self.assertEqual(r.status, 503)
+
+    async def test_drain(self):
+        async with self.client.get("/ready") as r:
+            self.assertTrue((await r.json())["ready"])
+        async with self.client.post("/admin/drain") as r:
+            self.assertEqual(await r.json(), dict(drained=True, inflight=0))
+        async with self.client.get("/ready") as r:
+            self.assertEqual(r.status, 503)
+        async with self.client.post("/v1/completions", json=dict(prompt="hello")) as r:
+            self.assertEqual(r.status, 503)
+
+    async def test_load_client_stream(self):
+        from load_check import generate
+        result = await generate(self.client, -31, 1, 2)
+        self.assertGreater(result["first_text_s"], 0)
+        self.assertLessEqual(result["first_text_s"], result["elapsed_s"])
+
+    async def test_draining_with_pending(self):
+        import asyncio
+        server = self.server_impl
+        job = Request(dict(prompt="abc", max_tokens=3), server.engine.tok, False, 10)
+        server.pending.append(job)
+        task = asyncio.create_task(self.client.post("/admin/drain"))
+        await asyncio.sleep(.01)
+        self.assertFalse(task.done())
+        server.wake.set()
+        async with await task as r:
+            self.assertEqual(r.status, 200)
+        self.assertEqual(job.output, [2, 3, 3])
+
+
+class NativeProfiles(unittest.TestCase):
+    def test_profiles_and_ragged_groups(self):
+        for mode, width in (("stock", 1), ("exact", 1), ("paired", 2), ("tiles", 2), ("quad", 4)):
+            base = fixture()
+            server = Server(base.engine, base.sampler, 10, slots=7, mode=mode)
+            jobs = [Request(dict(prompt=[1]*256, max_tokens=2), server.engine.tok, False, 10)
+                    for _ in range(7)]
+            server.pending.extend(jobs)
+            for _ in range(3):
+                server.step()
+            self.assertEqual([job.output for job in jobs], [[2,3]]*7)
+            self.assertEqual(base.engine.batch_prefill_quad.call_count, 2 if width == 4 else 0)
+            self.assertEqual(base.engine.batch_prefill_pair.call_count, {1:0, 2:6, 4:2}[width])
+            self.assertEqual(base.engine.batch_prefill.call_count, 14 if width == 1 else 2)
+
+    def test_nearest_rank(self):
+        from load_check import summarize
+        rows = [dict(first_text_s=i, elapsed_s=i+1) for i in range(1,129)]
+        self.assertEqual(summarize(rows[::-1],128)["p99_first_text_s"],127)
+
+    def test_sampler_reference_boundaries(self):
+        from check_sampler import reference
+        row = np.array([0., 2., 1.], dtype=np.float32)
+        options = SimpleNamespace(top_k=0, min_p=0., top_p=1., temperature=1.)
+        self.assertEqual(reference(row, options, .99), 0)
+        options.top_k = 2
+        self.assertEqual(reference(row, options, .99), 2)
+        options.top_p = .1
+        self.assertEqual(reference(row, options, .99), 1)

@@ -1,0 +1,100 @@
+"""Measure visible text, actual active slots and repeatability on the local service."""
+import argparse
+import asyncio
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from time import monotonic
+
+import aiohttp
+
+
+def summarize(rows, peak):
+    first = sorted(r["first_text_s"] for r in rows)
+    return dict(requests=len(rows), peak_active=peak,
+                p99_first_text_s=first[math.ceil(len(rows)*0.99)-1],
+                worst_completion_s=max(r["elapsed_s"] for r in rows))
+
+
+async def generate(client, index, prompt_len, tokens):
+    payload = dict(prompt=[32 + index] * prompt_len, max_tokens=tokens,
+                   ignore_eos=True, stream=True, temperature=0)
+    started = monotonic()
+    first = None
+    chunks = []
+    finish = None
+    async with client.post("/v1/completions", json=payload) as response:
+        response.raise_for_status()
+        async for line in response.content:
+            if line.strip() == b"data: [DONE]":
+                break
+            if not line.strip():
+                continue
+            if not line.startswith(b"data: "):
+                raise ValueError("invalid SSE event")
+            choice = json.loads(line[6:])["choices"][0]
+            text = choice["text"]
+            if first is None and text.strip():
+                first = monotonic() - started
+            chunks.append(text)
+            finish = choice["finish_reason"]
+        else:
+            raise ValueError("incomplete SSE stream")
+    if first is None or finish != "length":
+        raise ValueError("missing visible text or premature stop")
+    return dict(index=index, first_text_s=first, elapsed_s=monotonic()-started,
+                digest=hashlib.sha256("".join(chunks).encode()).hexdigest())
+
+
+async def run(out, repeats, users, prompt_len, tokens, target):
+    url = "http://127.0.0.1:" + os.getenv("BONSAI_PORT", "8000")
+    out.mkdir()
+    failures = []
+    references = {}
+    async with aiohttp.ClientSession(url, connector=aiohttp.TCPConnector(limit=140),
+                                     timeout=aiohttp.ClientTimeout(total=900)) as client:
+        async def status():
+            async with client.get("/ready") as response:
+                response.raise_for_status()
+                return await response.json()
+
+        initial = await status()
+        (out / "config.json").write_text(json.dumps(dict(server=initial, users=users, repeats=repeats,
+            prompt_tokens=prompt_len, output_tokens=tokens, target_s=target)))
+        with (out / "rows.jsonl").open("x") as rows_file, (out / "summary.jsonl").open("x") as summaries:
+            for n in users:
+                for trial in range(repeats):
+                    pending = asyncio.gather(*(generate(client, i, prompt_len, tokens) for i in range(n)))
+                    peak = 0
+                    while not pending.done():
+                        current = await status()
+                        if current["pid"] != initial["pid"]:
+                            raise RuntimeError("server restarted during validation")
+                        peak = max(peak, current["active"])
+                        await asyncio.sleep(0.05)
+                    rows = await pending
+                    for row in rows:
+                        if references.setdefault(row["index"], row["digest"]) != row["digest"]:
+                            failures.append([n, trial, row["index"], "text drift"])
+                        print(json.dumps(dict(row, users=n, trial=trial)), file=rows_file, flush=True)
+                    summary = dict(summarize(rows, peak), trial=trial)
+                    print(json.dumps(summary), file=summaries, flush=True)
+                    print(summary, flush=True)
+                    if peak != n or summary["p99_first_text_s"] > target:
+                        failures.append([n, trial, "load or latency target missed"])
+    (out / "failures.json").write_text(json.dumps(failures))
+    if failures:
+        raise SystemExit("load check failed, see failures.json")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--users", nargs="+", type=int, default=[8, 32, 64, 128])
+    parser.add_argument("--repeats", type=int, default=3)
+    args = parser.parse_args()
+    if args.repeats < 1 or not all(1 <= n <= 128 for n in args.users):
+        parser.error("use positive repeats and 1..128 users")
+    asyncio.run(run(args.out, args.repeats, args.users, 1024, 256, 5.0))

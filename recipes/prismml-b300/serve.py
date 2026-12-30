@@ -3,6 +3,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import random
 import time
 import uuid
@@ -77,15 +78,24 @@ class Request:
 
 
 class Server:
-    def __init__(self, engine, sampler, vocab, slots=SLOTS):
+    def __init__(self, engine, sampler, vocab, slots=SLOTS, mode="quad"):
         self.engine, self.sampler, self.vocab = engine, sampler, vocab
         self.pending = deque()
         self.active = {}
         self.free = list(reversed(range(slots)))
         self.wake = asyncio.Event()
         self.failed = False
+        self.draining = False
+        self.mode = mode
+        self.width = {"stock": 1, "exact": 1, "paired": 2, "tiles": 2, "quad": 4}[mode]
+        self.completed = 0
+        self.inflight = 0
 
     def step(self):
+        for _ in self.iter_step():
+            pass
+
+    def iter_step(self):
         while self.free and self.pending:
             job = self.pending.popleft()
             if not job.cancelled:
@@ -102,24 +112,32 @@ class Server:
         # Advance each live request at most once, including new prompt tails.
         if decode:
             self.advance(decode, False)
+            yield
         for pos, slots in groups.items():
             full = [s for s in slots if len(self.active[s].tokens) - pos >= 128 and
                     (not self.active[s].temperature or len(self.active[s].tokens) - pos > 128)]
-            while len(full) >= 2:
-                width = 4 if len(full) >= 4 else 2
+            while self.width >= 2 and len(full) >= 2:
+                width = 4 if self.width == 4 and len(full) >= 4 else 2
                 batch, full = full[:width], full[width:]
                 jobs = [self.active[s] for s in batch]
                 fn = self.engine.batch_prefill_quad if width == 4 else self.engine.batch_prefill_pair
-                ids = fn([j.tokens[pos:pos+128] for j in jobs], batch, pos, True)
+                emit = any(j.pos + 128 == len(j.tokens) for j in jobs)
+                ids = fn([j.tokens[pos:pos+128] for j in jobs], batch, pos, emit)
+                if not emit:
+                    ids = [None] * width
                 for s, job, token in zip(batch, jobs, ids, strict=True):
                     slots.remove(s)
                     job.pos += 128
                     if job.pos == len(job.tokens):
                         job.emit(token, self.engine.tok.eos_id)
+                yield
             for slot in slots:
-                self.advance([slot], True)
+                if not self.active[slot].cancelled:
+                    self.advance([slot], True)
+                    yield
         for slot, job in list(self.active.items()):
             if job.reason or job.cancelled:
+                self.completed += int(job.reason is not None)
                 del self.active[slot]
                 self.free.append(slot)
 
@@ -159,8 +177,8 @@ class Server:
                 await self.wake.wait()
                 self.wake.clear()
                 while self.active or self.pending:
-                    self.step()
-                    await asyncio.sleep(0)
+                    for _ in self.iter_step():
+                        await asyncio.sleep(0)
         except Exception:
             logging.exception("Engine stopped")
             self.failed = True
@@ -175,8 +193,9 @@ class Server:
             job = Request(await request.json(), self.engine.tok, chat, self.vocab)
         except (ValueError, OverflowError) as exc:
             raise web.HTTPBadRequest(text=str(exc)) from exc
-        if self.failed or len(self.pending) >= SLOTS:
+        if self.failed or self.draining or len(self.pending) >= SLOTS:
             raise web.HTTPServiceUnavailable()
+        self.inflight += 1
         self.pending.append(job)
         self.wake.set()
         meta = dict(id="cmpl-" + uuid.uuid4().hex, created=int(time.time()), model=MODEL)
@@ -218,6 +237,7 @@ class Server:
                     await response.write(b"data: [DONE]\n\n")
                     return response
         finally:
+            self.inflight -= 1
             job.cancelled = True
 
     def app(self):
@@ -232,7 +252,27 @@ class Server:
         async def health(request):
             return web.json_response({"ready": not self.failed}, status=503 if self.failed else 200)
 
+        async def ready(request):
+            ok = not self.failed and not self.draining
+            return web.json_response(dict(ready=ok, mode=self.mode, inflight=self.inflight,
+                                          queued=len(self.pending), active=len(self.active),
+                                          completed=self.completed, pid=os.getpid()),
+                                     status=200 if ok else 503)
+
+        async def drain(request):
+            self.draining = True
+            deadline = time.monotonic() + 120
+            while self.inflight or self.active or self.pending:
+                if self.failed or time.monotonic() >= deadline:
+                    raise web.HTTPServiceUnavailable(text="drain incomplete")
+                await asyncio.sleep(0.05)
+            if self.failed:
+                raise web.HTTPServiceUnavailable()
+            return web.json_response(dict(drained=True, inflight=0))
+
         app.cleanup_ctx.append(lifecycle)
+        app.router.add_get("/ready", ready)
+        app.router.add_post("/admin/drain", drain)
         app.router.add_get("/health", health)
         for path in ("/v1/completions", "/v1/chat/completions"):
             app.router.add_post(path, self.handle)
@@ -247,5 +287,5 @@ if __name__ == "__main__":
         raise RuntimeError("Rebuild with quad support")
     engine.lib.tr_vocab.argtypes = [ctypes.c_void_p]
     vocab = engine.lib.tr_vocab(engine.h)
-    server = Server(engine, Sampler(SLOTS, vocab), vocab)
-    web.run_app(server.app(), host="127.0.0.1", port=8000, handler_cancellation=True)
+    server = Server(engine, Sampler(SLOTS, vocab), vocab, mode=os.environ.get("BONSAI_MODE", "quad"))
+    web.run_app(server.app(), host="127.0.0.1", port=int(os.getenv("BONSAI_PORT", "8000")), handler_cancellation=True)

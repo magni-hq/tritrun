@@ -1,12 +1,13 @@
 """Exercise the running local service. Requires a real model and GPU."""
 import asyncio
 import json
+import os
 
 from aiohttp import ClientSession
 
 
-async def main():
-    async with ClientSession("http://127.0.0.1:8000", raise_for_status=True) as client:
+async def main(url=None):
+    async with ClientSession(url or "http://127.0.0.1:" + os.getenv("BONSAI_PORT", "8000"), raise_for_status=True) as client:
         async with client.get("/health") as r:
             if not (await r.json())["ready"]:
                 raise RuntimeError("engine unavailable")

@@ -90,12 +90,18 @@ if __name__ == "__main__":
     parser.add_argument("counts", nargs="*", type=int)
     parser.add_argument("--prompt-len", type=int, choices=(1024, 8192, 32768), default=1024)
     parser.add_argument("--quad", action="store_true")
+    parser.add_argument("--ctx", type=int)
+    parser.add_argument("--slots", type=int, choices=range(1,129))
     args = parser.parse_args()
     counts = args.counts or (8, 32, 64, 128)
     if any(n < 8 or n > 128 for n in counts):
         parser.error("counts must be in [8, 128]")
-    e = Engine(args.model, ctx=args.prompt_len + 256, mtp=False)
-    e.batch_init(max(counts))
+    ctx = args.ctx if args.ctx is not None else args.prompt_len + 256
+    capacity = args.slots or max(counts)
+    if ctx < args.prompt_len + 256 or capacity < max(counts):
+        parser.error("requested shape exceeds capacity")
+    e = Engine(args.model, ctx=ctx, mtp=False)
+    e.batch_init(capacity)
     prefill(e, [[i]*1024 for i in range(2)], True)
     if args.quad:
         prefill(e, [[i]*1024 for i in range(4)], True, True)
