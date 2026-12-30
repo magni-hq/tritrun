@@ -12,6 +12,8 @@
 
 </div>
 
+**[Standalone PrismML Bonsai 27B recipe for B300](recipes/prismml-b300/)** · CUDA source, HTTP server, setup and validation
+
 ---
 
 tritrun is a standalone CUDA inference engine for PrismML's

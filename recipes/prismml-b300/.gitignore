@@ -1,0 +1,6 @@
+*.gguf
+*.part.*
+*.so
+.venv/
+__pycache__/
+parity.jsonl
