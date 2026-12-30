@@ -125,6 +125,7 @@ struct {int yrows;} out;
 std::vector<int> lengths(128),pair_lengths;
 #define CK(expr) expr
 void cudaMemsetAsync(int *p,int v,size_t n,int){memset(p,v,n);}
+void cudaMemcpyAsync(float *p,int q,size_t n,int,int){assert(n==n_vocab*sizeof(float)); *p=q;}
 void cudaMemcpyAsync(int *p,int *q,size_t n,int,int){memcpy(p,q,n);}
 void embed_upload(const int*,int,int){}
 void step_body(int n,int,int mode){
@@ -179,7 +180,9 @@ int main() {
             auto old=lengths;
             forced[ids[1]]=true;
             masks=0;
-            assert(prefill_group(tokens,ids,n,pos,pos?next:nullptr)==0);
+            float scores[4*n_vocab]={};
+            assert(prefill_group(tokens,ids,n,pos,pos?next:nullptr,pos?scores:nullptr)==0);
+            if(pos) for(int i=0;i<n;i++) assert(scores[i*n_vocab]==128*i+127);
             assert(masks==(pos?1:0));
             forced[ids[1]]=false;
             ++before;

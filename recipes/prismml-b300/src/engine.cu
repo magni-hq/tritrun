@@ -4877,6 +4877,20 @@ int tr_force_length(void* p, int slot, int enabled) {
 int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next, float* logits) {
     return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;
 }
+// Return one final distribution per prompt, never one per input position.
+int tr_prompt_heads(void* p, int width, int count, const int* tokens, const int* slots,
+                    int pos, int* next, float* logits) {
+    if (!p || !tokens || !slots || !next || !logits || count < 1 || count > 128 ||
+        pos < 0 || pos > ((Engine*)p)->ctx - count) return -1;
+    Engine* e = (Engine*)p;
+    if (width == 1) {
+        int ids[128], positions[128];
+        for (int i=0; i<count; ++i) { ids[i]=slots[0]; positions[i]=pos+i; }
+        return e->batch_step(count, tokens, ids, positions, next, logits, true);
+    }
+    if (count != 128 || (width != 2 && width != 4)) return -1;
+    return e->prefill_group(tokens, slots, width, pos, next, logits);
+}
 int tr_batch_prefill_pair(void* p, const int* tokens, int a, int b, int pos, int* next) {
     const int slots[] = {a, b};
     return p ? ((Engine*) p)->prefill_group(tokens, slots, 2, pos, next) : -1;

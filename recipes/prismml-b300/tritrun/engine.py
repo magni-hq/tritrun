@@ -221,6 +221,33 @@ class Engine:
             raise ValueError("invalid prompt group or quad support disabled")
         return list(out) if emit else None
 
+    def prompt_heads(self, prompts, slots, position):
+        """Consume final chunks with one logit row per sequence."""
+        import numpy as np
+        rows = [list(r) for r in prompts]
+        slots = list(slots)
+        width = len(rows)
+        if width not in (1, 2, 4) or len(slots) != width or len(set(slots)) != width:
+            raise ValueError("invalid group")
+        count = len(rows[0])
+        if (not 1 <= count <= 128 or (width > 1 and count != 128)
+                or any(len(r) != count for r in rows)
+                or any(type(s) is not int or not 0 <= s < self.capacity for s in slots)
+                or type(position) is not int or not 0 <= position <= self.ctx-count):
+            raise ValueError("invalid prompt chunks")
+        ip = ctypes.POINTER(ctypes.c_int)
+        fp = ctypes.POINTER(ctypes.c_float)
+        fn = self.lib.tr_prompt_heads
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ip, ip, ctypes.c_int, ip, fp]
+        self.lib.tr_vocab.argtypes = [ctypes.c_void_p]
+        scores = np.empty((width, self.lib.tr_vocab(self.h)), dtype=np.float32)
+        ids = (ctypes.c_int * width)()
+        tokens = self._batch_array([t for row in rows for t in row])
+        if fn(self.h, width, count, tokens, self._batch_array(slots), position, ids,
+              scores.ctypes.data_as(fp)):
+            raise ValueError("invalid prompt heads request")
+        return list(ids), scores
+
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""
         if not 0 <= slot < getattr(self, "capacity", 0) or not 1 <= len(tokens) <= 128 or not 0 <= position < self.ctx:

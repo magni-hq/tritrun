@@ -26,7 +26,7 @@ void pair_recurrent(Layer& b, int pos) {
                           128, slots, group_conv && !pos);
 }
 
-int prefill_group(const int* tokens, const int* slots, int count, int pos, int* next) {
+int prefill_group(const int* tokens, const int* slots, int count, int pos, int* next, float* logits = nullptr) {
     const int rows = count * 128;
     if (kmax < rows || !tokens || !slots || pos < 0 || pos > ctx - 128) return -1;
     for (int i = 0; i < count; ++i) {
@@ -49,6 +49,8 @@ int prefill_group(const int* tokens, const int* slots, int count, int pos, int* 
             prep(0, rx + r * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, 1);
             lm_head(1, slot(128) + r, y_logits);
             if (forced[slots[i]]) mask_bonsai_eog<<<1, 5, 0, st>>>(y_logits, out.yrows, 1u);
+            if (logits) CK(cudaMemcpyAsync(logits + (size_t)i*n_vocab, y_logits,
+                                            n_vocab * sizeof(float), cudaMemcpyDeviceToHost, st));
             argmax_kernel<<<128, 256, 0, st>>>(y_logits, out.yrows, n_vocab, am + i);
         }
         CK(cudaMemcpyAsync(am_host, am, count * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));

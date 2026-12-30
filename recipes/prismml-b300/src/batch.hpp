@@ -92,7 +92,10 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         L.swap(prompt);
         if (last_only) {
             sync();
-            next[0] = argmax_tok(am_host[logit_rows(K)-1]);
+            const int row = logit_rows(K)-1;
+            next[0] = argmax_tok(am_host[row]);
+            if (logits) CK(cudaMemcpy(logits, y_logits + (size_t)row * out.yrows,
+                                      n_vocab * sizeof(float), cudaMemcpyDeviceToHost));
             return;
         }
     } else {

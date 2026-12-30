@@ -17,6 +17,7 @@ def fixture(slots=8):
     engine.batch_prefill_pair.return_value = [2] * 2
     engine.batch_step.side_effect = lambda t, s, p: [3] * len(t)
     engine.batch_step_with_logits.side_effect = lambda t, s, p: ([3]*len(t), np.zeros((len(t), 10)))
+    engine.prompt_heads.side_effect = lambda prompts, slots, pos: ([2]*len(slots), np.zeros((len(slots), 10)))
     sampler = Mock()
     sampler.draw.side_effect = lambda rows, jobs: [4] * len(jobs)
     return Server(engine, sampler, 10, slots)
@@ -51,6 +52,20 @@ class Batches(unittest.TestCase):
         forced = Request(dict(prompt=[1], ignore_eos=True), tok, False, 10)
         with self.assertRaises(RuntimeError):
             forced.emit(8, 9)
+
+    def test_sampled_prompt_heads(self):
+        for width in (1,2,4):
+            server = fixture(width)
+            jobs = [Request(dict(prompt=[1]*128, temperature=float(i%2==0), max_tokens=1),
+                            server.engine.tok, False, 10) for i in range(width)]
+            server.pending.extend(jobs)
+            server.step()
+            server.engine.prompt_heads.assert_called_once()
+            server.engine.batch_step_with_logits.assert_not_called()
+            self.assertEqual([j.output for j in jobs], [[4],[2],[4],[2]][:width])
+            rows, sampled = server.sampler.draw.call_args.args
+            self.assertEqual(rows.shape, (len(jobs[::2]),10))
+            self.assertEqual(sampled, jobs[::2])
 
     def test_cancel_and_reuse(self):
         server = fixture(1)

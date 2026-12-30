@@ -66,7 +66,8 @@ the problem. Do not run multiple workers on the same GPU.
   Full queues return HTTP 503.
 - The engine uses FP16 KV, exact batch mode, no drafts and up to four
   simultaneous 128-token prompt chunks. Short tails use individual calls.
-  Sampling uses the CUDA nucleus kernel.
+  Sampled prompts return one final logit row per sequence for the CUDA
+  nucleus sampler. Nonfinal chunks consume no random draws.
 
 This is an evaluation recipe. Validate the target GPU, output quality and
 latency before routing customer traffic. No production qualification or
