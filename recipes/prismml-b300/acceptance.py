@@ -11,6 +11,7 @@ import time
 
 import aiohttp
 
+from load_check import has_visible_text
 from smoke import main as smoke
 
 
@@ -45,7 +46,7 @@ async def check_server(folder, name):
                         response.raise_for_status()
                         row = await response.json()
                     text = row["choices"][0]["text"]
-                    if not text.strip() or row["usage"] != dict(prompt_tokens=1024, completion_tokens=256,
+                    if not has_visible_text(text) or row["usage"] != dict(prompt_tokens=1024, completion_tokens=256,
                                                         total_tokens=1280):
                         raise ValueError("missing or truncated completion")
                     return dict(index=i, seconds=time.monotonic()-begin,

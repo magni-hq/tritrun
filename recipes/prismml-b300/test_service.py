@@ -152,6 +152,16 @@ class HTTP(AioHTTPTestCase):
         self.assertEqual(row["characters"], 2)
         self.assertIsNone(summarize([row], 1)["p99_first_text_s"])
 
+    async def test_replacement_only_is_not_visible(self):
+        from load_check import generate, summarize, has_visible_text
+        self.assertFalse(has_visible_text(" \ufffd\n\ufffd"))
+        self.assertTrue(has_visible_text("\ufffd中文"))
+        self.server_impl.engine.tok.decode = lambda ids: "\ufffd" * len(ids)
+        row = await generate(self.client, -31, 1, 2)
+        self.assertEqual(row["errors"], ["replacement-only output"])
+        self.assertIsNone(row["first_text_s"])
+        self.assertEqual(summarize([row], 1)["replacement_only"], 1)
+
     async def test_load_client_stream(self):
         from load_check import generate
         result = await generate(self.client, -31, 1, 2)

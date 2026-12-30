@@ -11,10 +11,16 @@ from time import monotonic
 import aiohttp
 
 
+def has_visible_text(text):
+    # Broken UTF-8 can decode to a long string of replacement characters.
+    return bool(text.replace("\ufffd", "").strip())
+
+
 def summarize(rows, peak):
     first = sorted(r["first_text_s"] for r in rows if r["first_text_s"] is not None)
     return dict(requests=len(rows), peak_active=peak,
                 missing_visible=len(rows)-len(first),
+                replacement_only=sum(bool(r.get("replacement_only")) for r in rows),
                 p99_first_text_s=first[math.ceil(len(rows)*0.99)-1] if len(first)==len(rows) else None,
                 worst_visible_s=max(first, default=None),
                 worst_completion_s=max(r["elapsed_s"] for r in rows))
@@ -44,7 +50,7 @@ async def generate(client, index, prompt_len, tokens):
                 continue
             choice = event["choices"][0]
             text = choice["text"]
-            if first is None and text.strip():
+            if first is None and has_visible_text(text):
                 first = monotonic() - started
             chunks.append(text)
             finish = choice["finish_reason"]
@@ -53,11 +59,12 @@ async def generate(client, index, prompt_len, tokens):
     errors = []
     if usage != dict(prompt_tokens=prompt_len, completion_tokens=tokens, total_tokens=prompt_len+tokens):
         errors.append("invalid token accounting")
+    replacement_only = first is None and any("\ufffd" in text for text in chunks)
     if first is None:
-        errors.append("missing visible text")
+        errors.append("replacement-only output" if replacement_only else "missing visible text")
     if finish != "length":
         errors.append("premature stop")
-    return dict(index=index, usage=usage, errors=errors, finish=finish, events=len(chunks),
+    return dict(index=index, replacement_only=replacement_only, usage=usage, errors=errors, finish=finish, events=len(chunks),
                 characters=sum(map(len, chunks)), first_text_s=first, elapsed_s=monotonic()-started,
                 digest=hashlib.sha256("".join(chunks).encode()).hexdigest())
 

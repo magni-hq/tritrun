@@ -94,7 +94,11 @@ qualify a release.
   output drift, incorrect token counts or missing visible text fails the
   check. The five-second p99 first-text target is diagnostic. Compare blank
   responses on the identical prompt and generation settings with native
-  PrismML before attributing a cause. Keep the raw rows. Small bursts measure the
+  PrismML before attributing a cause. A response consisting entirely of
+  whitespace or Unicode replacement characters has no usable text.
+  The repeated-ID stress test includes partial UTF-8 byte tokens. The
+  summary reports replacement-only responses separately. Never infer
+  natural-language quality from these stress prompts. Keep the raw rows. Small bursts measure the
   worst request at p99. These checks do not establish real-traffic quality,
   multi-hour reliability or performance relative to another server.
 

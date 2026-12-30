@@ -4,6 +4,7 @@ import json
 import os
 
 from aiohttp import ClientSession
+from load_check import has_visible_text
 
 
 async def main(url=None):
@@ -18,7 +19,7 @@ async def main(url=None):
                         top_p=0.95, seed=index)
             async with client.post("/v1/completions", json=data) as r:
                 result = await r.json()
-                if result["usage"]["completion_tokens"] != 8 or not result["choices"][0]["text"]:
+                if result["usage"]["completion_tokens"] != 8 or not has_visible_text(result["choices"][0]["text"]):
                     raise RuntimeError("incomplete generation")
                 return result["choices"][0]["text"]
 
