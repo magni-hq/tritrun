@@ -57,7 +57,9 @@ the problem. Do not run multiple workers on the same GPU.
   `{"include_usage":true}` to receive final token counts with empty choices
   before [DONE].
 - Generation accepts max_tokens (default 256), temperature (default zero for
-  greedy), top_p, top_k, min_p, seed and ignore_eos. Unsupported fields return
+  greedy), top_p, top_k, min_p, seed and ignore_eos. Forced generation
+  masks Bonsai end tokens before greedy selection or sampling. Rebuild
+  both libraries after updating the recipe. Unsupported fields return
   HTTP 400. The server implements this subset of the OpenAI interface.
 - 128 active slots share one engine. Each sequence has 4,096 tokens including
   chat formatting and output. The queue holds up to 128 additional requests.

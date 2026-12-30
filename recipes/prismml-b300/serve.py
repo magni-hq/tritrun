@@ -46,6 +46,7 @@ class Request:
         if type(self.limit) is not int or self.limit < 1 or len(self.tokens) + self.limit > CTX:
             raise ValueError("prompt plus positive max_tokens must fit 4096")
         self.stream = data.get("stream", False)
+        self.eog = getattr(tok, "eog_ids", (tok.eos_id,))
         self.ignore = data.get("ignore_eos", False)
         seed = data.get("seed")
         if type(self.stream) is not bool or type(self.ignore) is not bool or (seed is not None and type(seed) is not int):
@@ -72,7 +73,9 @@ class Request:
         self.reason = None
 
     def emit(self, token, eos):
-        if token == eos and not self.ignore:
+        if token in self.eog and self.ignore:
+            raise RuntimeError("forced generation selected a suppressed end token")
+        if token in self.eog or token == eos:
             self.reason = "stop"
         else:
             self.output.append(token)
@@ -104,7 +107,9 @@ class Server:
         while self.free and self.pending:
             job = self.pending.popleft()
             if not job.cancelled:
-                self.active[self.free.pop()] = job
+                slot = self.free.pop()
+                self.engine.force_length(slot, job.ignore)
+                self.active[slot] = job
         groups = defaultdict(list)
         decode = []
         for slot, job in self.active.items():

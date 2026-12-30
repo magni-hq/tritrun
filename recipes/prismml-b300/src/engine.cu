@@ -2533,6 +2533,17 @@ __global__ void l2pf_kernel(const L2Pf f) {
     }
 }
 
+// Pinned Bonsai GGUF. Suppress end-of-generation logits before both
+// greedy selection and sampling. Each bit describes a row, not a slot.
+__global__ void mask_bonsai_eog(float* logits, int stride, unsigned mask) {
+    const int row = threadIdx.x / 5;
+    const int col = threadIdx.x % 5;
+    if (mask & (1u << row)) {
+        const int id = col == 0 ? 248044 : col == 1 ? 248046 : 248063 + col - 2;
+        logits[row * stride + id] = __int_as_float(0xff800000);
+    }
+}
+
 // packed argmax: key = (order-preserving value bits) << 32 | (~index), so ties keep the lowest index; one atomic per warp
 __global__ void argmax_kernel(const float* y, int yrows, int n, ssq_t* out) {
     const int k = blockIdx.y;
@@ -4547,7 +4558,7 @@ struct Engine {
         }
         if (!cap_only) CK(cudaGraphLaunch(it->second, st));
     }
-    void step_body(int K, int pos, int want_logits) {
+    void step_body(int K, int pos, int want_logits, bool force_length = false) {
         // the memsets come first, so that every later kernel of the step follows a kernel (programmatic dependent launch)
         CK(cudaMemsetAsync(ssq, 0, (size_t) (2 * 64 + 2) * KMAX * sizeof(ssq_t), st));
         if (want_logits == 2) CK(cudaMemsetAsync(am, 0, (size_t) KMAX * sizeof(ssq_t), st));
@@ -4560,7 +4571,8 @@ struct Engine {
             prep(0, rx + (size_t) L0 * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, Kl);
             lm_head(Kl, slot(128) + L0, y_logits);
             if (want_logits == 2) {
-                klaunch(true, argmax_kernel, dim3(128, Kl), dim3(256), 0, st, (const float*) y_logits, out.yrows, n_vocab, am);
+                if (force_length) mask_bonsai_eog<<<1, 5*KLOG, 0, st>>>(y_logits, out.yrows, 1u << (Kl-1));
+                klaunch(!force_length, argmax_kernel, dim3(128, Kl), dim3(256), 0, st, (const float*) y_logits, out.yrows, n_vocab, am);
                 CK(cudaMemcpyAsync(am_host, am, (size_t) Kl * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));
             }
             else {                                                  // 1: tr_eval (up to KHOST rows, else the last one); 3: every row
@@ -4855,6 +4867,12 @@ int tr_batch_prefill_groups(void* p) {
 }
 int tr_batch_init(void* p, int capacity) {
     return p ? ((Engine*) p)->batch_init(capacity) : -1;
+}
+int tr_force_length(void* p, int slot, int enabled) {
+    Engine* e = (Engine*) p;
+    if (!e || slot < 0 || slot >= (int)e->lengths.size() || e->n_vocab <= 248065) return -1;
+    e->forced[slot] = enabled != 0;
+    return 0;
 }
 int tr_batch_step(void* p, int K, const int* tokens, const int* slots, const int* positions, int* next, float* logits) {
     return p ? ((Engine*) p)->batch_step(K, tokens, slots, positions, next, logits) : -1;

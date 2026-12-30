@@ -36,6 +36,22 @@ class Batches(unittest.TestCase):
         self.assertEqual([j.output for j in jobs], [[2, 3]] * 6 + [[4, 4], [2, 3]])
         self.assertEqual(sorted(server.free), list(range(8)))
 
+    def test_forced_slot_reset_and_end_tokens(self):
+        server = fixture(1)
+        tok = server.engine.tok
+        tok.eog_ids = (8, 9)
+        for flag in (True, False):
+            job = Request(dict(prompt=[1], ignore_eos=flag, max_tokens=1), tok, False, 10)
+            server.pending.append(job)
+            server.step()
+            server.engine.force_length.assert_called_with(0, flag)
+        natural = Request(dict(prompt=[1]), tok, False, 10)
+        natural.emit(8, 9)
+        self.assertEqual((natural.reason, natural.output), ("stop", []))
+        forced = Request(dict(prompt=[1], ignore_eos=True), tok, False, 10)
+        with self.assertRaises(RuntimeError):
+            forced.emit(8, 9)
+
     def test_cancel_and_reuse(self):
         server = fixture(1)
         a, b = [Request(dict(prompt="abc", max_tokens=1), server.engine.tok, False, 10)

@@ -116,6 +116,9 @@ template<int KMAX> void tile(int z) {
 STUB = r"""
 using ssq_t=int;
 constexpr int D_MODEL=1, ctx=32768, n_vocab=100;
+bool forced[128]={};
+int masks=0;
+void mask_bonsai_eog(int,int,unsigned bits){assert(bits==1);++masks;}
 int kmax=512, pair_count=0, pair_slots[4]={-1,-1,-1,-1}, calls=0;
 int am[4],am_host[4],rx=0,signs[1],out_norm,y_logits,st,cudaMemcpyDeviceToHost;
 struct {int yrows;} out;
@@ -174,7 +177,11 @@ int main() {
             if(pos==ctx-128) lengths.assign(128,pos);
             pair_lengths=lengths;
             auto old=lengths;
+            forced[ids[1]]=true;
+            masks=0;
             assert(prefill_group(tokens,ids,n,pos,pos?next:nullptr)==0);
+            assert(masks==(pos?1:0));
+            forced[ids[1]]=false;
             ++before;
             assert(pair_count==0 && calls==before);
             for(int id:pair_slots) assert(id==-1);

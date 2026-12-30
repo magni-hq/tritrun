@@ -5,6 +5,8 @@ int* batch_slots = nullptr;
 int* batch_pos = nullptr;
 float* batch_scratch = nullptr;
 int batch_max_len = 0;
+bool forced[128] = {};
+static_assert(KLOG <= 32, "row mask width");
 
 int batch_init(int capacity) {
     if (capacity < 1 || capacity > 128 || !lengths.empty()) return -1;
@@ -86,7 +88,7 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         }
         embed_upload(tokens, K, positions[0]);
         L.swap(prompt);
-        step_body(K, positions[0], last_only ? 2 : 0);
+        step_body(K, positions[0], last_only ? 2 : 0, forced[s]);
         L.swap(prompt);
         if (last_only) {
             sync();
@@ -109,6 +111,9 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         prep(0, rx + (size_t) i * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, n);
         lm_head(n, slot(128) + i, y_logits);
         CK(cudaMemsetAsync(am + i, 0, n * sizeof(ssq_t), st));
+        unsigned mask = 0;
+        for (int k = 0; k < n; ++k) if (forced[slots[i+k]]) mask |= 1u << k;
+        if (mask) mask_bonsai_eog<<<1, 5*KLOG, 0, st>>>(y_logits, out.yrows, mask);
         argmax_kernel<<<dim3(128, n), 256, 0, st>>>(y_logits, out.yrows, n_vocab, am + i);
         if (logits) CK(cudaMemcpy2DAsync(logits + (size_t) i * n_vocab, n_vocab * sizeof(float),
             y_logits, out.yrows * sizeof(float), n_vocab * sizeof(float), n, cudaMemcpyDeviceToHost, st));

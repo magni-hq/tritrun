@@ -48,6 +48,7 @@ int prefill_group(const int* tokens, const int* slots, int count, int pos, int* 
             const int r = 128 * (i + 1) - 1;
             prep(0, rx + r * D_MODEL, D_MODEL, D_MODEL, 0, 0, signs[0], out_norm, 0, nullptr, 1);
             lm_head(1, slot(128) + r, y_logits);
+            if (forced[slots[i]]) mask_bonsai_eog<<<1, 5, 0, st>>>(y_logits, out.yrows, 1u);
             argmax_kernel<<<128, 256, 0, st>>>(y_logits, out.yrows, n_vocab, am + i);
         }
         CK(cudaMemcpyAsync(am_host, am, count * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));

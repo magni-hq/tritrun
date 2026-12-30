@@ -27,6 +27,8 @@ class Tokenizer:
         types = meta.get("tokenizer.ggml.token_type", [1] * len(tokens))
         self.eos_id = int(meta.get("tokenizer.ggml.eos_token_id", -1))
         vocab = {t: i for i, t in enumerate(tokens)}
+        end_tokens = ("<|endoftext|>", "<|im_end|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>")
+        self.eog_ids = tuple(vocab.get(token) for token in end_tokens)
         pairs = [tuple(m.split(" ", 1)) for m in merges]
         t = HFTokenizer(models.BPE(vocab=vocab, merges=pairs, byte_fallback=False))
         t.normalizer = normalizers.NFC()
@@ -93,6 +95,14 @@ class Engine:
         query.argtypes = [ctypes.c_void_p]
         query.restype = ctypes.c_int
         return query(self.h)
+
+    def force_length(self, slot, enabled):
+        if self.tok.eog_ids != (248044, 248046, 248063, 248064, 248065):
+            raise ValueError("unexpected Bonsai end-token mapping")
+        fn = self.lib.tr_force_length
+        fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        if fn(self.h, slot, int(enabled)):
+            raise ValueError("invalid Bonsai slot or vocabulary")
 
     def batch_init(self, capacity: int):
         """Allocate independent slots once. Serialize all calls on this engine."""
