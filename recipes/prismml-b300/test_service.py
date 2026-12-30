@@ -65,6 +65,24 @@ class HTTP(AioHTTPTestCase):
             self.assertIn('"text": "3"', body)
             self.assertTrue(body.endswith("data: [DONE]\n\n"))
 
+    async def test_stream_usage(self):
+        import json
+        for endpoint, payload in [("completions", dict(prompt=[1])),
+                                  ("chat/completions", dict(messages=[dict(role="user", content="x")]))]:
+            payload.update(stream=True, stream_options=dict(include_usage=True), max_tokens=2)
+            async with self.client.post("/v1/"+endpoint, json=payload) as response:
+                frames = (await response.text()).strip().split("\n\n")
+                self.assertEqual(frames[-1], "data: [DONE]")
+                row = json.loads(frames[-2][6:])
+                self.assertEqual(row["choices"], [])
+                self.assertEqual(row["usage"]["completion_tokens"], 2)
+                self.assertEqual(row["usage"]["total_tokens"], row["usage"]["prompt_tokens"]+2)
+
+    async def test_stream_options_validation(self):
+        for stream, opts in [(False, {}), (True, None), (True, {"include_usage": 1}), (True, {"x": True})]:
+            async with self.client.post("/v1/completions", json=dict(prompt=[1], stream=stream, stream_options=opts)) as r:
+                self.assertEqual(r.status, 400)
+
     async def test_eos(self):
         self.server_impl.engine.batch_prefill.return_value = 9
         async with self.client.post("/v1/completions", json=dict(prompt="hello")) as r:

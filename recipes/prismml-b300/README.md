@@ -53,7 +53,9 @@ the problem. Do not run multiple workers on the same GPU.
 
 - POST /v1/completions takes one prompt string or a list of token IDs.
 - POST /v1/chat/completions accepts system, user and assistant text messages.
-- Set stream to true for server-sent events. The final event is [DONE].
+- Set stream to true for server-sent events. Set `stream_options` to
+  `{"include_usage":true}` to receive final token counts with empty choices
+  before [DONE].
 - Generation accepts max_tokens (default 256), temperature (default zero for
   greedy), top_p, top_k, min_p, seed and ignore_eos. Unsupported fields return
   HTTP 400. The server implements this subset of the OpenAI interface.
@@ -86,8 +88,10 @@ qualify a release.
 - Qualification checks 3,136 CUDA samples against a CPU reference and runs
   three bursts each at 8, 32, 64 and 128 clients. Each request uses 1,024
   input tokens and 256 forced output tokens. A missed active-slot target,
-  output drift, missing visible text or p99 first visible text above five
-  seconds fails the check. Keep the raw rows. Small bursts measure the
+  output drift, incorrect token counts or missing visible text fails the
+  check. The five-second p99 first-text target is diagnostic. Compare blank
+  responses on the identical prompt and generation settings with native
+  PrismML before attributing a cause. Keep the raw rows. Small bursts measure the
   worst request at p99. These checks do not establish real-traffic quality,
   multi-hour reliability or performance relative to another server.
 

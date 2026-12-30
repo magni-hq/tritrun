@@ -25,7 +25,7 @@ class Request:
             raise ValueError("expected a tritrun request")
         field = "messages" if chat else "prompt"
         keys = {field, "model", "max_tokens", "temperature", "top_p", "top_k", "min_p",
-                "seed", "stream", "ignore_eos"}
+                "seed", "stream", "stream_options", "ignore_eos"}
         if data.keys() - keys:
             raise ValueError("unsupported request field")
         prompt = data.get(field)
@@ -50,6 +50,11 @@ class Request:
         seed = data.get("seed")
         if type(self.stream) is not bool or type(self.ignore) is not bool or (seed is not None and type(seed) is not int):
             raise ValueError("invalid flags or seed")
+        options = data.get("stream_options", {})
+        if ("stream_options" in data and not self.stream or not isinstance(options, dict)
+                or options.keys() - {"include_usage"} or type(options.get("include_usage", False)) is not bool):
+            raise ValueError("invalid stream_options")
+        self.include_usage = options.get("include_usage", False)
         self.rng = random.Random(seed)
         self.temperature = data.get("temperature", 0)
         self.top_p = data.get("top_p", 1)
@@ -234,6 +239,11 @@ class Server:
                 row = dict(**meta, choices=[choice], object="chat.completion.chunk" if chat else "text_completion")
                 await response.write(("data: " + json.dumps(row) + "\n\n").encode())
                 if reason:
+                    if job.include_usage:
+                        row["choices"] = []
+                        row["usage"] = dict(prompt_tokens=len(job.tokens), completion_tokens=count,
+                                            total_tokens=len(job.tokens)+count)
+                        await response.write(("data: " + json.dumps(row) + "\n\n").encode())
                     await response.write(b"data: [DONE]\n\n")
                     return response
         finally:

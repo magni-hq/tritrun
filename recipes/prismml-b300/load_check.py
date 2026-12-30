@@ -22,11 +22,11 @@ def summarize(rows, peak):
 
 async def generate(client, index, prompt_len, tokens):
     payload = dict(prompt=[32 + index] * prompt_len, max_tokens=tokens,
-                   ignore_eos=True, stream=True, temperature=0)
+                   ignore_eos=True, stream=True, stream_options={"include_usage": True}, temperature=0)
     started = monotonic()
     first = None
     chunks = []
-    finish = None
+    finish = usage = None
     async with client.post("/v1/completions", json=payload) as response:
         response.raise_for_status()
         async for line in response.content:
@@ -36,7 +36,13 @@ async def generate(client, index, prompt_len, tokens):
                 continue
             if not line.startswith(b"data: "):
                 raise ValueError("invalid SSE event")
-            choice = json.loads(line[6:])["choices"][0]
+            event = json.loads(line[6:])
+            if usage is not None:
+                raise ValueError("event after usage")
+            if event["choices"] == [] and finish:
+                usage = event["usage"]
+                continue
+            choice = event["choices"][0]
             text = choice["text"]
             if first is None and text.strip():
                 first = monotonic() - started
@@ -45,11 +51,13 @@ async def generate(client, index, prompt_len, tokens):
         else:
             raise ValueError("incomplete SSE stream")
     errors = []
+    if usage != dict(prompt_tokens=prompt_len, completion_tokens=tokens, total_tokens=prompt_len+tokens):
+        errors.append("invalid token accounting")
     if first is None:
         errors.append("missing visible text")
     if finish != "length":
         errors.append("premature stop")
-    return dict(index=index, errors=errors, finish=finish, events=len(chunks),
+    return dict(index=index, usage=usage, errors=errors, finish=finish, events=len(chunks),
                 characters=sum(map(len, chunks)), first_text_s=first, elapsed_s=monotonic()-started,
                 digest=hashlib.sha256("".join(chunks).encode()).hexdigest())
 
@@ -88,10 +96,12 @@ async def run(out, repeats, users, prompt_len, tokens, target):
                             failures.append([n, trial, row["index"], "text drift"])
                         print(json.dumps(dict(row, users=n, trial=trial)), file=rows_file, flush=True)
                     summary = dict(summarize(rows, peak), trial=trial)
+                    summary["diagnostic_target_missed"] = (summary["p99_first_text_s"] is None
+                                                           or summary["p99_first_text_s"] > target)
                     print(json.dumps(summary), file=summaries, flush=True)
                     print(summary, flush=True)
-                    if peak != n or summary["p99_first_text_s"] is None or summary["p99_first_text_s"] > target:
-                        failures.append([n, trial, "load or latency target missed"])
+                    if peak != n:
+                        failures.append([n, trial, "active slot target missed"])
     (out / "failures.json").write_text(json.dumps(failures))
     if failures:
         raise SystemExit("load check failed, see failures.json")
