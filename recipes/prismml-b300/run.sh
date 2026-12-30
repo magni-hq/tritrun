@@ -27,7 +27,7 @@ case "${1:-serve}" in
     bash model.sh ;;
   test) exec .venv/bin/python -B -m unittest discover ;;
   serve) bash model.sh; exec .venv/bin/python -Bs serve.py ;;
-  parity) bash model.sh; exec .venv/bin/python -Bs -m bench.pair_equal bonsai.gguf 8 --quad --ctx 4096 --slots 128 ;;
+  parity) bash model.sh >&2; exec .venv/bin/python -Bs -m bench.pair_equal bonsai.gguf 8 --quad --ctx 4096 --slots 128 ;;
   accept) exec .venv/bin/python -Bs acceptance.py "${EVIDENCE:?set EVIDENCE to a new directory}" ;;
   smoke) exec .venv/bin/python -Bs smoke.py ;;
   *) echo 'usage: bash run.sh setup|test|serve|smoke|parity|accept' >&2; exit 2 ;;

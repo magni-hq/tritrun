@@ -94,6 +94,15 @@ class HTTP(AioHTTPTestCase):
         async with self.client.post("/v1/completions", json=dict(prompt="hello")) as r:
             self.assertEqual(r.status, 503)
 
+    async def test_blank_stream_fails_without_losing_diagnostics(self):
+        from load_check import generate, summarize
+        self.server_impl.engine.tok.decode = lambda ids: " " * len(ids)
+        row = await generate(self.client, -31, 1, 2)
+        self.assertEqual(row["errors"], ["missing visible text"])
+        self.assertEqual(row["finish"], "length")
+        self.assertEqual(row["characters"], 2)
+        self.assertIsNone(summarize([row], 1)["p99_first_text_s"])
+
     async def test_load_client_stream(self):
         from load_check import generate
         result = await generate(self.client, -31, 1, 2)

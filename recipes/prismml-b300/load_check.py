@@ -12,9 +12,11 @@ import aiohttp
 
 
 def summarize(rows, peak):
-    first = sorted(r["first_text_s"] for r in rows)
+    first = sorted(r["first_text_s"] for r in rows if r["first_text_s"] is not None)
     return dict(requests=len(rows), peak_active=peak,
-                p99_first_text_s=first[math.ceil(len(rows)*0.99)-1],
+                missing_visible=len(rows)-len(first),
+                p99_first_text_s=first[math.ceil(len(rows)*0.99)-1] if len(first)==len(rows) else None,
+                worst_visible_s=max(first, default=None),
                 worst_completion_s=max(r["elapsed_s"] for r in rows))
 
 
@@ -42,9 +44,13 @@ async def generate(client, index, prompt_len, tokens):
             finish = choice["finish_reason"]
         else:
             raise ValueError("incomplete SSE stream")
-    if first is None or finish != "length":
-        raise ValueError("missing visible text or premature stop")
-    return dict(index=index, first_text_s=first, elapsed_s=monotonic()-started,
+    errors = []
+    if first is None:
+        errors.append("missing visible text")
+    if finish != "length":
+        errors.append("premature stop")
+    return dict(index=index, errors=errors, finish=finish, events=len(chunks),
+                characters=sum(map(len, chunks)), first_text_s=first, elapsed_s=monotonic()-started,
                 digest=hashlib.sha256("".join(chunks).encode()).hexdigest())
 
 
@@ -76,13 +82,15 @@ async def run(out, repeats, users, prompt_len, tokens, target):
                         await asyncio.sleep(0.05)
                     rows = await pending
                     for row in rows:
+                        for error in row["errors"]:
+                            failures.append([n, trial, row["index"], error])
                         if references.setdefault(row["index"], row["digest"]) != row["digest"]:
                             failures.append([n, trial, row["index"], "text drift"])
                         print(json.dumps(dict(row, users=n, trial=trial)), file=rows_file, flush=True)
                     summary = dict(summarize(rows, peak), trial=trial)
                     print(json.dumps(summary), file=summaries, flush=True)
                     print(summary, flush=True)
-                    if peak != n or summary["p99_first_text_s"] > target:
+                    if peak != n or summary["p99_first_text_s"] is None or summary["p99_first_text_s"] > target:
                         failures.append([n, trial, "load or latency target missed"])
     (out / "failures.json").write_text(json.dumps(failures))
     if failures:
