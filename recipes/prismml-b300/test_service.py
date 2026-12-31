@@ -5,10 +5,10 @@ from unittest.mock import Mock
 import numpy as np
 from aiohttp.test_utils import AioHTTPTestCase
 
-from serve import Request, Server
+from serve import READS, Request, Server
 
 
-def fixture(slots=8):
+def fixture(slots=8, mode="exact"):
     engine = Mock()
     engine.tok = SimpleNamespace(eos_id=9, encode=lambda x: [1] * len(x),
                                  decode=lambda ids: "".join(map(str, ids)))
@@ -20,22 +20,21 @@ def fixture(slots=8):
     engine.prompt_heads.side_effect = lambda prompts, slots, pos: ([2]*len(slots), np.zeros((len(slots), 10)))
     sampler = Mock()
     sampler.draw.side_effect = lambda rows, jobs: [4] * len(jobs)
-    return Server(engine, sampler, 10, slots)
+    return Server(engine, sampler, 10, slots, mode)
 
 
 class Batches(unittest.TestCase):
     def test_ragged_mixed_reuse(self):
-        server = fixture()
-        jobs = [Request(dict(prompt=[1]*n, max_tokens=2, temperature=float(i == 6)),
-                        server.engine.tok, False, 10)
-                for i, n in enumerate([128]*4 + [256, 256, 257, 1])]
-        server.pending.extend(jobs)
-        for _ in range(4):
-            server.step()
-        server.engine.batch_prefill_quad.assert_called_once()
-        self.assertEqual(server.engine.batch_prefill_pair.call_count, 2)
-        self.assertEqual([j.output for j in jobs], [[2, 3]] * 6 + [[4, 4], [2, 3]])
-        self.assertEqual(sorted(server.free), list(range(8)))
+        for mode in ("exact", "paired", "quad"):
+            server = fixture(mode=mode)
+            jobs = [Request(dict(prompt=[1]*n, max_tokens=2, temperature=float(i == 6)),
+                            server.engine.tok, False, 10)
+                    for i, n in enumerate([128]*4 + [256, 256, 257, 1])]
+            server.pending.extend(jobs)
+            for _ in range(4):
+                server.step()
+            self.assertEqual([j.output for j in jobs], [[2, 3]] * 6 + [[4, 4], [2, 3]])
+            self.assertEqual(sorted(server.free), list(range(8)))
 
     def test_forced_slot_reset_and_end_tokens(self):
         server = fixture(1)
@@ -55,7 +54,7 @@ class Batches(unittest.TestCase):
 
     def test_sampled_prompt_heads(self):
         for width in (1,2,4):
-            server = fixture(width)
+            server = fixture(width, "quad")
             jobs = [Request(dict(prompt=[1]*128, temperature=float(i%2==0), max_tokens=1),
                             server.engine.tok, False, 10) for i in range(width)]
             server.pending.extend(jobs)
@@ -66,6 +65,100 @@ class Batches(unittest.TestCase):
             rows, sampled = server.sampler.draw.call_args.args
             self.assertEqual(rows.shape, (len(jobs[::2]),10))
             self.assertEqual(sampled, jobs[::2])
+
+    def test_burst_answers_one_after_another(self):
+        server = fixture(9)
+        tok = server.engine.tok
+        crowd = [Request(dict(prompt=[1]*128*READS, max_tokens=99), tok, False, 10) for _ in range(8)]
+        server.pending.extend(crowd)
+        for done in (1, 2, 3):
+            server.step()
+            self.assertEqual([bool(j.output) for j in crowd], [True]*done + [False]*(8-done))
+        late = Request(dict(prompt=[1], max_tokens=1), tok, False, 10)
+        server.pending.append(late)
+        server.step()
+        self.assertEqual(late.output, [2])
+        for _ in range(5):
+            server.step()
+        written = [len(j.output) for j in crowd]
+        self.assertEqual(written[:3], [9, 8, 7])
+        self.assertEqual(written, sorted(written, reverse=True))
+        self.assertTrue(all(written))
+
+    def test_reads_bound_each_step(self):
+        for mode in ("exact", "paired", "quad"):
+            server = fixture(3 * READS, mode)
+            engine = server.engine
+            server.pending.extend(Request(dict(prompt=[1]*256, max_tokens=1), engine.tok, False, 10)
+                                  for _ in range(3 * READS))
+            for steps in range(1, 7):
+                server.step()
+                self.assertEqual(engine.batch_prefill.call_count + 2 * engine.batch_prefill_pair.call_count
+                                 + 4 * engine.batch_prefill_quad.call_count, steps * READS)
+            self.assertEqual(server.completed, 3 * READS)
+
+    def test_long_prompt_is_never_starved(self):
+        for mode in ("exact", "paired", "quad"):
+            server = fixture(4 * READS, mode)
+            tok = server.engine.tok
+            long = Request(dict(prompt=[1]*1024, max_tokens=1), tok, False, 10)
+            server.pending.append(long)
+            for _ in range(8):
+                self.assertFalse(long.output)
+                server.pending.extend(Request(dict(prompt=[1], max_tokens=1), tok, False, 10) for _ in range(3 * READS))
+                server.step()
+            self.assertEqual(long.output, [2])
+
+    def test_short_question_joins_between_reads(self):
+        for mode in ("exact", "paired", "quad"):
+            server = fixture(2, mode)
+            tok = server.engine.tok
+            long = Request(dict(prompt=[1]*4000, max_tokens=1), tok, False, 10)
+            short = Request(dict(prompt=[1], max_tokens=1), tok, False, 10)
+            server.pending.append(long)
+            step = server.iter_step()
+            next(step)
+            server.pending.append(short)
+            next(step)
+            self.assertEqual((short.output, long.pos), ([2], 128))
+
+    def test_pairs_only_at_the_same_position(self):
+        server = fixture(3, "tiles")
+        tok = server.engine.tok
+        old = Request(dict(prompt=[1]*4000, max_tokens=1), tok, False, 10)
+        server.pending.append(old)
+        step = server.iter_step()
+        next(step)
+        new = [Request(dict(prompt=[1]*n, max_tokens=1), tok, False, 10) for n in (256, 384)]
+        server.pending.extend(new)
+        for _ in step:
+            pass
+        slots = [call.args[1:] for call in server.engine.batch_prefill_pair.call_args_list]
+        self.assertEqual(slots, [([1, 2], 0, False), ([1, 2], 128, True)])
+        self.assertEqual([j.output for j in new], [[2], [2]])
+        self.assertEqual(old.pos, 128 * (READS - 5))
+
+    def test_cancel_between_reads(self):
+        server = fixture(2)
+        a, b = [Request(dict(prompt=[1]*1024, max_tokens=1), server.engine.tok, False, 10) for _ in range(2)]
+        server.pending.extend([a, b])
+        step = server.iter_step()
+        next(step)
+        a.cancelled = True
+        for _ in step:
+            pass
+        self.assertEqual((a.pos, b.pos), (128, 128 * (READS - 1)))
+        self.assertEqual((len(server.free), server.completed), (1, 0))
+
+    def test_end_token_first_is_not_read_again(self):
+        server = fixture(2)
+        server.engine.batch_prefill.return_value = 9
+        jobs = [Request(dict(prompt=[1]), server.engine.tok, False, 10) for _ in range(2)]
+        server.pending.extend(jobs)
+        server.step()
+        self.assertEqual(server.engine.batch_prefill.call_count, 2)
+        self.assertEqual([(j.reason, j.output) for j in jobs], [("stop", [])] * 2)
+        self.assertEqual(server.completed, 2)
 
     def test_cancel_and_reuse(self):
         server = fixture(1)

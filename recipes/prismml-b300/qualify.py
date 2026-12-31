@@ -20,7 +20,7 @@ async def exercise(folder):
         port = str(sock.getsockname()[1])
     os.environ["BONSAI_PORT"] = port
     with (folder / "server.log").open("x") as log:
-        proc = subprocess.Popen(["bash", "run.sh", "serve", "quad"], stdout=log, stderr=log)
+        proc = subprocess.Popen(["bash", "run.sh", "serve"], stdout=log, stderr=log)
         try:
             async with aiohttp.ClientSession("http://127.0.0.1:" + port) as client:
                 deadline = time.monotonic() + 180
