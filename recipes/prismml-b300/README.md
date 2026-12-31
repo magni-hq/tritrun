@@ -71,8 +71,8 @@ the problem. Do not run multiple workers on the same GPU.
   the profile's width. New requests join before each chunk. A burst starts
   answering one after another, and people already receiving text keep
   receiving it.
-- The engine uses FP16 KV, exact batch mode and no drafts. Sampled prompts
-  return one final logit row per sequence for the CUDA nucleus sampler.
+- The engine uses FP16 KV, exact batch mode and no drafts. The logits of
+  sampled requests stay on the GPU, where the CUDA nucleus sampler reads them.
   Nonfinal chunks consume no random draws.
 
 This is an evaluation recipe. Validate the target GPU, output quality and

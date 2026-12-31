@@ -16,8 +16,8 @@ def fixture(slots=8, mode="exact"):
     engine.batch_prefill_quad.return_value = [2] * 4
     engine.batch_prefill_pair.return_value = [2] * 2
     engine.batch_step.side_effect = lambda t, s, p: [3] * len(t)
-    engine.batch_step_with_logits.side_effect = lambda t, s, p: ([3]*len(t), np.zeros((len(t), 10)))
-    engine.prompt_heads.side_effect = lambda prompts, slots, pos: ([2]*len(slots), np.zeros((len(slots), 10)))
+    engine.batch_step_with_logits.side_effect = lambda t, s, p, rows: [3] * len(t)
+    engine.prompt_heads.side_effect = lambda prompts, slots, pos, rows: [2] * len(slots)
     sampler = Mock()
     sampler.draw.side_effect = lambda rows, jobs: [4] * len(jobs)
     return Server(engine, sampler, 10, slots, mode)
@@ -62,8 +62,9 @@ class Batches(unittest.TestCase):
             server.engine.prompt_heads.assert_called_once()
             server.engine.batch_step_with_logits.assert_not_called()
             self.assertEqual([j.output for j in jobs], [[4],[2],[4],[2]][:width])
+            self.assertIs(server.engine.prompt_heads.call_args.args[3], server.sampler.rows)
             rows, sampled = server.sampler.draw.call_args.args
-            self.assertEqual(rows.shape, (len(jobs[::2]),10))
+            self.assertEqual(rows, list(range(width))[::2])
             self.assertEqual(sampled, jobs[::2])
 
     def test_burst_answers_one_after_another(self):

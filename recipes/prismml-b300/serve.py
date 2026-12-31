@@ -153,8 +153,8 @@ class Server:
             prompts = [j.tokens[pos:pos+128] for j in jobs]
             sampled = [i for i, j in enumerate(jobs) if j.temperature and pos+128 == len(j.tokens)]
             if sampled:
-                ids, logits = self.engine.prompt_heads(prompts, batch, pos)
-                draws = self.sampler.draw(logits[sampled], [jobs[i] for i in sampled])
+                ids = self.engine.prompt_heads(prompts, batch, pos, self.sampler.rows)
+                draws = self.sampler.draw(sampled, [jobs[i] for i in sampled])
                 for i, token in zip(sampled, draws, strict=True):
                     ids[i] = token
             else:
@@ -184,16 +184,16 @@ class Server:
                 if job.pos == len(job.tokens):
                     job.emit(token, self.engine.tok.eos_id)
                 return
-            _, logits = self.engine.prompt_heads([tokens], slots, start)
-            token, = self.sampler.draw(logits, jobs)
+            self.engine.prompt_heads([tokens], slots, start, self.sampler.rows)
+            token, = self.sampler.draw([0], jobs)
             job.emit(token, self.engine.tok.eos_id)
             return
         tokens = [j.output[-1] for j in jobs]
         positions = [len(j.tokens) + len(j.output) - 1 for j in jobs]
         sampled = [i for i, j in enumerate(jobs) if j.temperature]
         if sampled:
-            ids, logits = self.engine.batch_step_with_logits(tokens, slots, positions)
-            draws = self.sampler.draw(logits[sampled], [jobs[i] for i in sampled])
+            ids = self.engine.batch_step_with_logits(tokens, slots, positions, self.sampler.rows)
+            draws = self.sampler.draw(sampled, [jobs[i] for i in sampled])
             for i, token in zip(sampled, draws, strict=True):
                 ids[i] = token
         else:

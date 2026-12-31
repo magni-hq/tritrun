@@ -135,17 +135,20 @@ class Engine:
         """Advance the same state as batch_step and return a NumPy float32 matrix."""
         return self._batch_step(tokens, slots, positions, True)
 
-    def batch_step_with_logits(self, tokens, slots, positions):
-        """Advance once and return both native greedy IDs and float32 logits."""
-        return self._batch_step(tokens, slots, positions, True, return_ids=True)
+    def batch_step_with_logits(self, tokens, slots, positions, device=None):
+        """Advance once and return both native greedy IDs and float32 logits. With device, the address of
+        a CUDA buffer with one row of logits per token, the logits go there and only the IDs return."""
+        return self._batch_step(tokens, slots, positions, True, return_ids=True, device=device)
 
-    def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False):
+    def _batch_step(self, tokens, slots, positions, logits, *, return_ids=False, device=None):
         n = len(tokens)
         if not hasattr(self, "capacity") or not 1 <= n <= 128 or n != len(slots) or n != len(positions):
             raise ValueError("initialize batch and supply 1..128 aligned rows")
         out = (ctypes.c_int * n)()
         ptr = None
-        if logits:
+        if logits and device:
+            ptr = ctypes.cast(device, ctypes.POINTER(ctypes.c_float))
+        elif logits:
             import numpy as np
             self.lib.tr_vocab.argtypes = [ctypes.c_void_p]
             scores = np.empty((n, self.lib.tr_vocab(self.h)), dtype=np.float32)
@@ -153,7 +156,7 @@ class Engine:
         if self.lib.tr_batch_step(self.h, n, self._batch_array(tokens), self._batch_array(slots),
                                   self._batch_array(positions), out, ptr):
             raise ValueError("invalid batch token, slot, position, width or run order")
-        if not logits:
+        if not logits or device:
             return list(out)
         return (list(out), scores) if return_ids else scores
 
@@ -221,8 +224,8 @@ class Engine:
             raise ValueError("invalid prompt group or quad support disabled")
         return list(out) if emit else None
 
-    def prompt_heads(self, prompts, slots, position):
-        """Consume final chunks with one logit row per sequence."""
+    def prompt_heads(self, prompts, slots, position, device=None):
+        """Consume final chunks with one logit row per sequence. Device works as in batch_step_with_logits."""
         import numpy as np
         rows = [list(r) for r in prompts]
         slots = list(slots)
@@ -240,13 +243,13 @@ class Engine:
         fn = self.lib.tr_prompt_heads
         fn.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ip, ip, ctypes.c_int, ip, fp]
         self.lib.tr_vocab.argtypes = [ctypes.c_void_p]
-        scores = np.empty((width, self.lib.tr_vocab(self.h)), dtype=np.float32)
+        scores = None if device else np.empty((width, self.lib.tr_vocab(self.h)), dtype=np.float32)
         ids = (ctypes.c_int * width)()
         tokens = self._batch_array([t for row in rows for t in row])
         if fn(self.h, width, count, tokens, self._batch_array(slots), position, ids,
-              scores.ctypes.data_as(fp)):
+              ctypes.cast(device, fp) if device else scores.ctypes.data_as(fp)):
             raise ValueError("invalid prompt heads request")
-        return list(ids), scores
+        return list(ids) if device else (list(ids), scores)
 
     def batch_prefill(self, tokens, slot: int, position: int = 0) -> int:
         """Consume one prompt chunk and return only its last prediction."""

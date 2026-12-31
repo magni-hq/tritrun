@@ -24,9 +24,11 @@ def verify(n, vocab, rounds):
             jobs = [SimpleNamespace(temperature=.7, top_p=(.95, .5, 1., .01)[i%4],
                                     top_k=7 if i%3 == 1 else 0, min_p=.05 if i%5 == 0 else 0.,
                                     rng=random.Random(trial*n+i)) for i in range(n)]
-            expected = [reference(row, job, random.Random(trial*n+i).random())
-                        for i,(row,job) in enumerate(zip(scores, jobs))]
-            got = sampler.draw(scores, jobs)
+            rows = random.Random(trial).choices(range(n), k=n)      # any request may read any row
+            expected = [reference(scores[row], job, random.Random(trial*n+i).random())
+                        for i,(row,job) in enumerate(zip(rows, jobs))]
+            sampler.load(scores)
+            got = sampler.draw(rows, jobs)
             if got != expected:
                 raise RuntimeError(f"sampler mismatch at width {vocab}, trial {trial}")
     finally:

@@ -4,7 +4,7 @@
 #include <cub/cub.cuh>
 #include <cmath>
 #include <algorithm>
-struct Params { double temp, top, minp, draw; int k, pad; };
+struct Params { double temp, top, minp, draw; int k, row; };
 struct Workspace {
     cudaStream_t stream{};
     float *x{}, *sorted{};
@@ -33,7 +33,7 @@ __global__ void __launch_bounds__(1024) pick(const float *sorted,const int *orde
     const int r=blockIdx.x, t=threadIdx.x;
     auto p=params[r];
     int limit=p.k>0 ? min(p.k,vocab) : vocab;
-    auto x=sorted+r*vocab;
+    auto x=sorted+p.row*vocab;
     __shared__ double sums[1024];
     double mass=0;
     for(int i=t*1024;i<min(limit,(t+1)*1024);i++) mass+=weight(x[i],x[0],p);
@@ -55,7 +55,7 @@ __global__ void __launch_bounds__(1024) pick(const float *sorted,const int *orde
         for(int i=g*1024;i<min(limit,(g+1)*1024);i++){
             local+=weight(x[i],x[0],p);
             if(pass ? base+local>target : base+local>=target){
-                if(pass) {out[r]=order[r*vocab+i];return;}
+                if(pass) {out[r]=order[p.row*vocab+i];return;}
                 total=base+local;
                 break;
             }
@@ -79,12 +79,25 @@ extern "C" int create_sampler(Workspace **ptr,int n,int v){
     TRY(cudaMalloc(&w->buffer,w->bytes));
     return 0;
 }
-extern "C" int draw_tokens(Workspace *w,int n,int v,const float *x,const Params *p,int *out){
+// The sampler's own rows of logits, on the GPU. The engine writes them there, so serving never copies them to the host.
+extern "C" float *sampler_rows(Workspace *w){return w->x;}
+// Rows from the host, for checks against a CPU reference.
+extern "C" int load_rows(Workspace *w,int n,int v,const float *x){
     if(n<1 || n>w->width || v!=w->vocab) return -1;
-    TRY(cudaMemcpyAsync(w->x,x,n*v*4,cudaMemcpyHostToDevice,w->stream));
+    TRY(cudaMemcpy(w->x,x,(size_t)n*v*4,cudaMemcpyHostToDevice));
+    return 0;
+}
+// One draw per request. Request i reads row p[i].row.
+extern "C" int draw_tokens(Workspace *w,int n,int v,const Params *p,int *out){
+    if(n<1 || n>w->width || v!=w->vocab) return -1;
+    int rows=0;
+    for(int i=0;i<n;i++){
+        if(p[i].row<0 || p[i].row>=w->width) return -1;
+        rows=std::max(rows,p[i].row+1);
+    }
     TRY(cudaMemcpyAsync(w->params,p,n*sizeof(Params),cudaMemcpyHostToDevice,w->stream));
     size_t bytes=w->bytes;
-    TRY(cub::DeviceSegmentedRadixSort::SortPairsDescending(w->buffer,bytes,w->x,w->sorted,w->ids,w->order,n*v,n,w->offset,w->offset+1,0,32,w->stream));
+    TRY(cub::DeviceSegmentedRadixSort::SortPairsDescending(w->buffer,bytes,w->x,w->sorted,w->ids,w->order,rows*v,rows,w->offset,w->offset+1,0,32,w->stream));
     pick<<<n,1024,0,w->stream>>>(w->sorted,w->order,v,w->params,w->out);
     TRY(cudaGetLastError());
     TRY(cudaMemcpyAsync(out,w->out,n*4,cudaMemcpyDeviceToHost,w->stream));
