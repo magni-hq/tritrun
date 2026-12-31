@@ -96,11 +96,12 @@ qualify a release.
   responses on the identical prompt and generation settings with native
   PrismML before attributing a cause. A response consisting entirely of
   whitespace or Unicode replacement characters has no usable text.
-  The repeated-ID stress test includes partial UTF-8 byte tokens. The
-  summary reports replacement-only responses separately. Never infer
-  natural-language quality from these stress prompts. Keep the raw rows. Small bursts measure the
-  worst request at p99. These checks do not establish real-traffic quality,
-  multi-hour reliability or performance relative to another server.
+  The stress prompts repeat one token ID per client, from 128 IDs that each
+  decode to visible text. The summary reports replacement-only responses
+  separately. Never infer natural-language quality from these prompts. Keep
+  the raw rows. Small bursts measure the worst request at p99. These checks
+  do not establish real-traffic quality, multi-hour reliability or
+  performance relative to another server.
 
 The default command runs quad. Use `bash run.sh serve exact` for the
 single-prompt fallback, or pass stock, paired or tiles. All profiles share

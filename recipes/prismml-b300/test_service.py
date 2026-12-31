@@ -144,27 +144,27 @@ class HTTP(AioHTTPTestCase):
             self.assertEqual(r.status, 503)
 
     async def test_blank_stream_fails_without_losing_diagnostics(self):
-        from load_check import generate, summarize
+        from load_check import FIRST_ID, generate, summarize
         self.server_impl.engine.tok.decode = lambda ids: " " * len(ids)
-        row = await generate(self.client, -31, 1, 2)
+        row = await generate(self.client, 1 - FIRST_ID, 1, 2)
         self.assertEqual(row["errors"], ["missing visible text"])
         self.assertEqual(row["finish"], "length")
         self.assertEqual(row["characters"], 2)
         self.assertIsNone(summarize([row], 1)["p99_first_text_s"])
 
     async def test_replacement_only_is_not_visible(self):
-        from load_check import generate, summarize, has_visible_text
+        from load_check import FIRST_ID, generate, summarize, has_visible_text
         self.assertFalse(has_visible_text(" \ufffd\n\ufffd"))
         self.assertTrue(has_visible_text("\ufffd中文"))
         self.server_impl.engine.tok.decode = lambda ids: "\ufffd" * len(ids)
-        row = await generate(self.client, -31, 1, 2)
+        row = await generate(self.client, 1 - FIRST_ID, 1, 2)
         self.assertEqual(row["errors"], ["replacement-only output"])
         self.assertIsNone(row["first_text_s"])
         self.assertEqual(summarize([row], 1)["replacement_only"], 1)
 
     async def test_load_client_stream(self):
-        from load_check import generate
-        result = await generate(self.client, -31, 1, 2)
+        from load_check import FIRST_ID, generate
+        result = await generate(self.client, 1 - FIRST_ID, 1, 2)
         self.assertGreater(result["first_text_s"], 0)
         self.assertLessEqual(result["first_text_s"], result["elapsed_s"])
 

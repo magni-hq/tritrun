@@ -11,6 +11,11 @@ from time import monotonic
 import aiohttp
 
 
+# Token IDs 1856 to 1983 are the first 128 in a row that each decode to visible text on their own.
+# The IDs from 94 to 187 are single raw bytes: repeated, they can only ever print replacement characters.
+FIRST_ID = 1856
+
+
 def has_visible_text(text):
     # Broken UTF-8 can decode to a long string of replacement characters.
     return bool(text.replace("\ufffd", "").strip())
@@ -27,7 +32,7 @@ def summarize(rows, peak):
 
 
 async def generate(client, index, prompt_len, tokens):
-    payload = dict(prompt=[32 + index] * prompt_len, max_tokens=tokens,
+    payload = dict(prompt=[FIRST_ID + index] * prompt_len, max_tokens=tokens,
                    ignore_eos=True, stream=True, stream_options={"include_usage": True}, temperature=0)
     started = monotonic()
     first = None
