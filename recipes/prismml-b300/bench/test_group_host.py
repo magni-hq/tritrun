@@ -120,7 +120,7 @@ bool forced[128]={};
 int masks=0;
 void mask_bonsai_eog(int,int,unsigned bits){assert(bits==1);++masks;}
 int kmax=512, pair_count=0, pair_slots[4]={-1,-1,-1,-1}, calls=0;
-int am[4],am_host[4],rx=0,signs[1],out_norm,y_logits,st,cudaMemcpyDeviceToHost;
+int am[4],am_host[4],rx=0,signs[1],out_norm,y_logits,st,cudaMemcpyDeviceToHost,cudaMemcpyDefault;
 struct {int yrows;} out;
 std::vector<int> lengths(128),pair_lengths;
 #define CK(expr) expr

@@ -64,10 +64,16 @@ the problem. Do not run multiple workers on the same GPU.
 - 128 active slots share one engine. Each sequence has 4,096 tokens including
   chat formatting and output. The queue holds up to 128 additional requests.
   Full queues return HTTP 503.
-- The engine uses FP16 KV, exact batch mode, no drafts and up to four
-  simultaneous 128-token prompt chunks. Short tails use individual calls.
-  Sampled prompts return one final logit row per sequence for the CUDA
-  nucleus sampler. Nonfinal chunks consume no random draws.
+- Everyone receiving an answer gets one token per decode step. Between two
+  decode steps the server reads at most eight 128-token prompt chunks: one
+  for the oldest prompt, then the prompt with the fewest tokens left, to its
+  end, then the next. Prompts at the same position are read together, up to
+  the profile's width. New requests join before each chunk. A burst starts
+  answering one after another, and people already receiving text keep
+  receiving it.
+- The engine uses FP16 KV, exact batch mode and no drafts. The logits of
+  sampled requests stay on the GPU, where the CUDA nucleus sampler reads them.
+  Nonfinal chunks consume no random draws.
 
 This is an evaluation recipe. Validate the target GPU, output quality and
 latency before routing customer traffic. No production qualification or
@@ -96,17 +102,20 @@ qualify a release.
   responses on the identical prompt and generation settings with native
   PrismML before attributing a cause. A response consisting entirely of
   whitespace or Unicode replacement characters has no usable text.
-  The repeated-ID stress test includes partial UTF-8 byte tokens. The
-  summary reports replacement-only responses separately. Never infer
-  natural-language quality from these stress prompts. Keep the raw rows. Small bursts measure the
-  worst request at p99. These checks do not establish real-traffic quality,
-  multi-hour reliability or performance relative to another server.
+  The stress prompts repeat one token ID per client, from 128 IDs that each
+  decode to visible text. The summary reports replacement-only responses
+  separately. Never infer natural-language quality from these prompts. Keep
+  the raw rows. Small bursts measure the worst request at p99. These checks
+  do not establish real-traffic quality, multi-hour reliability or
+  performance relative to another server.
 
-The default command runs quad. Use `bash run.sh serve exact` for the
-single-prompt fallback, or pass stock, paired or tiles. All profiles share
-one compiled library. Stock disables exact batch mode, paired groups two
-prompts, tiles adds tuned launch dimensions and quad groups up to four.
-These modes do not promise binary equivalence with earlier builds.
+The default command runs tiles, which reads two prompts together when they
+are at the same position and uses launch dimensions tuned for reading on a
+B300. Pass stock, exact, paired or quad for another profile. All profiles
+share one compiled library. Stock disables exact batch mode, exact reads one
+prompt at a time, paired reads two and quad up to four, all with the untuned
+launch dimensions. These modes do not promise binary equivalence with earlier
+builds.
 
 For supervised serving, set BONSAI_PORT if port 8000 is occupied. Keep
 /admin/drain private. Route requests only after GET /ready returns 200.

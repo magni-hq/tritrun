@@ -94,8 +94,11 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
             sync();
             const int row = logit_rows(K)-1;
             next[0] = argmax_tok(am_host[row]);
-            if (logits) CK(cudaMemcpy(logits, y_logits + (size_t)row * out.yrows,
-                                      n_vocab * sizeof(float), cudaMemcpyDeviceToHost));
+            if (logits) {                                           // to the host or to a CUDA buffer
+                CK(cudaMemcpyAsync(logits, y_logits + (size_t)row * out.yrows,
+                                   n_vocab * sizeof(float), cudaMemcpyDefault, st));
+                sync();
+            }
             return;
         }
     } else {
@@ -119,7 +122,7 @@ void batch_forward(int K, const int* tokens, const int* slots, const int* positi
         if (mask) mask_bonsai_eog<<<1, 5*KLOG, 0, st>>>(y_logits, out.yrows, mask);
         argmax_kernel<<<dim3(128, n), 256, 0, st>>>(y_logits, out.yrows, n_vocab, am + i);
         if (logits) CK(cudaMemcpy2DAsync(logits + (size_t) i * n_vocab, n_vocab * sizeof(float),
-            y_logits, out.yrows * sizeof(float), n_vocab * sizeof(float), n, cudaMemcpyDeviceToHost, st));
+            y_logits, out.yrows * sizeof(float), n_vocab * sizeof(float), n, cudaMemcpyDefault, st));
         i += n;
     }
     CK(cudaMemcpyAsync(am_host, am, K * sizeof(ssq_t), cudaMemcpyDeviceToHost, st));

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 unset PYTHONPATH PYTHONHOME
 for key in "${!TR_@}" "${!TRITRUN_@}"; do unset "$key"; done
-export TR_KV8=0 OPENBLAS_NUM_THREADS=1 BONSAI_MODE=${2:-quad}
+export TR_KV8=0 OPENBLAS_NUM_THREADS=1 BONSAI_MODE=${2:-tiles}
 case "$BONSAI_MODE" in
   stock) ;;
   exact|paired|quad|tiles) export TR_BATCH_EXACT=1 ;;

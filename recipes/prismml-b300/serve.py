@@ -7,7 +7,7 @@ import os
 import random
 import time
 import uuid
-from collections import defaultdict, deque
+from collections import deque
 
 from aiohttp import web
 
@@ -17,6 +17,7 @@ from tritrun import Engine
 MODEL = "tritrun"
 SLOTS = 128
 CTX = 4096
+READS = 8  # 128-token prompt chunks that may be read between two decode steps
 
 
 class Request:
@@ -86,7 +87,7 @@ class Request:
 
 
 class Server:
-    def __init__(self, engine, sampler, vocab, slots=SLOTS, mode="quad"):
+    def __init__(self, engine, sampler, vocab, slots=SLOTS, mode="tiles"):
         self.engine, self.sampler, self.vocab = engine, sampler, vocab
         self.pending = deque()
         self.active = {}
@@ -103,60 +104,73 @@ class Server:
         for _ in self.iter_step():
             pass
 
-    def iter_step(self):
+    def admit(self):
         while self.free and self.pending:
             job = self.pending.popleft()
             if not job.cancelled:
                 slot = self.free.pop()
                 self.engine.force_length(slot, job.ignore)
                 self.active[slot] = job
-        groups = defaultdict(list)
-        decode = []
-        for slot, job in self.active.items():
-            if job.cancelled:
-                continue
-            if job.output:
-                decode.append(slot)
-            else:
-                groups[job.pos].append(slot)
-        # Advance each live request at most once, including new prompt tails.
+
+    def iter_step(self):
+        decode = [slot for slot, job in self.active.items() if job.output and not job.cancelled]
         if decode:
             self.advance(decode, False)
             yield
-        for pos, slots in groups.items():
-            full = [s for s in slots if len(self.active[s].tokens) - pos >= 128]
-            while self.width >= 2 and len(full) >= 2:
-                width = 4 if self.width == 4 and len(full) >= 4 else 2
-                batch, full = full[:width], full[width:]
-                jobs = [self.active[s] for s in batch]
-                fn = self.engine.batch_prefill_quad if width == 4 else self.engine.batch_prefill_pair
-                emit = any(j.pos + 128 == len(j.tokens) for j in jobs)
-                prompts = [j.tokens[pos:pos+128] for j in jobs]
-                sampled = [i for i, j in enumerate(jobs) if j.temperature and pos+128 == len(j.tokens)]
-                if sampled:
-                    ids, logits = self.engine.prompt_heads(prompts, batch, pos)
-                    draws = self.sampler.draw(logits[sampled], [jobs[i] for i in sampled])
-                    for i, token in zip(sampled, draws, strict=True):
-                        ids[i] = token
-                else:
-                    ids = fn(prompts, batch, pos, emit)
-                    if not emit:
-                        ids = [None] * width
-                for s, job, token in zip(batch, jobs, ids, strict=True):
-                    slots.remove(s)
-                    job.pos += 128
-                    if job.pos == len(job.tokens):
-                        job.emit(token, self.engine.tok.eos_id)
-                yield
-            for slot in slots:
-                if not self.active[slot].cancelled:
-                    self.advance([slot], True)
-                    yield
+        # First a chunk of the oldest prompt, so none starves, then the prompts with the fewest tokens left,
+        # each to its end. A crowd starts answering one after another, not all together at the end, and a
+        # decode step never waits behind more than READS chunks. Someone who arrives meanwhile joins before
+        # the next chunk, so a short question need not wait for a long one.
+        reads = 0
+        while reads < READS:
+            self.admit()
+            waiting = [slot for slot, job in self.active.items() if not (job.output or job.reason or job.cancelled)]
+            if not waiting:
+                break
+            left = {slot: len(self.active[slot].tokens) - self.active[slot].pos for slot in waiting}
+            first = min(waiting, key=left.get) if reads else waiting[0]
+            pos = self.active[first].pos
+            others = sorted((s for s in waiting if s != first and self.active[s].pos == pos), key=left.get)
+            batch = [first, *others][:min(self.width, READS - reads)]
+            yield from self.read(batch, pos)
+            reads += len(batch)
         for slot, job in list(self.active.items()):
             if job.reason or job.cancelled:
                 self.completed += int(job.reason is not None)
                 del self.active[slot]
                 self.free.append(slot)
+
+    def read(self, slots, pos):
+        """Advance prompts that are all at this position by one chunk, full chunks together."""
+        slots = list(slots)
+        full = [s for s in slots if len(self.active[s].tokens) - pos >= 128]
+        while self.width >= 2 and len(full) >= 2:
+            width = 4 if self.width == 4 and len(full) >= 4 else 2
+            batch, full = full[:width], full[width:]
+            jobs = [self.active[s] for s in batch]
+            fn = self.engine.batch_prefill_quad if width == 4 else self.engine.batch_prefill_pair
+            emit = any(j.pos + 128 == len(j.tokens) for j in jobs)
+            prompts = [j.tokens[pos:pos+128] for j in jobs]
+            sampled = [i for i, j in enumerate(jobs) if j.temperature and pos+128 == len(j.tokens)]
+            if sampled:
+                ids = self.engine.prompt_heads(prompts, batch, pos, self.sampler.rows)
+                draws = self.sampler.draw(sampled, [jobs[i] for i in sampled])
+                for i, token in zip(sampled, draws, strict=True):
+                    ids[i] = token
+            else:
+                ids = fn(prompts, batch, pos, emit)
+                if not emit:
+                    ids = [None] * width
+            for s, job, token in zip(batch, jobs, ids, strict=True):
+                slots.remove(s)
+                job.pos += 128
+                if job.pos == len(job.tokens):
+                    job.emit(token, self.engine.tok.eos_id)
+            yield
+        for slot in slots:
+            if not self.active[slot].cancelled:
+                self.advance([slot], True)
+                yield
 
     def advance(self, slots, prompt):
         jobs = [self.active[s] for s in slots]
@@ -170,16 +184,16 @@ class Server:
                 if job.pos == len(job.tokens):
                     job.emit(token, self.engine.tok.eos_id)
                 return
-            _, logits = self.engine.prompt_heads([tokens], slots, start)
-            token, = self.sampler.draw(logits, jobs)
+            self.engine.prompt_heads([tokens], slots, start, self.sampler.rows)
+            token, = self.sampler.draw([0], jobs)
             job.emit(token, self.engine.tok.eos_id)
             return
         tokens = [j.output[-1] for j in jobs]
         positions = [len(j.tokens) + len(j.output) - 1 for j in jobs]
         sampled = [i for i, j in enumerate(jobs) if j.temperature]
         if sampled:
-            ids, logits = self.engine.batch_step_with_logits(tokens, slots, positions)
-            draws = self.sampler.draw(logits[sampled], [jobs[i] for i in sampled])
+            ids = self.engine.batch_step_with_logits(tokens, slots, positions, self.sampler.rows)
+            draws = self.sampler.draw(sampled, [jobs[i] for i in sampled])
             for i, token in zip(sampled, draws, strict=True):
                 ids[i] = token
         else:
@@ -308,5 +322,5 @@ if __name__ == "__main__":
         raise RuntimeError("Rebuild with quad support")
     engine.lib.tr_vocab.argtypes = [ctypes.c_void_p]
     vocab = engine.lib.tr_vocab(engine.h)
-    server = Server(engine, Sampler(SLOTS, vocab), vocab, mode=os.environ.get("BONSAI_MODE", "quad"))
+    server = Server(engine, Sampler(SLOTS, vocab), vocab, mode=os.environ.get("BONSAI_MODE", "tiles"))
     web.run_app(server.app(), host="127.0.0.1", port=int(os.getenv("BONSAI_PORT", "8000")), handler_cancellation=True)
